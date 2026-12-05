@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -80,7 +81,8 @@ func LoadKeyPEM(path string) (*rsa.PrivateKey, error) {
 func LoadKeyring(path string) (*Keyring, error) {
 	priv, err := LoadKeyPEM(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		//fix:LoadKeyPEM wraps with %w
+		if errors.Is(err, os.ErrNotExist) {
 			kr, genErr := GenKeyring()
 			if genErr != nil {
 				return nil, genErr

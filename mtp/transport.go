@@ -1,13 +1,14 @@
 package mtp
 
 import (
+	"bufio"
 	cr "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	mrand "math/rand"
+	"sync/atomic"
 )
 
 //transport 魔法字节
@@ -46,13 +47,28 @@ const maxFrameSize = 16 * 1024 * 1024
 // 只读视图
 // 实现必须复用 buffer 调用方不能留 slice
 type CodecReader interface {
-	//看 n 字节不消费 n<0 表示全部
+	//看 n 字节不消费 n<0 表示当前已缓冲的全部
 	//下一次 peek/discard 后失效
+	//没数据时返回空slice, nil
 	Peek(n int) (buf []byte, err error)
 
 	//丢掉 n 字节
 	Discard(n int) (discarded int, err error)
 }
+
+//把 *bufio.Reader适配成CodecReader
+type bufioReader struct{ r *bufio.Reader }
+
+func NewBufioReader(r *bufio.Reader) CodecReader { return bufioReader{r: r} }
+
+func (b bufioReader) Peek(n int) ([]byte, error) {
+	if n < 0 {
+		n = b.r.Buffered()
+	}
+	return b.r.Peek(n)
+}
+
+func (b bufioReader) Discard(n int) (int, error) { return b.r.Discard(n) }
 
 //一条连接一个 codec
 
@@ -85,9 +101,12 @@ type frameReader struct {
 }
 
 // 拿快照
-func newFrameReader(conn CodecReader, dec func([]byte) []byte) *frameReader {
-	buf, _ := conn.Peek(-1)
-	return &frameReader{conn: conn, buf: buf, dec: dec}
+func newFrameReader(conn CodecReader, dec func([]byte) []byte) (*frameReader, error) {
+	buf, err := conn.Peek(-1)
+	if err != nil && len(buf) == 0 {
+		return nil, err
+	}
+	return &frameReader{conn: conn, buf: buf, dec: dec}, nil
 }
 
 // 还剩多少
@@ -158,7 +177,10 @@ func (c *AbridgedCodec) Encode(payload []byte) ([]byte, error) {
 }
 
 func (c *AbridgedCodec) Decode(conn CodecReader) (bool, []byte, error) {
-	in := newFrameReader(conn, c.crypto.decryptBlock)
+	in, err := newFrameReader(conn, c.crypto.decryptBlock)
+	if err != nil {
+		return false, nil, err
+	}
 	if in.remaining() == 0 {
 		return false, nil, nil
 	}
@@ -180,6 +202,7 @@ func (c *AbridgedCodec) Decode(conn CodecReader) (bool, []byte, error) {
 				return false, nil, ErrBadLength
 			}
 		} else {
+			c.state = stateWaitLength3
 			b, ok = in.readN(3)
 			if !ok {
 				return false, nil, ErrUnexpectedEOF
@@ -255,11 +278,15 @@ type intermediateDecoder struct {
 	state     int
 	packetLen uint32
 	needAck   bool
+	padding   bool //padded intermediate
 	crypto    *obfuscatedCrypto
 }
 
 func (c *intermediateDecoder) decode(conn CodecReader) (bool, []byte, error) {
-	in := newFrameReader(conn, c.crypto.decryptBlock)
+	in, err := newFrameReader(conn, c.crypto.decryptBlock)
+	if err != nil {
+		return false, nil, err
+	}
 	if in.remaining() == 0 {
 		return false, nil, nil
 	}
@@ -275,16 +302,27 @@ func (c *intermediateDecoder) decode(conn CodecReader) (bool, []byte, error) {
 	}
 
 	n := int(c.packetLen & 0x7fffffff)
-	if !validPayloadLen(n) {
-		return false, nil, ErrBadLength
-	}
-	if n > maxFrameSize {
-		return false, nil, ErrBadLength
+	if c.padding {
+		//padded length includes pad
+		if n <= 0 || n > maxFrameSize {
+			return false, nil, ErrBadLength
+		}
+	} else {
+		if !validPayloadLen(n) || n > maxFrameSize {
+			return false, nil, ErrBadLength
+		}
 	}
 
 	b, ok := in.readN(n)
 	if !ok {
 		return false, nil, ErrUnexpectedEOF
+	}
+	if c.padding {
+		pad := n % 4
+		if n-pad <= 0 {
+			return false, nil, ErrBadLength
+		}
+		b = b[:n-pad]
 	}
 	c.state = stateWaitLength
 	return c.needAck, b, nil
@@ -324,15 +362,14 @@ func (c *IntermediateCodec) Decode(conn CodecReader) (bool, []byte, error) {
 }
 
 //padded intermediate
-//格式同 intermediate 但允许 0-15 字节随机 padding
-//长度字段只算真实 payload
+//格式同 intermediate，但长度字段包含 0-3 字节随机 padding
 
 type PaddedIntermediateCodec struct {
 	dec intermediateDecoder
 }
 
 func newPaddedIntermediateCodec(crypto *obfuscatedCrypto) *PaddedIntermediateCodec {
-	return &PaddedIntermediateCodec{dec: intermediateDecoder{state: stateWaitLength, crypto: crypto}}
+	return &PaddedIntermediateCodec{dec: intermediateDecoder{state: stateWaitLength, padding: true, crypto: crypto}}
 }
 
 func (c *PaddedIntermediateCodec) Protocol() string {
@@ -346,11 +383,19 @@ func (c *PaddedIntermediateCodec) Encode(payload []byte) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, nil
 	}
-	paddingLen := mrand.Intn(16)
-	buf := make([]byte, 4+len(payload)+paddingLen)
-	binary.LittleEndian.PutUint32(buf, uint32(len(payload)))
+	if len(payload)%4 != 0 {
+		return nil, fmt.Errorf("%w: padded payload %d not 4-aligned", ErrBadLength, len(payload))
+	}
+	//fix: pad 0-3 bytes, length counts padding
+	var rb [1]byte
+	pad := 0
+	if _, err := cr.Read(rb[:]); err == nil {
+		pad = int(rb[0] % 4)
+	}
+	buf := make([]byte, 4+len(payload)+pad)
+	binary.LittleEndian.PutUint32(buf, uint32(len(payload)+pad))
 	copy(buf[4:], payload)
-	if paddingLen > 0 {
+	if pad > 0 {
 		_, _ = cr.Read(buf[4+len(payload):])
 	}
 	return c.dec.crypto.encryptBlock(buf), nil
@@ -367,7 +412,7 @@ func (c *PaddedIntermediateCodec) Decode(conn CodecReader) (bool, []byte, error)
 
 type FullCodec struct {
 	recvSeqNo int32
-	sendSeqNo int32
+	sendSeqNo atomic.Int32 //concurrent ec writers race
 }
 
 func newFullCodec() *FullCodec { return new(FullCodec) }
@@ -378,8 +423,8 @@ func (c *FullCodec) Encode(payload []byte) ([]byte, error) {
 	totalLen := 4 + 4 + len(payload) + 4 //长度+seqno+payload+crc32
 	buf := make([]byte, totalLen)
 	binary.LittleEndian.PutUint32(buf, uint32(totalLen))
-	binary.LittleEndian.PutUint32(buf[4:], uint32(c.sendSeqNo))
-	c.sendSeqNo++
+	//seqno 0,1,2...
+	binary.LittleEndian.PutUint32(buf[4:], uint32(c.sendSeqNo.Add(1)-1))
 	copy(buf[8:], payload)
 	checksum := crc32.ChecksumIEEE(buf[:8+len(payload)])
 	binary.LittleEndian.PutUint32(buf[8+len(payload):], checksum)
@@ -387,7 +432,10 @@ func (c *FullCodec) Encode(payload []byte) ([]byte, error) {
 }
 
 func (c *FullCodec) Decode(conn CodecReader) (bool, []byte, error) {
-	in := newFrameReader(conn, nil)
+	in, err := newFrameReader(conn, nil)
+	if err != nil {
+		return false, nil, err
+	}
 	if in.remaining() == 0 {
 		return false, nil, nil
 	}
@@ -454,7 +502,10 @@ func (c *ObfuscatedCodec) DcID() int16 { return c.dcID }
 
 func NewCodec(conn CodecReader) (TransportCodec, error) {
 	rData, err := conn.Peek(-1)
-	if err != nil || len(rData) == 0 {
+	if err != nil && len(rData) == 0 {
+		return nil, err
+	}
+	if len(rData) == 0 {
 		return nil, ErrUnexpectedEOF
 	}
 
@@ -504,7 +555,7 @@ func NewCodec(conn CodecReader) (TransportCodec, error) {
 // [8:40] encrypt_key
 // [40:56] encrypt_iv
 // [56:60] protocol type 大端
-// [60:64] dc_id 大端
+// [60:62] dc_id 小端 (gobd obfuscated2 同款)
 // decrypt_key = reverse(bytes[8:56])[0:32]
 // decrypt_iv = reverse(bytes[8:56])[32:48]
 func newObfuscatedFromHeader(rData []byte) (TransportCodec, int16, error) {
@@ -532,7 +583,7 @@ func newObfuscatedFromHeader(rData []byte) (TransportCodec, int16, error) {
 	dec.XORKeyStream(headerCopy, headerCopy)
 
 	protocolType := binary.BigEndian.Uint32(headerCopy[56:60])
-	dcID := int16(binary.LittleEndian.Uint16(headerCopy[60:64]))//bugfix:obfuscated header里的dc_id是小端序
+	dcID := int16(binary.LittleEndian.Uint16(headerCopy[60:62])) //fix: dc_id is little endian, 2 bytes
 	if dcID == 0 {
 		return nil, 0, fmt.Errorf("%w: invalid dc_id=0", ErrBadMagic)
 	}
@@ -585,24 +636,68 @@ func validPayloadLen(n int) bool {
 	return n > 0 && n%4 == 0
 }
 
-// 算 4 字节 quick ack
-// sha256(auth_key[88+x:120+x]+encrypted_payload)[0:4] | 1<<31
-// x=0 客户端到服务端 x=8 反向
-func QuickAck(authKey, encryptedPayload []byte) uint32 {
-	//客户端到服务端 x=0
-	h := sha256New()
-	h.Write(authKey[88:120])
-	h.Write(encryptedPayload)
-	sum := h.Sum(nil)
-	return binary.LittleEndian.Uint32(sum[0:4]) | (1 << 31)
-}
-
-//pack
-func sha256New() hashWrapper {
-	return sha256NewImpl()
-}
-
-func sha256NewImpl() hashWrapper {
+//quick ack token
+//sha256(auth_key[88:120] + 解密后的完整明文)[0:4]
+//明文用 Session.DecryptIncomingFrame 返回的 padded，不是加密 payload
+func QuickAckToken(authKey, plaintext []byte) uint32 {
+	if len(authKey) < 120 {
+		return 0
+	}
 	h := sha256.New()
-	return h
+	h.Write(authKey[88:120])
+	h.Write(plaintext)
+	sum := h.Sum(nil)
+	return binary.LittleEndian.Uint32(sum[0:4])
+}
+
+// quick ack 的 4 字节响应
+// 直接裸写连接，不要走 Encode，写操作要和 Encode 串行
+type QuickAcker interface {
+	QuickAckResponse(token uint32) [4]byte
+}
+
+const quickAckFlag = uint32(1 << 31)
+
+func ackBytes(token uint32, order binary.ByteOrder) [4]byte {
+	var raw [4]byte
+	order.PutUint32(raw[:], (token&^quickAckFlag)|quickAckFlag)
+	return raw
+}
+
+// quick ack 响应 abridged
+func (c *AbridgedCodec) QuickAckResponse(token uint32) [4]byte {
+	raw := ackBytes(token, binary.BigEndian)
+	if c.crypto != nil {
+		b := c.crypto.encryptBlock(raw[:])
+		copy(raw[:], b)
+	}
+	return raw
+}
+
+// quick ack 响应 intermediate
+func (c *IntermediateCodec) QuickAckResponse(token uint32) [4]byte {
+	raw := ackBytes(token, binary.LittleEndian)
+	if c.dec.crypto != nil {
+		b := c.dec.crypto.encryptBlock(raw[:])
+		copy(raw[:], b)
+	}
+	return raw
+}
+
+// quick ack 响应 padded intermediate
+func (c *PaddedIntermediateCodec) QuickAckResponse(token uint32) [4]byte {
+	raw := ackBytes(token, binary.LittleEndian)
+	if c.dec.crypto != nil {
+		b := c.dec.crypto.encryptBlock(raw[:])
+		copy(raw[:], b)
+	}
+	return raw
+}
+
+// obfuscated 套壳直接委托 inner
+func (c *ObfuscatedCodec) QuickAckResponse(token uint32) [4]byte {
+	if q, ok := c.TransportCodec.(QuickAcker); ok {
+		return q.QuickAckResponse(token)
+	}
+	return [4]byte{}
 }

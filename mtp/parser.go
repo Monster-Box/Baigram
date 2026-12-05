@@ -282,7 +282,7 @@ const (
 type Frame struct {
 	Type      FrameType
 	AuthKeyID []byte //8 字节 明文帧为 nil
-	MsgID     int64  //8 字节 加密帧从 msg_key 位置取
+	MsgID     int64  //明文帧的 msg_id，加密帧为0 真值在解密后的envelope
 	Body      []byte //明文帧是 tl body 加密帧是整帧
 }
 
@@ -319,11 +319,12 @@ func ReadFrame(payload []byte) (*Frame, error) {
 	}
 
 	//加密帧
-	msgID := int64(binary.LittleEndian.Uint64(payload[8:16]))
+	//fix: payload[8:16] 是 msg_key 前 8 字节，不是 msg_id
+	//真 msg_id 在解密后的 envelope 里，这里填 0 防止上层误用
 	return &Frame{
 		Type:      FrameTypeEncrypted,
 		AuthKeyID: payload[:8],
-		MsgID:     msgID,
+		MsgID:     0,
 		Body:      payload,
 	}, nil
 }

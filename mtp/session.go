@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -17,12 +18,13 @@ const (
 	AuthKeyTypeMediaTemp = 3 //媒体临时
 )
 
-// authkey 
+// authkey
 type AuthKeyInfo struct {
 	AuthKeyID   int64
 	AuthKey     []byte //256 字节
 	AuthKeyType int
 	ExpiresIn   int32 //临时 key 用
+	ServerSalt  int64 //握手派生，落库时要一起存
 	CreatedAt   time.Time
 }
 
@@ -52,6 +54,31 @@ func NewAuthKeyInfo(authKeyID int64, authKey []byte, authKeyType int) *AuthKeyIn
 		CreatedAt:   time.Now(),
 	}
 }
+
+//握手完成建 info 用这个，把 st.ServerSalt 一起带上
+func NewAuthKeyInfoWithSalt(authKeyID int64, authKey []byte, authKeyType int, serverSalt int64) *AuthKeyInfo {
+	info := NewAuthKeyInfo(authKeyID, authKey, authKeyType)
+	if info == nil {
+		return nil
+	}
+	info.ServerSalt = serverSalt
+	return info
+}
+
+//salt 不匹配 客户端要收到 bad_server_salt
+var ErrBadServerSalt = errors.New("mtp: bad server salt")
+
+//带上期望值.上层直接 BadSalt(env.MsgID, env.SeqNo, 48, e.Want)
+type BadSaltError struct {
+	Got  int64
+	Want int64
+}
+
+func (e *BadSaltError) Error() string {
+	return fmt.Sprintf("%v: got %d want %d", ErrBadServerSalt, e.Got, e.Want)
+}
+
+func (e *BadSaltError) Is(target error) bool { return target == ErrBadServerSalt }
 
 //一个已认证的 session
 
@@ -108,8 +135,11 @@ func NewSession(authKey *AuthKeyInfo) *Session {
 	var id int64
 	_ = binary.Read(rand.Reader, binary.LittleEndian, &id)
 
-	var salt int64
-	_ = binary.Read(rand.Reader, binary.LittleEndian, &salt)
+	//fix: handshake-derived salt wins, random only for legacy callers
+	salt := authKey.ServerSalt
+	if salt == 0 {
+		_ = binary.Read(rand.Reader, binary.LittleEndian, &salt)
+	}
 
 	return &Session{
 		ID:                 id,
@@ -236,17 +266,30 @@ func (s *Session) NextSeqNoNonContent(sessionID int64) int32 {
 // 解客户端来的加密消息 顺手更新 session 状态
 // encryptedData 是整帧 auth_key_id(8)+msg_key(16)+encrypted
 func (s *Session) DecryptIncoming(encryptedData []byte) (*Envelope, error) {
+	env, _, err := s.DecryptIncomingFrame(encryptedData)
+	return env, err
+}
+
+//同 DecryptIncoming 多返回解密后的完整明文 padded
+// quick ack 用 QuickAckToken(authKey, padded)
+func (s *Session) DecryptIncomingFrame(encryptedData []byte) (*Envelope, []byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.LastUsed = time.Now()
 
 	padded, err := DecryptData(s.AuthKey.AuthKey, encryptedData, SideClient)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	env, err := ReadEnvelope(padded)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	//salt must match hd server salt
+	//caller answers BadSalt
+	if env.Salt != s.serverSalt {
+		return env, padded, &BadSaltError{Got: env.Salt, Want: s.serverSalt}
 	}
 
 	//记 salt 和 session_id push 要用
@@ -256,7 +299,7 @@ func (s *Session) DecryptIncoming(encryptedData []byte) (*Envelope, error) {
 	//msg_id 按 session_id 校验 不是按 auth_key
 	//desktop 的 main media download 各自一套 msg_id
 	if env.MsgID%4 != 0 {
-		return nil, fmt.Errorf("%w: client msg_id %d", ErrMsgIDParity, env.MsgID)
+		return nil, nil, fmt.Errorf("%w: client msg_id %d", ErrMsgIDParity, env.MsgID)
 	}
 	if s.lastMsgIDBySession == nil {
 		s.lastMsgIDBySession = make(map[int64]int64)
@@ -271,11 +314,11 @@ func (s *Session) DecryptIncoming(encryptedData []byte) (*Envelope, error) {
 	}
 	if _, dup := seen[env.MsgID]; dup {
 		//重传 再 ack 一次 不重复执行
-		return env, ErrDuplicateMsgID
+		return env, padded, ErrDuplicateMsgID
 	}
 	last := s.lastMsgIDBySession[env.SessionID]
 	if env.MsgID <= last {
-		return nil, fmt.Errorf("%w: session=%d %d <= %d", ErrMsgIDMonotonic, env.SessionID, env.MsgID, last)
+		return nil, nil, fmt.Errorf("%w: session=%d %d <= %d", ErrMsgIDMonotonic, env.SessionID, env.MsgID, last)
 	}
 	s.lastMsgIDBySession[env.SessionID] = env.MsgID
 	if len(seen) >= 256 {
@@ -284,7 +327,7 @@ func (s *Session) DecryptIncoming(encryptedData []byte) (*Envelope, error) {
 	}
 	seen[env.MsgID] = struct{}{}
 
-	return env, nil
+	return env, padded, nil
 }
 
 // 服务端回包 自己生成 msg_id 和 seq_no
@@ -301,11 +344,12 @@ func (s *Session) EncryptOutgoing(env *Envelope, body []byte) ([]byte, error) {
 	}
 	s.seqNoBySession[env.SessionID] = seqNo + 2
 
-	plain := WriteEnvelope(s.lastSalt, env.SessionID, msgID, seqNo, body)
+	//server always uses its own salt
+	plain := WriteEnvelope(s.serverSalt, env.SessionID, msgID, seqNo, body)
 	return EncryptData(s.AuthKey.AuthKey, s.AuthKey.AuthKeyIDBytes(), plain, SideServer)
 }
 
-// 没有客户端信封 直接用最近 salt 新建
+// 没有客户端信封 用 server salt 新建
 func (s *Session) EncryptOutgoingFromScratch(body []byte) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -318,11 +362,11 @@ func (s *Session) EncryptOutgoingFromScratch(body []byte) ([]byte, error) {
 	}
 	s.seqNoBySession[s.ID] = seqNo + 2
 
-	plain := WriteEnvelope(s.lastSalt, s.ID, msgID, seqNo, body)
+	plain := WriteEnvelope(s.serverSalt, s.ID, msgID, seqNo, body)
 	return EncryptData(s.AuthKey.AuthKey, s.AuthKey.AuthKeyIDBytes(), plain, SideServer)
 }
 
-// 回客户端请求 原样带回 salt 和 session_id
+// 回客户端请求 用 server salt 和请求的 session_id
 // msg_id seq_no 服务端新生成
 func (s *Session) EncryptResponse(env *Envelope, body []byte) ([]byte, error) {
 	s.mu.Lock()
@@ -336,7 +380,7 @@ func (s *Session) EncryptResponse(env *Envelope, body []byte) ([]byte, error) {
 	}
 	s.seqNoBySession[env.SessionID] = seqNo + 2
 
-	plain := WriteEnvelope(env.Salt, env.SessionID, msgID, seqNo, body)
+	plain := WriteEnvelope(s.serverSalt, env.SessionID, msgID, seqNo, body)
 	return EncryptData(s.AuthKey.AuthKey, s.AuthKey.AuthKeyIDBytes(), plain, SideServer)
 }
 
@@ -398,32 +442,38 @@ func (m *SessionManager) RegisterAuthKey(authKey *AuthKeyInfo) (*Session, error)
 }
 
 // 从 db 来的原始 auth key 有就返回 没有就建
+// 旧salt 随机
 func (m *SessionManager) RegisterRawAuthKey(authKeyIDHex string, key []byte) *Session {
+	return m.RegisterRawAuthKeyWithSalt(authKeyIDHex, key, 0)
+}
+
+// 带持久化 server salt 的版本
+//validate hex/len
+func (m *SessionManager) RegisterRawAuthKeyWithSalt(authKeyIDHex string, key []byte, serverSalt int64) *Session {
+	if len(key) != 256 {
+		return nil
+	}
+	raw, err := hex.DecodeString(authKeyIDHex)
+	if err != nil || len(raw) != 8 {
+		return nil
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if sess, ok := m.sessions[authKeyIDHex]; ok {
 		return sess
 	}
-	authKeyID := int64(binary.LittleEndian.Uint64(hexDecode(authKeyIDHex)))
 	info := &AuthKeyInfo{
-		AuthKeyID:   authKeyID,
+		AuthKeyID:   int64(binary.LittleEndian.Uint64(raw)),
 		AuthKey:     key,
 		AuthKeyType: AuthKeyTypePerm,
+		ServerSalt:  serverSalt,
 		CreatedAt:   time.Now(),
 	}
 	sess := NewSession(info)
 	m.sessions[authKeyIDHex] = sess
 	return sess
-}
-
-// hex 解码 失败给 8 个 0
-func hexDecode(s string) []byte {
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		return make([]byte, 8)
-	}
-	return b
 }
 
 // 按 8 字节 auth_key_id 查

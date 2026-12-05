@@ -31,6 +31,7 @@ type HandshakeState struct {
 	AuthKeyID   int64  //auth_key_id 8 字节小端
 	AuthKeyType int    //perm or temp
 	ExpiresIn   int32  //临时 key 用
+	ServerSalt  int64  //new_nonce^server_nonce派生 session回包必须用
 }
 
 //mang all
@@ -235,12 +236,18 @@ func (h *Handshake) SetClientDHParams(st *HandshakeState, req *SetDHInput) (*TLD
 
 	//临时aes解密
 	plaintext := decryptWithTempAESKey(st.NewNonce, st.ServerNonce, req.EncryptedData)
-	if len(plaintext) < 20 {
+	if len(plaintext) <= sha1.Size {
 		return nil, errors.New("set_client_DH_params: decrypted data too short")
 	}
 
-	//解 client_DH_inner_data 跳过sha1前缀
-	clientDH := parseClientDHInnerData(plaintext[20:])
+	//verify sha1
+	data := guessDataWithHash(plaintext)
+	if data == nil {
+		return nil, errors.New("set_client_DH_params: bad sha1 prefix")
+	}
+
+	//解 client_DH_inner_data
+	clientDH := parseClientDHInnerData(data)
 	if clientDH == nil {
 		return nil, errors.New("set_client_DH_params: failed to parse client_DH_inner_data")
 	}
@@ -256,6 +263,7 @@ func (h *Handshake) SetClientDHParams(st *HandshakeState, req *SetDHInput) (*TLD
 
 	st.AuthKey = authKey
 	st.AuthKeyID = int64(binary.LittleEndian.Uint64(SHA1Sum(authKey)[12:20]))
+	st.ServerSalt = serverSaltFromNonces(st.NewNonce, st.ServerNonce)
 
 	//build dh_gen_ok
 	return &TLDhGenOk{
@@ -263,6 +271,37 @@ func (h *Handshake) SetClientDHParams(st *HandshakeState, req *SetDHInput) (*TLD
 		ServerNonce:   st.ServerNonce,
 		NewNonceHash1: calcNewNonceHash(st.NewNonce, authKey, 0x01),
 	}, nil
+}
+
+//sha1(data)+data+0-15随机padding里找data
+func guessDataWithHash(dataWithHash []byte) []byte {
+	if len(dataWithHash) <= sha1.Size {
+		return nil
+	}
+	h := dataWithHash[:sha1.Size]
+	for i := 0; i < 16; i++ {
+		if len(dataWithHash)-i < sha1.Size {
+			return nil
+		}
+		data := dataWithHash[sha1.Size : len(dataWithHash)-i]
+		sum := sha1.Sum(data)
+		if bytes.Equal(sum[:], h) {
+			return data
+		}
+	}
+	return nil
+}
+
+//server salt = new_nonce[0:8] xor server_nonce[0:8]
+func serverSaltFromNonces(newNonce, serverNonce []byte) int64 {
+	if len(newNonce) < 8 || len(serverNonce) < 8 {
+		return 0
+	}
+	var buf [8]byte
+	for i := 0; i < 8; i++ {
+		buf[i] = newNonce[i] ^ serverNonce[i]
+	}
+	return int64(binary.LittleEndian.Uint64(buf[:]))
 }
 
 //握手 tl 类型
