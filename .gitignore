@@ -1,0 +1,6 @@
+#keys
+server.key.pem
+server.pub.pem
+
+#sys file
+.DS_Store
