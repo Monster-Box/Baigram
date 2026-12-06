@@ -76,6 +76,10 @@ func main() {
 	}
 
 	dispatcher := rpc.NewDispatcher(nil)
+	//load countries
+	if err := rpc.LoadCountries("data/countries.json"); err != nil {
+		slog.Warn("load countries", "err", err)//没有也不能崩溃，继续启动
+	}
 	cfg := gateway.Config{
 		TCPAddr: net.JoinHostPort(host, tcpPort),
 		WSSAddr: net.JoinHostPort(host, wssPort),
