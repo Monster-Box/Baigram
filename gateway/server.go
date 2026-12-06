@@ -45,6 +45,7 @@ type Config struct {
 	TrustProxy              bool
 	OutboundQueue           int
 	Logger                  *slog.Logger
+	RPC                     RPCDispatcher //optional layerx-backed rpc layer
 }
 
 // Server owns listeners, connection table and the shared mtp state.
@@ -119,7 +120,7 @@ func New(cfg Config, keyring *mtp.Keyring) *Server {
 		cancel:     cancel,
 		conns:      make(map[uint64]*Conn),
 	}
-	s.dispatch = newV1Dispatch(s.handshake, s.sessions, s.binding, logger)
+	s.dispatch = newV1Dispatch(s.handshake, s.sessions, s.binding, cfg.RPC, ctx, logger)
 	return s
 }
 

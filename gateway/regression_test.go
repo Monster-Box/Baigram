@@ -270,7 +270,7 @@ func TestHandshakeFloodLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	hs := mtp.NewHandshake(kr)
-	d := newV1Dispatch(hs, mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil)
+	d := newV1Dispatch(hs, mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
 	c := createConnectionState(1, stubWire{}, 64)
 	c.setCodec(stubCodec{})
 
@@ -335,7 +335,7 @@ func TestGzipExpansionBudgetShared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := newV1Dispatch(mtp.NewHandshake(kr), mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil)
+	d := newV1Dispatch(mtp.NewHandshake(kr), mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
 	c := createConnectionState(4, stubWire{}, 64)
 	c.setCodec(stubCodec{})
 
@@ -507,7 +507,7 @@ func TestDHFinalFloodCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := newV1Dispatch(mtp.NewHandshake(kr), mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil)
+	d := newV1Dispatch(mtp.NewHandshake(kr), mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
 	c := createConnectionState(7, stubWire{}, 4)
 	c.setCodec(stubCodec{})
 	body := encodeTL(t, &mt.SetClientDHParamsRequest{})

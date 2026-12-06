@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"//add context
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -48,12 +49,19 @@ type Dispatch interface {
 	OnClose(connID uint64)
 }
 
+//处理rpc encoded
+type RPCDispatcher interface {
+	Handle(ctx context.Context, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error)
+}
+
 // v1Dispatch does handshake, ping, ack and container/gzip only.
 // real methods get a 500 inside rpc_result until the rpc layer lands.
 type v1Dispatch struct {
 	handshake *mtp.Handshake
 	sessions  *mtp.SessionManager
 	binding   *mtp.ConnectionBinding
+	rpc       RPCDispatcher
+	ctx       context.Context
 	log       *slog.Logger
 }
 
@@ -61,12 +69,16 @@ func newV1Dispatch(
 	handshake *mtp.Handshake,
 	sessions *mtp.SessionManager,
 	binding *mtp.ConnectionBinding,
+	rpc RPCDispatcher,
+	ctx context.Context,
 	log *slog.Logger,
 ) *v1Dispatch {
 	return &v1Dispatch{
 		handshake: handshake,
 		sessions:  sessions,
 		binding:   binding,
+		rpc:       rpc,
+		ctx:       ctx,
 		log:       log,
 	}
 }
@@ -448,6 +460,20 @@ func (d *v1Dispatch) handleBody(
 		return d.handleGetFutureSalts(c, sess, env, msgID, body)
 
 	default:
+		//layerx rpc seam
+		if d.rpc != nil {
+			result, err := d.rpc.Handle(d.ctx, sess, env, msgID, ctor, body)
+			if err != nil {
+				return err
+			}
+			if result != nil {
+				enc, err := sess.EncryptResponse(env, result)
+				if err != nil {
+					return err
+				}
+				return c.Send(enc)
+			}
+		}
 		// an rpc answer must always be rpc_result{req_msg_id, result}
 		enc, err := sess.EncryptResponse(env,
 			mtp.RPCResult(msgID, mtp.RPCError(500, "NOT_IMPLEMENTED")))
