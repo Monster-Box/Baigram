@@ -1,0 +1,98 @@
+package rpc
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+)
+
+//兜底config
+var (
+	configMu       sync.RWMutex
+	configDCIP     = "127.0.0.1"
+	configDCPort   = 9442
+	configTestMode = false
+	configMePrefix = "https://mepage.tv11.us/"
+)
+
+func SetConfigOverride(ip string, port int, testMode bool) {
+	configMu.Lock()
+	if ip != "" {
+		configDCIP = ip
+	}
+	if port > 0 {
+		configDCPort = port
+	}
+	configTestMode = testMode
+	configMu.Unlock()
+}
+
+//set the me_url_prefix served to clients
+func SetMePrefix(prefix string) {
+	configMu.Lock()
+	if prefix != "" {
+		configMePrefix = prefix
+	}
+	configMu.Unlock()
+}
+
+//tg.Config from scratch
+func buildConfig() *tg.Config {
+	configMu.RLock()
+	ip, port, testMode, mePrefix := configDCIP, configDCPort, configTestMode, configMePrefix
+	configMu.RUnlock()
+
+	now := time.Now()
+	c := &tg.Config{
+		Date:                       int(now.Unix()),
+		Expires:                    int(now.Add(24 * time.Hour).Unix()),
+		TestMode:                   testMode,
+		ThisDC:                     1,
+		DCOptions:                  []tg.DCOption{{ID: 1, IPAddress: ip, Port: port, Static: true}},
+		//DCTxtDomainName left empty
+		ChatSizeMax:                200,
+		MegagroupSizeMax:           200000,
+		ForwardedCountMax:          100,
+		OnlineUpdatePeriodMs:       210000,
+		OfflineBlurTimeoutMs:       5000,
+		OfflineIdleTimeoutMs:       30000,
+		OnlineCloudTimeoutMs:       300000,
+		NotifyCloudDelayMs:         30000,
+		NotifyDefaultDelayMs:       1500,
+		PushChatPeriodMs:           60000,
+		PushChatLimit:              2,
+		EditTimeLimit:              172800,
+		RevokeTimeLimit:            2147483647,
+		RevokePmTimeLimit:          2147483647,
+		RatingEDecay:               2419200,
+		StickersRecentLimit:        200,
+		ChannelsReadMediaPeriod:    604800,
+		CallReceiveTimeoutMs:       20000,
+		CallRingTimeoutMs:          90000,
+		CallConnectTimeoutMs:       30000,
+		CallPacketTimeoutMs:        10000,
+		MeURLPrefix:                mePrefix,
+		CaptionLengthMax:           1024,
+		MessageLengthMax:           4096,
+		WebfileDCID:                1,
+	}
+	//conditional fields needset Flags bits
+	c.SetDefaultP2PContacts(true)
+	c.SetRevokePmInbox(true)
+	c.SetGifSearchUsername("gif")
+	c.SetVenueSearchUsername("foursquare")
+	c.SetImgSearchUsername("bing")
+	return c
+}
+
+//wires help.getConfig
+func registerConfigHandler(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymHelpGetConfig, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		return buildConfig(), nil
+	}); err != nil {
+		d.log.Warn("rpc: register getConfig", "err", err)
+	}
+}

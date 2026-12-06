@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -67,6 +68,8 @@ func main() {
 	tcpPort := get("TCP_PORT", "9442")
 	wssPort := get("WSS_PORT", "8080")
 	testMode := get("TEST_MODE", "false")//默认不开启测试
+	mePrefix := get("ME_PREFIX", "https://mepage.tv11.us/")
+	mapboxToken := get("MAPBOX_TOKEN", "")
 
 	//加载pem文件
 	kr, err := mtp.LoadKeyring("server.key.pem")
@@ -80,6 +83,11 @@ func main() {
 	if err := rpc.LoadCountries("data/countries.json"); err != nil {
 		slog.Warn("load countries", "err", err)//没有也不能崩溃，继续启动
 	}
+	rpc.SetMapboxToken(mapboxToken)//注入mapbox public token
+	rpc.InitAnonAppConfig()//从生成的Go代码构建anon appconfig
+	tcpNum, _ := strconv.Atoi(tcpPort)
+	rpc.SetConfigOverride(host, tcpNum, testMode == "true" || testMode == "1")
+	rpc.SetMePrefix(mePrefix)
 	cfg := gateway.Config{
 		TCPAddr: net.JoinHostPort(host, tcpPort),
 		WSSAddr: net.JoinHostPort(host, wssPort),

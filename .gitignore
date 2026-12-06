@@ -13,3 +13,6 @@ baigram.exe
 
 #redis
 /.redis
+
+#login appconfig 
+/data/appconfig.json
