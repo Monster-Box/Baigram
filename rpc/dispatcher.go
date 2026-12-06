@@ -5,12 +5,16 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tgerr"
 
+	"github.com/Monster-Box/Baigram/database"
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
@@ -21,21 +25,63 @@ const defaultLayer = layerx.L228
 const layerMaxBody = 1 << 20
 
 type Dispatcher struct {
-	table  *layerx.Table
-	log    *slog.Logger
+	table *layerx.Table
+	log   *slog.Logger
 	//apiValid checks api_id/api_hash pair, set by main before Start
 	apiValid func(int32, string) bool
 	//knownApp checks api_id only, set by main before Start
 	knownApp func(int32) bool
+	//store backs auth handlers
+	store *database.Store
+	//sessions resolves perm auth keys for auth.bindTempAuthKey
+	sessions *mtp.SessionManager
+	//fix: temp auth_key hex -> perm auth_key hex (PFS binding)
+	tempMu          sync.Mutex
+	tempKeyBindings map[string]string
 }
 
 func NewDispatcher(log *slog.Logger) *Dispatcher {
 	if log == nil {
 		log = slog.Default()
 	}
-	d := &Dispatcher{table: layerx.NewTable(), log: log}
+	d := &Dispatcher{table: layerx.NewTable(), log: log, tempKeyBindings: make(map[string]string)}
 	registerAuthHandlers(d)
+	registerBindTempAuthKeyHandler(d)
+	registerEmptyDialogsHandlers(d)
 	return d
+}
+
+// SetStore injects the MySQL/Redis store used by auth handlers.
+func (d *Dispatcher) SetStore(st *database.Store) { d.store = st }
+
+// SetSessions injects the shared session manager used to resolve perm keys.
+func (d *Dispatcher) SetSessions(m *mtp.SessionManager) { d.sessions = m }
+
+type sessionContextKey struct{}
+
+// withRPCSession carries the mtp session into layerx handlers.
+func withRPCSession(ctx context.Context, sess *mtp.Session) context.Context {
+	if sess == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionContextKey{}, sess)
+}
+
+// rpcSession returns the session bound to this request, if any.
+func rpcSession(ctx context.Context) *mtp.Session {
+	s, _ := ctx.Value(sessionContextKey{}).(*mtp.Session)
+	return s
+}
+
+// apiAllowed reports whether this client app may request auth codes.
+func (d *Dispatcher) apiAllowed(id int, hash string) bool {
+	if d.apiValid == nil {
+		return true //fix: no validator configured, keep legacy clients working
+	}
+	if d.knownApp != nil && !d.knownApp(int32(id)) {
+		return false
+	}
+	return d.apiValid(int32(id), hash)
 }
 
 //SetAPIValidator injects api_id/api_hash validation from store layer.
@@ -71,16 +117,19 @@ func unzipLimited(data []byte) ([]byte, error) {
 	return out, nil
 }
 
-//Handle implements gateway.RPCDispatcher.
-//body is already wrapper-stripped by gateway's UnwrapWithBudget; layerx sees the raw ctor.
+// Handle implements gateway.RPCDispatcher.
+// body is already wrapper-stripped by gateway's UnwrapWithBudget; layerx sees the raw ctor.
 func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error) {
-	taken, err := d.table.TakeOpt(sessionLayer(sess), &bin.Buffer{Buf: body}, layerx.Opts{Unzip: unzipLimited})
+	layer := sessionLayer(sess)
+	taken, err := d.table.TakeOpt(layer, &bin.Buffer{Buf: body}, layerx.Opts{Unzip: unzipLimited})
 	if err != nil {
-		if !errors.Is(err, layerx.ErrOdd) {
-			d.log.Debug("rpc: layerx take", "err", err, "ctor", ctor)
-		}
+		//fix: log every take failure so we can see which ctor the client sends
+		d.log.Debug("rpc: take failed", "ctor", fmt.Sprintf("0x%08x", ctor), "layer", layer, "err", err)
 		return nil, nil // not migrated, gateway falls back to 500
 	}
+
+	sym := taken.Mark().Sym()
+	d.log.Debug("rpc: request", "sym", layerx.SymName(sym), "layer", layer, "ctor", ctor)
 
 	//capture layer from invokeWithLayer wrapper if present
 	for _, w := range taken.Wraps() {
@@ -89,8 +138,12 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 		}
 	}
 
-	out, err := d.table.Serve(ctx, taken)
+	out, err := d.table.Serve(withRPCSession(ctx, sess), taken)
 	if err != nil {
+		var rpcErr *tgerr.Error
+		if errors.As(err, &rpcErr) {
+			return mtp.RPCResult(msgID, mtp.RPCError(int32(rpcErr.Code), rpcErr.Message)), nil
+		}
 		d.log.Debug("rpc: handler error", "sym", layerx.SymName(taken.Mark().Sym()), "err", err)
 		return mtp.RPCResult(msgID, mtp.RPCError(500, "INTERNAL_SERVER_ERROR")), nil
 	}

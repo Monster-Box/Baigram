@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
@@ -493,13 +494,16 @@ func TestRegisterRawAuthKeyRejectsInvalid(t *testing.T) {
 		t.Fatal("short key must return nil")
 	}
 
-	hexID := "0101010101010101"
+	_, hexID := AuthKeyIDFromKey(key)
 	s := m.RegisterRawAuthKeyWithSalt(hexID, key, 42)
 	if s == nil || s.ServerSalt() != 42 {
 		t.Fatalf("valid register failed: %v", s)
 	}
 	if again := m.RegisterRawAuthKey(hexID, key); again != s {
 		t.Fatal("existing session must be reused")
+	}
+	if bad := m.RegisterRawAuthKey("0101010101010101", key); bad != nil {
+		t.Fatal("mismatched auth_key_id must be rejected")
 	}
 }
 
@@ -560,5 +564,35 @@ func TestReadEnvelopeRejectsBadLengths(t *testing.T) {
 	binary.LittleEndian.PutUint32(bad[28:32], 4)
 	if _, err := ReadEnvelope(bad); !errors.Is(err, ErrBadLength) {
 		t.Fatalf("padding err = %v, want ErrBadLength", err)
+	}
+}
+
+func TestRegisterStoredAuthKey(t *testing.T) {
+	key := make([]byte, 256)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	id, hexID := AuthKeyIDFromKey(key)
+	m := NewSessionManager()
+	sess, err := m.RegisterStored(StoredAuthKey{
+		AuthKeyIDHex: hexID, AuthKey: key, UserID: 42,
+		KeyType: AuthKeyTypePerm, ServerSalt: 7, CreatedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("register stored: %v", err)
+	}
+	if sess.AuthKeyID() != id || sess.UserID() != 42 || sess.ServerSalt() != 7 {
+		t.Fatalf("stored key state lost: id=%d user=%d salt=%d", sess.AuthKeyID(), sess.UserID(), sess.ServerSalt())
+	}
+	if _, err := m.RegisterStored(StoredAuthKey{
+		AuthKeyIDHex: hexID, AuthKey: key, KeyType: AuthKeyTypeTemp, CreatedAt: time.Now(),
+	}); err == nil {
+		t.Fatal("temp key must never be restored")
+	}
+	if _, err := m.RegisterStored(StoredAuthKey{
+		AuthKeyIDHex: "0101010101010101", AuthKey: key,
+		KeyType: AuthKeyTypePerm, CreatedAt: time.Now(),
+	}); err == nil {
+		t.Fatal("mismatched auth_key_id must be rejected")
 	}
 }

@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
@@ -24,8 +26,8 @@ const (
 	defaultInboundBudget             = 512 << 20
 	defaultWSReadLimit               = 4 << 20
 	defaultOutboundQueue             = 256
-	defaultMaxConnsPerIP             = 64
-	defaultMaxTotalConns             = 4096
+	defaultMaxConnsPerIP             = 16//降低
+	defaultMaxTotalConns             = 16384//提高
 	defaultHandshakeConcurrencyLimit = 256
 )
 
@@ -46,6 +48,8 @@ type Config struct {
 	OutboundQueue           int
 	Logger                  *slog.Logger
 	RPC                     RPCDispatcher //optional layerx-backed rpc layer
+	Redis                   *redis.Client //optional shared connection limiter
+	RedisLimitPrefix        string
 }
 
 // Server owns listeners, connection table and the shared mtp state.
@@ -114,15 +118,24 @@ func New(cfg Config, keyring *mtp.Keyring) *Server {
 		sessions:   mtp.NewSessionManager(),
 		binding:    mtp.NewConnectionBinding(),
 		budget:     mtp.NewBudget(cfg.InboundBudget),
-		limiter:    newLimiter(cfg.MaxConnsPerIP, cfg.MaxTotalConns),
+		limiter:    newLimiter(cfg.MaxConnsPerIP, cfg.MaxTotalConns, logger),
 		handshakes: make(chan struct{}, cfg.MaxConcurrentHandshakes),
 		ctx:        ctx,
 		cancel:     cancel,
 		conns:      make(map[uint64]*Conn),
 	}
+	s.limiter.useRedis(cfg.Redis, cfg.RedisLimitPrefix)
 	s.dispatch = newV1Dispatch(s.handshake, s.sessions, s.binding, cfg.RPC, ctx, logger)
 	return s
 }
+
+// RegisterStoredAuthKey restores a persisted permanent key before Start.
+func (s *Server) RegisterStoredAuthKey(k mtp.StoredAuthKey) (*mtp.Session, error) {
+	return s.sessions.RegisterStored(k)
+}
+
+// SessionManager exposes the shared session manager for rpc handlers.
+func (s *Server) SessionManager() *mtp.SessionManager { return s.sessions }
 
 // Start binds both listeners and launches the loops. Non blocking.
 func (s *Server) Start() error {

@@ -1,0 +1,148 @@
+package rpc
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/mtp"
+)
+
+// authKeyIDBytes renders an auth_key_id as its 8 little-endian wire bytes.
+func authKeyIDBytes(id int64) []byte {
+	b := make([]byte, 8)
+	binary.LittleEndian.PutUint64(b, uint64(id))
+	return b
+}
+
+// registerBindTempAuthKeyHandler wires auth.bindTempAuthKey. tdesktop negotiates
+// a temp (PFS) key right after the perm key and binds it here; without this
+// handler every connection retries the bind forever.
+func registerBindTempAuthKeyHandler(d *Dispatcher) {
+	err := d.table.Add(layerx.SymAuthBindTempAuthKey, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.AuthBindTempAuthKeyRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		sess := rpcSession(ctx)
+		if sess == nil {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		if !d.verifyTempAuthKeyBinding(req.PermAuthKeyID, req.Nonce, req.ExpiresAt, req.EncryptedMessage, sess) {
+			return nil, authErr(400, "ENCRYPTED_MESSAGE_INVALID")
+		}
+
+		tmpHex := hex.EncodeToString(sess.AuthKeyIDBytes())
+		permHex := hex.EncodeToString(authKeyIDBytes(req.PermAuthKeyID))
+		d.tempMu.Lock()
+		d.tempKeyBindings[tmpHex] = permHex
+		d.tempMu.Unlock()
+
+		//fix: the temp session inherits the login from its perm key
+		if perm := d.permSessionFor(sess); perm != nil && perm.UserID() != 0 {
+			sess.SetUserID(perm.UserID())
+		}
+
+		d.log.Debug("rpc: bind temp auth key", "tmp", tmpHex, "perm", permHex)
+		return &tg.BoolTrue{}, nil
+	})
+	if err != nil {
+		d.log.Warn("rpc: register bindTempAuthKey", "err", err)
+	}
+}
+
+// verifyTempAuthKeyBinding decrypts the binding message with the permanent key
+// and checks the inner bind_auth_key_inner against the request and the session.
+func (d *Dispatcher) verifyTempAuthKeyBinding(permID, nonce int64, expiresAt int, encrypted []byte, sess *mtp.Session) bool {
+	if permID == 0 || len(encrypted) < 24 || d.sessions == nil {
+		return false
+	}
+	permBytes := authKeyIDBytes(permID)
+	if !bytes.Equal(encrypted[:8], permBytes) {
+		return false
+	}
+	permSess, err := d.sessions.GetSessionByAuthKeyID(permBytes)
+	if err != nil {
+		return false
+	}
+
+	inner, err := mtp.OpenBind(permSess.AuthKey.AuthKey, encrypted)
+	if err != nil {
+		return false
+	}
+	if len(inner) >= 4 && binary.LittleEndian.Uint32(inner) == mtp.CtorMsgContainer {
+		inner = firstContainerBody(inner)
+	}
+
+	r := mtp.NewTLReader(inner)
+	ctor, err := r.ReadUint32()
+	if err != nil || ctor != mtp.CtorBindAuthKeyInner {
+		return false
+	}
+	innerNonce, err := r.ReadInt64()
+	if err != nil {
+		return false
+	}
+	innerTemp, err := r.ReadInt64()
+	if err != nil {
+		return false
+	}
+	innerPerm, err := r.ReadInt64()
+	if err != nil {
+		return false
+	}
+	// temp_session_id + expires_at are informational; nonce/temp/perm must match
+	return innerNonce == nonce && innerTemp == sess.AuthKeyID() && innerPerm == permID
+}
+
+// firstContainerBody returns the body of the first message in a msg_container.
+func firstContainerBody(body []byte) []byte {	r := mtp.NewTLReader(body)
+	if _, err := r.ReadUint32(); err != nil {
+		return nil
+	}
+	count, err := r.ReadInt32()
+	if err != nil || count <= 0 {
+		return nil
+	}
+	if _, err := r.ReadInt64(); err != nil {
+		return nil
+	}
+	if _, err := r.ReadInt32(); err != nil {
+		return nil
+	}
+	n, err := r.ReadInt32()
+	if err != nil || n <= 0 {
+		return nil
+	}
+	b, err := r.ReadNBytes(int(n))
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// permSessionFor resolves the permanent key a temp session was bound to.
+func (d *Dispatcher) permSessionFor(temp *mtp.Session) *mtp.Session {
+	if d.sessions == nil || temp == nil || temp.AuthKey == nil {
+		return nil
+	}
+	d.tempMu.Lock()
+	permHex, ok := d.tempKeyBindings[temp.AuthKey.AuthKeyIDHex()]
+	d.tempMu.Unlock()
+	if !ok {
+		return nil
+	}
+	permBytes, err := hex.DecodeString(permHex)
+	if err != nil {
+		return nil
+	}
+	perm, err := d.sessions.GetSessionByAuthKeyID(permBytes)
+	if err != nil {
+		return nil
+	}
+	return perm
+}

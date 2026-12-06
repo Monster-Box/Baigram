@@ -133,6 +133,12 @@ type Session struct {
 	//initConnection 带的语言 给服务端渲染用
 	langPack string
 	langCode string
+
+	//登录后的 user_id, 0 表示未登录
+	userID int64
+
+	//最近一条加密帧的客户端 ip, 给应用层限流用
+	lastIP string
 }
 
 // 新建 session 随机 id 和 salt
@@ -165,6 +171,34 @@ func (s *Session) AuthKeyIDBytes() []byte { return s.AuthKey.AuthKeyIDBytes() }
 
 // auth_key_id
 func (s *Session) AuthKeyID() int64 { return s.AuthKey.AuthKeyID }
+
+//SetLastIP remembers where the latest encrypted frame came from.
+func (s *Session) SetLastIP(ip string) {
+	s.mu.Lock()
+	s.lastIP = ip
+	s.mu.Unlock()
+}
+
+//LastIP returns the client ip of the latest encrypted frame.
+func (s *Session) LastIP() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastIP
+}
+
+//SetUserID binds a logged-in user to this session.
+func (s *Session) SetUserID(id int64) {
+	s.mu.Lock()
+	s.userID = id
+	s.mu.Unlock()
+}
+
+//UserID returns the logged-in user id, zero when anonymous.
+func (s *Session) UserID() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.userID
+}
 
 // 最近 salt
 func (s *Session) LastSalt() int64 {
@@ -463,6 +497,48 @@ func (m *SessionManager) RegisterAuthKey(authKey *AuthKeyInfo) (*Session, error)
 	return sess, nil
 }
 
+//StoredAuthKey is one validated row restored from the database.
+type StoredAuthKey struct {
+	AuthKeyIDHex string
+	AuthKey      []byte
+	UserID       int64
+	KeyType      int
+	ServerSalt   int64
+	ExpiresIn    int
+	CreatedAt    time.Time
+}
+
+//RegisterStored restores a permanent auth key with its original salt and user.
+func (m *SessionManager) RegisterStored(k StoredAuthKey) (*Session, error) {
+	//fix: no temp key may ever be restored as a login credential
+	if k.KeyType != AuthKeyTypePerm {
+		return nil, fmt.Errorf("mtp: refuse stored key type=%d", k.KeyType)
+	}
+	id, derived := AuthKeyIDFromKey(k.AuthKey)
+	if derived == "" || derived != k.AuthKeyIDHex {
+		return nil, fmt.Errorf("mtp: stored auth_key_id mismatch")
+	}
+	if k.ExpiresIn > 0 && time.Since(k.CreatedAt) > time.Duration(k.ExpiresIn)*time.Second {
+		return nil, fmt.Errorf("mtp: stored auth key expired")
+	}
+	info := NewAuthKeyInfoWithSalt(id, k.AuthKey, k.KeyType, k.ServerSalt)
+	if info == nil {
+		return nil, fmt.Errorf("mtp: bad stored auth key")
+	}
+	info.CreatedAt = k.CreatedAt
+	info.ExpiresIn = int32(k.ExpiresIn)
+	sess := NewSession(info)
+	sess.SetUserID(k.UserID)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if old, ok := m.sessions[k.AuthKeyIDHex]; ok {
+		return old, nil
+	}
+	m.sessions[k.AuthKeyIDHex] = sess
+	return sess, nil
+}
+
 // 从 db 来的原始 auth key 有就返回 没有就建
 // 旧salt 随机
 func (m *SessionManager) RegisterRawAuthKey(authKeyIDHex string, key []byte) *Session {
@@ -479,6 +555,11 @@ func (m *SessionManager) RegisterRawAuthKeyWithSalt(authKeyIDHex string, key []b
 	if err != nil || len(raw) != 8 {
 		return nil
 	}
+	id, derived := AuthKeyIDFromKey(key)
+	//fix: reject mismatched auth_key_id from a tampered store
+	if derived == "" || derived != authKeyIDHex {
+		return nil
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -487,7 +568,7 @@ func (m *SessionManager) RegisterRawAuthKeyWithSalt(authKeyIDHex string, key []b
 		return sess
 	}
 	info := &AuthKeyInfo{
-		AuthKeyID:   int64(binary.LittleEndian.Uint64(raw)),
+		AuthKeyID:   id,
 		AuthKey:     key,
 		AuthKeyType: AuthKeyTypePerm,
 		ServerSalt:  serverSalt,

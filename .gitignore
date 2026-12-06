@@ -16,3 +16,7 @@ baigram.exe
 
 #login appconfig 
 /data/appconfig.json
+
+#logs
+baigram.err.log
+baigram.out.log

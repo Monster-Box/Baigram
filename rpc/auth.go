@@ -1,8 +1,225 @@
 package rpc
-//auth key rpcs
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/Monster-Box/Baigram/database"
+	"github.com/Monster-Box/Baigram/mtp"
+)
+
+// auth key rpcs
 func registerAuthHandlers(d *Dispatcher) {
-	registerCountriesHandler(d)//国家列表
-	registerConfigHandler(d)//help.getConfig
-	registerAppConfigHandler(d)//help.getAppConfig
-	//todo
+	registerCountriesHandler(d) //国家列表
+	registerConfigHandler(d)    //help.getConfig
+	registerAppConfigHandler(d) //help.getAppConfig
+	registerSendCodeHandler(d)  //auth.sendCode
+	registerSignInHandler(d)    //auth.signIn
+	registerSignUpHandler(d)    //auth.signUp
+}
+
+func authErr(code int, msg string) error { return tgerr.New(code, msg) }
+
+func authStore(d *Dispatcher) (*database.Store, error) {
+	if d.store == nil {
+		return nil, authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
+	return d.store, nil
+}
+
+// auth.sendCode: always SMS, test code goes to the log
+func registerSendCodeHandler(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymAuthSendCode, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.AuthSendCodeRequest)
+		if !ok {
+			return nil, authErr(400, "REQUEST_INVALID")
+		}
+		if !d.apiAllowed(req.APIID, req.APIHash) {
+			return nil, authErr(400, "API_ID_INVALID")
+		}
+		phone := strings.TrimSpace(req.PhoneNumber)
+		if phone == "" {
+			return nil, authErr(400, "PHONE_NUMBER_INVALID")
+		}
+
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		ip := ""
+		if sess := rpcSession(ctx); sess != nil {
+			ip = sess.LastIP()
+		}
+		if err := st.AllowSendCode(ctx, phone, ip); err != nil {
+			if errors.Is(err, database.ErrSendCodeFlood) {
+				return nil, authErr(429, "FLOOD_WAIT_60")
+			}
+			return nil, err
+		}
+		testMode := testModeEnabled()
+		code, hash, err := st.SaveCode(ctx, phone, testMode)
+		if err != nil {
+			return nil, err
+		}
+		if testMode {
+			//fix: no sms gateway, print the code instead
+			d.log.Info("auth: test verification code", "phone", phone, "code", code, "hash", hash)
+		}
+
+		out := &tg.AuthSentCode{
+			Type:          &tg.AuthSentCodeTypeSMS{Length: len(code)},
+			PhoneCodeHash: hash,
+		}
+		out.SetNextType(&tg.AuthCodeTypeSMS{})
+		out.SetTimeout(60)
+		return out, nil
+	}); err != nil {
+		d.log.Warn("rpc: register sendCode", "err", err)
+	}
+}
+
+// auth.signIn: existing phone logs in, new phone gets signUpRequired
+func registerSignInHandler(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymAuthSignIn, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.AuthSignInRequest)
+		if !ok {
+			return nil, authErr(400, "REQUEST_INVALID")
+		}
+		phone := strings.TrimSpace(req.PhoneNumber)
+		if phone == "" {
+			return nil, authErr(400, "PHONE_NUMBER_INVALID")
+		}
+		hash := req.PhoneCodeHash
+		code, hasCode := req.GetPhoneCode()
+		if !hasCode || code == "" {
+			return nil, authErr(400, "PHONE_CODE_EMPTY")
+		}
+
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		storedPhone, err := st.PhoneForHash(ctx, hash)
+		if errors.Is(err, redis.Nil) || errors.Is(err, database.ErrCodeNotFound) {
+			return nil, authErr(400, "PHONE_CODE_HASH_INVALID")
+		}
+		if err != nil {
+			return nil, err
+		}
+		//fix: desktop normalizes phone between sendCode and signIn, hash is the identity
+		_ = phone
+		if err := st.VerifyCode(ctx, hash, code); err != nil {
+			switch {
+			case errors.Is(err, database.ErrCodeTooManyAttempts):
+				return nil, authErr(429, "FLOOD_WAIT_60")
+			case errors.Is(err, database.ErrCodeMismatch):
+				return nil, authErr(400, "PHONE_CODE_INVALID")
+			default:
+				return nil, authErr(400, "PHONE_CODE_EXPIRED")
+			}
+		}
+
+		u, err := st.GetUserByPhone(ctx, storedPhone)
+		if errors.Is(err, sql.ErrNoRows) {
+			//fix: let signUp prove the verified hash, no long-lived session state
+			if err := st.MarkPendingSignup(ctx, hash, storedPhone); err != nil {
+				return nil, err
+			}
+			return &tg.AuthAuthorizationSignUpRequired{}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		d.bindSessionUser(ctx, st, u)
+		return authorizationFor(u), nil
+	}); err != nil {
+		d.log.Warn("rpc: register signIn", "err", err)
+	}
+}
+
+// auth.signUp: new account with first/last name from the client
+func registerSignUpHandler(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymAuthSignUp, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.AuthSignUpRequest)
+		if !ok {
+			return nil, authErr(400, "REQUEST_INVALID")
+		}
+		phone := strings.TrimSpace(req.PhoneNumber)
+		if phone == "" {
+			return nil, authErr(400, "PHONE_NUMBER_INVALID")
+		}
+		first := strings.TrimSpace(req.FirstName)
+		if first == "" {
+			return nil, authErr(400, "FIRST_NAME_INVALID")
+		}
+
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		pending, err := st.TakePendingSignup(ctx, req.PhoneCodeHash)
+		if errors.Is(err, database.ErrCodeNotFound) {
+			return nil, authErr(400, "PHONE_CODE_HASH_INVALID")
+		}
+		if err != nil {
+			return nil, err
+		}
+		//fix: signUp may carry a differently formatted phone, trust the verified hash
+		_ = phone
+		u, err := st.GetUserByPhone(ctx, pending)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if u == nil {
+			u, err = st.CreateUser(ctx, pending, first, strings.TrimSpace(req.LastName))
+			if err != nil {
+				return nil, err
+			}
+		}
+		d.bindSessionUser(ctx, st, u)
+		return authorizationFor(u), nil
+	}); err != nil {
+		d.log.Warn("rpc: register signUp", "err", err)
+	}
+}
+
+// bind the auth key on this session to the user and remember who logged in
+func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u *database.User) {
+	sess := rpcSession(ctx)
+	if sess == nil {
+		return
+	}
+	sess.SetUserID(u.ID)
+	perm := sess
+	//fix: login rides the temp key, persist the perm key it was bound to
+	if sess.AuthKey == nil || sess.AuthKey.AuthKeyType != mtp.AuthKeyTypePerm {
+		perm = d.permSessionFor(sess)
+	}
+	if perm == nil || perm.AuthKey == nil {
+		return
+	}
+	perm.SetUserID(u.ID)
+	//fix: salt must match the one used to encrypt this session
+	_ = st.SaveAuthKey(ctx, perm.AuthKey.AuthKeyIDHex(), perm.AuthKey.AuthKey,
+		u.ID, perm.AuthKey.AuthKeyType, perm.ServerSalt(), int(perm.AuthKey.ExpiresIn))
+}
+
+// tg.User for auth.authorization
+func authorizationFor(u *database.User) *tg.AuthAuthorization {
+	user := &tg.User{ID: u.ID}
+	user.SetSelf(true)
+	user.SetFirstName(u.FirstName)
+	user.SetLastName(u.LastName)
+	if u.Username != "" {
+		user.SetUsername(u.Username)
+	}
+	user.SetPhone(u.Phone)
+	return &tg.AuthAuthorization{User: user}
 }

@@ -171,7 +171,9 @@ func (c *Conn) writeItem(it outItem) error {
 	if len(b) == 0 {
 		return nil
 	}
-	return c.w.Write(b)
+	err := c.w.Write(b)
+	slog.Debug("gateway: write", "conn", c.id, "ack", it.ack, "bytes", len(b), "err", err)
+	return err
 }
 
 // idempotent and unblocks both loop

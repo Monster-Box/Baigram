@@ -101,7 +101,8 @@ func (s *Server) acceptTCP(ln net.Listener) {
 		}
 
 		ip := remoteIP(nc.RemoteAddr())
-		if !s.limiter.Acquire(ip) {
+		token, ok := s.limiter.Acquire(ip)
+		if !ok {
 			s.log.Warn("gateway: tcp connection rejected", "ip", ip)
 			_ = nc.Close()
 			continue
@@ -109,7 +110,7 @@ func (s *Server) acceptTCP(ln net.Listener) {
 
 		c := s.createAndRegisterConnection(newTCPWire(nc, s.cfg.IdleTimeout, s.cfg.WriteTimeout))
 		go func() {
-			defer s.limiter.Release(ip)
+			defer s.limiter.Release(ip, token)
 			s.serveConnection(c)
 		}()
 	}

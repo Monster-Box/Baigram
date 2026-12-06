@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"errors"
 	"log/slog"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Monster-Box/Baigram/database"//数据库
 	"github.com/Monster-Box/Baigram/gateway"
 	"github.com/Monster-Box/Baigram/mtp"
 	"github.com/Monster-Box/Baigram/rpc"
@@ -43,7 +45,7 @@ func readEnv(path string) (map[string]string, error) {
 			out[k] = v
 		}
 	}
-	return out, sc.Err()//err
+	return out, sc.Err() //err
 }
 //main func
 func main() {
@@ -64,24 +66,78 @@ func main() {
 		return def
 	}
 
-	host := get("HOST_IP", "127.0.0.1")//如果没用则127.0.0.1
+	host := get("HOST_IP", "127.0.0.1") //如果没用则127.0.0.1
 	tcpPort := get("TCP_PORT", "9442")
 	wssPort := get("WSS_PORT", "8080")
-	testMode := get("TEST_MODE", "false")//默认不开启测试
+	testMode := get("TEST_MODE", "false") //默认不开启测试
 	mePrefix := get("ME_PREFIX", "https://mepage.tv11.us/")
 	mapboxToken := get("MAPBOX_TOKEN", "")
+
+	//数据库配置
+	mysqlPort, _ := strconv.Atoi(get("MYSQL_PORT", "3306"))
+	redisPort, _ := strconv.Atoi(get("REDIS_PORT", "6379"))
+	redisDB, _ := strconv.Atoi(get("REDIS_DB", "0"))
+	getInt := func(k string, def int) int {
+		v, err := strconv.Atoi(get(k, strconv.Itoa(def)))
+		if err != nil {
+			return def
+		}
+		return v
+	}
+
+	//fix: 日志级别，debug 才看得到连接/rpc 细节
+	level := slog.LevelInfo
+	switch strings.ToLower(get("LOG_LEVEL", "info")) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 
 	//加载pem文件
 	kr, err := mtp.LoadKeyring("server.key.pem")
 	if err != nil {
-		slog.Error("load keyring", "err", err)//如果有错误
-		os.Exit(1)//立刻终止
+		slog.Error("load keyring", "err", err) //如果有错误
+		os.Exit(1)                             //立刻终止
 	}
 
+	//连接数据库
+	store, err := database.Open(database.Config{
+		MySQLHost: get("MYSQL_HOST", "127.0.0.1"), MySQLPort: mysqlPort,
+		MySQLUser: get("MYSQL_USER", "root"), MySQLPassword: get("MYSQL_PASSWORD", ""),
+		MySQLDatabase: get("MYSQL_DATABASE", "baigram"),
+		RedisHost:     get("REDIS_HOST", "127.0.0.1"), RedisPort: redisPort,
+		RedisPassword: get("REDIS_PASSWORD", ""), RedisDB: redisDB,
+		SendCodeCooldown:  time.Duration(getInt("SENDCODE_COOLDOWN_SEC", 60)) * time.Second,
+		MaxSendCodePerIP:  getInt("MAX_SENDCODE_PER_IP", 3),
+		MaxSendCodeGlobal: getInt("MAX_SENDCODE_GLOBAL", 0),
+	})
+	if err != nil {
+		slog.Error("database connect", "err", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+	slog.Info("database connected")
+
 	dispatcher := rpc.NewDispatcher(nil)
+	dispatcher.SetStore(store)
+	allowedAPIID, apiIDErr := strconv.Atoi(get("AUTH_API_ID", ""))
+	allowedAPIHash := get("AUTH_API_HASH", "")
+	if apiIDErr == nil && allowedAPIID > 0 && allowedAPIHash != "" {
+		dispatcher.SetAPIValidator(
+			func(id int32) bool { return int(id) == allowedAPIID },
+			func(id int32, hash string) bool {
+				return int(id) == allowedAPIID && subtle.ConstantTimeCompare([]byte(hash), []byte(allowedAPIHash)) == 1
+			},
+		)
+		slog.Info("auth api validation enabled", "api_id", allowedAPIID)
+	}
 	//load countries
 	if err := rpc.LoadCountries("data/countries.json"); err != nil {
-		slog.Warn("load countries", "err", err)//没有也不能崩溃，继续启动
+		slog.Warn("load countries", "err", err) //没有也不能崩溃，继续启动
 	}
 	rpc.SetMapboxToken(mapboxToken)//注入mapbox public token
 	rpc.InitAnonAppConfig()//从生成的Go代码构建anon appconfig
@@ -92,9 +148,36 @@ func main() {
 		TCPAddr: net.JoinHostPort(host, tcpPort),
 		WSSAddr: net.JoinHostPort(host, wssPort),
 		RPC:     dispatcher,
+		Redis:            store.Redis,
+		RedisLimitPrefix: get("LIMIT_KEY_PREFIX", "baigram:limit"),
+		MaxConnsPerIP:    getInt("MAX_CONNS_PER_IP", 16),
+		MaxTotalConns:    getInt("MAX_TOTAL_CONNS", 16384),
 	}
 
 	s := gateway.New(cfg, kr)
+	dispatcher.SetSessions(s.SessionManager())
+	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 10*time.Second)
+	records, loadErr := store.LoadAuthKeyRecords(loadCtx)
+	cancelLoad()
+	if loadErr != nil {
+		slog.Warn("load auth keys", "err", loadErr)
+	} else {
+		loaded := 0
+		for _, r := range records {
+			_, err := s.RegisterStoredAuthKey(mtp.StoredAuthKey{
+				AuthKeyIDHex: r.AuthKeyIDHex, AuthKey: r.AuthKey, UserID: r.UserID,
+				KeyType: r.KeyType, ServerSalt: r.ServerSalt, ExpiresIn: r.ExpiresIn,
+				CreatedAt: r.CreatedAt,
+			})
+			if err != nil {
+				slog.Warn("restore auth key", "id", r.AuthKeyIDHex, "err", err)
+				continue
+			}
+			loaded++
+		}
+		slog.Info("auth keys restored", "loaded", loaded, "total", len(records))
+	}
+
 	if err := s.Start(); err != nil {
 		slog.Error("gateway start", "err", err)
 		os.Exit(1)

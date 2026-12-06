@@ -101,14 +101,14 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 	if len(body) < 4 {
 		return errors.New("gateway: plaintext body too short")
 	}
-	if d.binding.Session(c.ID()) != nil {
-		return errors.New("gateway: plaintext frame after handshake")
+	ctor := binary.LittleEndian.Uint32(body)
+	if ctor == mt.ReqPqMultiRequestTypeID || ctor == mt.ReqPqRequestTypeID {
+		c.hsStart.Store(time.Now().UnixNano())
 	}
 	if err := handshakeAlive(c); err != nil {
 		return err
 	}
 
-	ctor := binary.LittleEndian.Uint32(body)
 	b := bin.Buffer{Buf: body}
 
 	switch ctor {
@@ -116,10 +116,8 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		if c.hsPQ.Add(1) > maxPqRequestsPerHandshake {
 			return errHandshakeExceeded
 		}
-		st, ok := d.handshake.State(c.ID())
-		if !ok {
-			st = d.handshake.Begin(c.ID())
-		}
+		//fix: always start a fresh state; reuse breaks tdesktop's 2nd req_pq
+		st := d.handshake.Begin(c.ID())
 
 		var nonce []byte
 		if ctor == mt.ReqPqMultiRequestTypeID {
@@ -140,6 +138,7 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		if err != nil {
 			return err
 		}
+		d.log.Debug("gateway: handshake req_pq", "conn", c.ID(), "ctor", fmt.Sprintf("0x%08x", ctor), "msg_id", msgID, "body_len", len(body))
 		return c.Send(mtp.WritePlainFrame(mtp.NewMsgID(), res.Encode()))
 
 	case mt.ReqDHParamsRequestTypeID:
@@ -165,6 +164,7 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		if err != nil {
 			return err
 		}
+		d.log.Debug("gateway: handshake req_DH_params", "conn", c.ID())
 		return c.Send(mtp.WritePlainFrame(mtp.NewMsgID(), res.Encode()))
 
 	case mt.SetClientDHParamsRequestTypeID:
@@ -201,6 +201,7 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		}
 		d.binding.Bind(c.ID(), sess)
 		d.handshake.End(c.ID())
+		d.log.Debug("gateway: handshake done", "conn", c.ID(), "msg_id", msgID, "auth_key_id", st.AuthKeyID, "hash1", fmt.Sprintf("%x", res.NewNonceHash1))
 
 		return c.Send(mtp.WritePlainFrame(mtp.NewMsgID(), res.Encode()))
 
@@ -211,10 +212,17 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 
 // OnEncrypted decrypts one frame and routes it.
 func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, needAck bool) error {
+	d.log.Debug("gateway: encrypted frame", "conn", c.ID(), "auth_key_id", fmt.Sprintf("%x", authKeyID), "bytes", len(encrypted))
 	sess, err := d.sessions.GetSessionByAuthKeyID(authKeyID)
 	if err != nil {
+		//fix: unknown key must not kill the conn, client may be mid re-handshake
+		if errors.Is(err, mtp.ErrBadAuthKeyID) {
+			d.log.Debug("gateway: unknown auth_key_id, drop", "conn", c.ID(), "auth_key_id", fmt.Sprintf("%x", authKeyID))
+			return nil
+		}
 		return err
 	}
+	sess.SetLastIP(remoteIP(c.w.RemoteAddr()))//ip
 
 	env, padded, err := sess.DecryptIncomingFrame(encrypted)
 	if err != nil {

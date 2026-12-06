@@ -28,11 +28,12 @@ var wsPaths = []string{
 // upgrades and serves one ws client
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	ip := s.resolveClientIP(r)
-	if !s.limiter.Acquire(ip) {
+	token, ok := s.limiter.Acquire(ip)
+	if !ok {
 		http.Error(w, "too many connections", http.StatusTooManyRequests)
 		return
 	}
-	defer s.limiter.Release(ip)
+	defer s.limiter.Release(ip, token)
 
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols:       []string{"binary"},

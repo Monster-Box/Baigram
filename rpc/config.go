@@ -39,6 +39,12 @@ func SetMePrefix(prefix string) {
 	configMu.Unlock()
 }
 
+func testModeEnabled() bool {//test mode deal
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return configTestMode
+}
+
 //tg.Config from scratch
 func buildConfig() *tg.Config {
 	configMu.RLock()

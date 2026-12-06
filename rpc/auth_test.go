@@ -1,0 +1,183 @@
+package rpc
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
+)
+
+func callAuthRPC(t *testing.T, d *Dispatcher, req bin.Object) layerx.Out {
+	t.Helper()
+	var b bin.Buffer
+	if err := req.Encode(&b); err != nil {
+		t.Fatalf("encode request: %v", err)
+	}
+	taken, err := d.table.TakeOpt(layerx.L228, &b, layerx.Opts{})
+	if err != nil {
+		t.Fatalf("take request: %v", err)
+	}
+	out, err := d.table.Serve(context.Background(), taken)
+	if err != nil {
+		t.Fatalf("rpc %s: %v", layerx.SymName(taken.Mark().Sym()), err)
+	}
+	return out
+}
+
+func TestAuthCodeFlow(t *testing.T) {
+	st, err := database.Open(database.Config{
+		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
+		MySQLDatabase: "baigram",
+		RedisHost:     "127.0.0.1", RedisPort: 6380,
+	})
+	if err != nil {
+		t.Skipf("local mysql/redis not available: %v", err)
+	}
+	defer st.Close()
+
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	d := NewDispatcher(log)
+	d.SetStore(st)
+	SetConfigOverride("127.0.0.1", 9442, true)
+
+	phone := fmt.Sprintf("+86139%08d", time.Now().UnixNano()%100000000)
+	defer st.DB.ExecContext(context.Background(), `DELETE FROM users WHERE phone=?`, phone)
+	defer func() {
+		_ = st.Redis.Del(context.Background(),
+			"auth:sendcode:phone:"+phone, "auth:sendcode:ip:unknown", "auth:sendcode:global").Err()
+	}()
+
+	sent, ok := callAuthRPC(t, d, &tg.AuthSendCodeRequest{
+		PhoneNumber: phone, APIID: 17349, APIHash: "test",
+	}).(*tg.AuthSentCode)
+	if !ok {
+		t.Fatalf("sendCode returned %T", callAuthRPC(t, d, &tg.AuthSendCodeRequest{PhoneNumber: phone}))
+	}
+	if sent.PhoneCodeHash == "" {
+		t.Fatal("empty phone_code_hash")
+	}
+	if _, ok := sent.Type.(*tg.AuthSentCodeTypeSMS); !ok {
+		t.Fatalf("sent code type = %T, want SMS", sent.Type)
+	}
+	if !strings.Contains(logs.String(), "22222") {
+		t.Fatalf("test code was not printed in the log: %s", logs.String())
+	}
+
+	//new phone: code is 22222 in test mode, then signup with names
+	if _, ok := callAuthRPC(t, d, &tg.AuthSignInRequest{
+		PhoneNumber: phone, PhoneCodeHash: sent.PhoneCodeHash, PhoneCode: "22222",
+	}).(*tg.AuthAuthorizationSignUpRequired); !ok {
+		t.Fatal("new phone should require signUp")
+	}
+
+	auth, ok := callAuthRPC(t, d, &tg.AuthSignUpRequest{
+		PhoneNumber: phone, PhoneCodeHash: sent.PhoneCodeHash,
+		FirstName: "Test", LastName: "User",
+	}).(*tg.AuthAuthorization)
+	if !ok {
+		t.Fatal("signUp should return auth.authorization")
+	}
+	user, ok := auth.User.(*tg.User)
+	if !ok || user.ID <= 0 || user.FirstName != "Test" || user.LastName != "User" {
+		t.Fatalf("bad user from signUp: %#v", auth.User)
+	}
+
+	//same phone again: direct login without names
+	//fix: cooldown blocks a second sendCode, issue this hash directly
+	_, secondHash, err := st.SaveCode(context.Background(), phone, true)
+	if err != nil {
+		t.Fatalf("issue second hash: %v", err)
+	}
+	auth2, ok := callAuthRPC(t, d, &tg.AuthSignInRequest{
+		PhoneNumber: phone, PhoneCodeHash: secondHash, PhoneCode: "22222",
+	}).(*tg.AuthAuthorization)
+	if !ok {
+		t.Fatal("existing phone should log in directly")
+	}
+	user2, ok := auth2.User.(*tg.User)
+	if !ok || user2.ID != user.ID {
+		t.Fatalf("login user id = %#v, want %d", auth2.User, user.ID)
+	}
+}
+
+//fix: desktop sends a normalized phone on signIn/signUp, hash must stay the identity
+func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
+	st, err := database.Open(database.Config{
+		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
+		MySQLDatabase: "baigram",
+		RedisHost:     "127.0.0.1", RedisPort: 6380,
+	})
+	if err != nil {
+		t.Skipf("local mysql/redis not available: %v", err)
+	}
+	defer st.Close()
+
+	var logs bytes.Buffer
+	d := NewDispatcher(slog.New(slog.NewTextHandler(&logs, nil)))
+	d.SetStore(st)
+	SetConfigOverride("127.0.0.1", 9442, true)
+	ctx := context.Background()
+
+	phone := fmt.Sprintf("+86 137 %08d", time.Now().UnixNano()%100000000)
+	normalized := strings.NewReplacer(" ", "", "+", "").Replace(phone)
+	defer st.DB.ExecContext(ctx, `DELETE FROM users WHERE phone IN (?,?)`, phone, normalized)
+	defer func() {
+		_ = st.Redis.Del(ctx, "auth:sendcode:phone:"+phone,
+			"auth:sendcode:ip:unknown", "auth:sendcode:global").Err()
+	}()
+
+	sent, ok := callAuthRPC(t, d, &tg.AuthSendCodeRequest{
+		PhoneNumber: phone, APIID: 17349, APIHash: "test",
+	}).(*tg.AuthSentCode)
+	if !ok || sent.PhoneCodeHash == "" {
+		t.Fatalf("sendCode failed: %#v", sent)
+	}
+
+	if _, ok := callAuthRPC(t, d, &tg.AuthSignInRequest{
+		PhoneNumber: normalized, PhoneCodeHash: sent.PhoneCodeHash, PhoneCode: "22222",
+	}).(*tg.AuthAuthorizationSignUpRequired); !ok {
+		t.Fatal("signIn with normalized phone should require signUp")
+	}
+
+	auth, ok := callAuthRPC(t, d, &tg.AuthSignUpRequest{
+		PhoneNumber: normalized, PhoneCodeHash: sent.PhoneCodeHash,
+		FirstName: "Format", LastName: "Test",
+	}).(*tg.AuthAuthorization)
+	if !ok {
+		t.Fatal("signUp with normalized phone should succeed")
+	}
+	user, ok := auth.User.(*tg.User)
+	if !ok {
+		t.Fatalf("bad user from signUp: %#v", auth.User)
+	}
+	// account must be stored under the phone bound to the hash, not the client's variant
+	got, err := st.GetUserByPhone(ctx, phone)
+	if err != nil || got.ID != user.ID {
+		t.Fatalf("canonical phone lookup: got=%v err=%v want id=%d", got, err, user.ID)
+	}
+
+	_, secondHash, err := st.SaveCode(ctx, phone, true)
+	if err != nil {
+		t.Fatalf("issue second hash: %v", err)
+	}
+	again, ok := callAuthRPC(t, d, &tg.AuthSignInRequest{
+		PhoneNumber: normalized, PhoneCodeHash: secondHash, PhoneCode: "22222",
+	}).(*tg.AuthAuthorization)
+	if !ok {
+		t.Fatal("existing phone should log in with normalized phone")
+	}
+	user2, ok := again.User.(*tg.User)
+	if !ok || user2.ID != user.ID {
+		t.Fatalf("login user id = %#v, want %d", again.User, user.ID)
+	}
+}

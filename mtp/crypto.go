@@ -8,6 +8,7 @@ import (
 	"crypto/sha1" //nolint:gosec // mtproto用sha1
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -24,8 +25,8 @@ type IGE struct {
 
 //确保key为32字节
 func NewIGE(key []byte) (*IGE, error) {
-	if len(key) != 32 {//判定
-		return nil, fmt.Errorf("aes-ige: key must be 32 bytes, got %d", len(key))//回nil
+	if len(key) != 32 { //判定
+		return nil, fmt.Errorf("aes-ige: key must be 32 bytes, got %d", len(key)) //回nil
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -257,3 +258,15 @@ var (
 	ErrBadAuthKeyID = errors.New("mtp: auth_key_id not found")
 	ErrDecryptFail  = errors.New("mtp: decryption failed")
 )
+
+//AuthKeyIDFromKey returns the wire auth_key_id and its hex form for a 256-byte key.
+func AuthKeyIDFromKey(key []byte) (int64, string) {
+	if len(key) != 256 {
+		return 0, ""
+	}
+	sum := SHA1Sum(key)
+	id := int64(binary.LittleEndian.Uint64(sum[12:20]))
+	b := make([]byte, 8)
+	binary.LittleEndian.PutUint64(b, uint64(id))
+	return id, hex.EncodeToString(b)
+}
