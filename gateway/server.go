@@ -29,6 +29,7 @@ const (
 	defaultMaxConnsPerIP             = 16//降低
 	defaultMaxTotalConns             = 16384//提高
 	defaultHandshakeConcurrencyLimit = 256
+	limitRenewInterval = 10 * time.Minute
 )
 
 // Config gateway knobs. zero values fall back to sane defaults.
@@ -305,9 +306,24 @@ func (s *Server) waitConns(ctx context.Context) error {
 // createAndRegisterConnection tracks a connection before its serve goroutine runs,
 // so Shutdown can always find and close it.
 func (s *Server) createAndRegisterConnection(w wire) *Conn {
-	c := createConnectionState(s.nextConnID.Add(1), w, s.cfg.OutboundQueue)
+	c := createConnectionState(s.ctx, s.nextConnID.Add(1), w, s.cfg.OutboundQueue)
 	s.registerConn(c)
 	return c
+}
+
+func (s *Server) touchLimit(c *Conn) {
+	if c.limitToken == "" {
+		return
+	}
+	now := time.Now().Unix()
+	last := c.lastLimitRenew.Load()
+	if now-last < int64(limitRenewInterval/time.Second) {
+		return
+	}
+	if !c.lastLimitRenew.CompareAndSwap(last, now) {
+		return
+	}
+	s.limiter.Touch(c.limitIP, c.limitToken)
 }
 
 // serveConnection is the shared read loop for tcp and wss.
@@ -372,6 +388,7 @@ func (s *Server) serveConnection(c *Conn) {
 			}
 			continue
 		}
+		s.touchLimit(c)
 
 		unencrypted := isUnencryptedPayload(payload)
 		if unencrypted {

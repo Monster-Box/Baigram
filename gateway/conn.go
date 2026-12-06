@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net"
@@ -9,6 +10,11 @@ import (
 	"sync/atomic"
 
 	"github.com/Monster-Box/Baigram/mtp"
+)
+
+const (
+	defaultControlQueue = 64
+	defaultRPCQueue = 32
 )
 
 // wire hides the tcp/ws
@@ -49,9 +55,22 @@ type Conn struct {
 	proto atomic.Value //string
 
 	q     chan outItem
+	ctrlQ chan outItem
 	done  chan struct{}
 	once  sync.Once
 	wDone chan struct{}
+	//writeMu serializes codec state
+	writeMu sync.Mutex
+
+	rpcCh     chan rpcJob
+	rpcCtx    context.Context
+	rpcCancel context.CancelFunc
+	rpcOnce   sync.Once
+	rpcQueued atomic.Int64
+
+	limitIP        string
+	limitToken     string
+	lastLimitRenew atomic.Int64
 
 	// handshake abuse counters, only the reader goroutine touches them
 	hsStart atomic.Int64
@@ -64,14 +83,22 @@ type Conn struct {
 	serveDone      chan struct{}
 }
 
-func createConnectionState(id uint64, w wire, queueSize int) *Conn {
+func createConnectionState(ctx context.Context, id uint64, w wire, queueSize int) *Conn {
 	if queueSize <= 0 {
 		queueSize = defaultOutboundQueue
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rpcCtx, rpcCancel := context.WithCancel(ctx)
 	c := &Conn{
 		id:        id,
 		w:         w,
 		q:         make(chan outItem, queueSize),
+		ctrlQ:     make(chan outItem, defaultControlQueue),
+		rpcCh:     make(chan rpcJob, defaultRPCQueue),
+		rpcCtx:    rpcCtx,
+		rpcCancel: rpcCancel,
 		done:      make(chan struct{}),
 		wDone:     make(chan struct{}),
 		serveDone: make(chan struct{}),
@@ -105,22 +132,29 @@ func (c *Conn) Send(payload []byte) error {
 	if len(payload) == 0 {
 		return nil
 	}
-	return c.enqueue(outItem{payload: payload})
+	return c.enqueue(c.q, outItem{payload: payload})
+}
+
+func (c *Conn) SendControl(payload []byte) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	return c.enqueue(c.ctrlQ, outItem{payload: payload})
 }
 
 // queue a transport level quick ack.
 func (c *Conn) QueueQuickAck(token uint32) error {
-	return c.enqueue(outItem{ack: true, token: token})
+	return c.enqueue(c.ctrlQ, outItem{ack: true, token: token})
 }
 
-func (c *Conn) enqueue(it outItem) error {
+func (c *Conn) enqueue(q chan outItem, it outItem) error {
 	select {
 	case <-c.done:
 		return ErrConnectionClosed
 	default:
 	}
 	select {
-	case c.q <- it:
+	case q <- it:
 		return nil
 	default:
 		return ErrSendQueueFull
@@ -140,6 +174,22 @@ func (c *Conn) writeLoop() {
 		select {
 		case <-c.done:
 			return
+		case it := <-c.ctrlQ:
+			if err := c.writeItem(it); err != nil {
+				_ = c.Close()
+				return
+			}
+			continue
+		default:
+		}
+		select {
+		case <-c.done:
+			return
+		case it := <-c.ctrlQ:
+			if err := c.writeItem(it); err != nil {
+				_ = c.Close()
+				return
+			}
 		case it := <-c.q:
 			if err := c.writeItem(it); err != nil {
 				_ = c.Close()
@@ -150,6 +200,9 @@ func (c *Conn) writeLoop() {
 }
 
 func (c *Conn) writeItem(it outItem) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
 	var b []byte
 	if it.ack {
 		qa, ok := c.codec.(mtp.QuickAcker)
@@ -176,10 +229,32 @@ func (c *Conn) writeItem(it outItem) error {
 	return err
 }
 
+//writes a bare protocol error synchronously
+func (c *Conn) SendTerminal(payload []byte) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	if c.codec == nil {
+		_ = c.Close()
+		return ErrConnectionClosed
+	}
+	c.writeMu.Lock()
+	enc, err := c.codec.Encode(payload)
+	if err == nil {
+		err = c.w.Write(enc)
+	}
+	c.writeMu.Unlock()
+	_ = c.Close()
+	return err
+}
+
 // idempotent and unblocks both loop
 func (c *Conn) Close() error {
 	var err error
 	c.once.Do(func() {
+		if c.rpcCancel != nil {
+			c.rpcCancel()
+		}
 		close(c.done)
 		err = c.w.Close()
 	})

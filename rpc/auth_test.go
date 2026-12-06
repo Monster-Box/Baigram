@@ -14,9 +14,22 @@ import (
 	"github.com/gotd/td/tg"
 
 	"github.com/Monster-Box/Baigram/database"
+	"github.com/Monster-Box/Baigram/mtp"
 )
 
 func callAuthRPC(t *testing.T, d *Dispatcher, req bin.Object) layerx.Out {
+	t.Helper()
+	return callRPCAs(t, d, &mtp.Session{}, req)
+}
+
+func callAuthedRPC(t *testing.T, d *Dispatcher, req bin.Object) layerx.Out {
+	t.Helper()
+	sess := &mtp.Session{}
+	sess.SetUserID(1)
+	return callRPCAs(t, d, sess, req)
+}
+
+func callRPCAs(t *testing.T, d *Dispatcher, sess *mtp.Session, req bin.Object) layerx.Out {
 	t.Helper()
 	var b bin.Buffer
 	if err := req.Encode(&b); err != nil {
@@ -26,7 +39,7 @@ func callAuthRPC(t *testing.T, d *Dispatcher, req bin.Object) layerx.Out {
 	if err != nil {
 		t.Fatalf("take request: %v", err)
 	}
-	out, err := d.table.Serve(context.Background(), taken)
+	out, err := d.table.Serve(withRPCSession(context.Background(), sess), taken)
 	if err != nil {
 		t.Fatalf("rpc %s: %v", layerx.SymName(taken.Mark().Sym()), err)
 	}

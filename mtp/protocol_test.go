@@ -584,10 +584,32 @@ func TestRegisterStoredAuthKey(t *testing.T) {
 	if sess.AuthKeyID() != id || sess.UserID() != 42 || sess.ServerSalt() != 7 {
 		t.Fatalf("stored key state lost: id=%d user=%d salt=%d", sess.AuthKeyID(), sess.UserID(), sess.ServerSalt())
 	}
+	tempKey := make([]byte, 256)
+	if _, err := rand.Read(tempKey); err != nil {
+		t.Fatal(err)
+	}
+	tempID, tempHex := AuthKeyIDFromKey(tempKey)
+	tempSess, err := m.RegisterStored(StoredAuthKey{
+		AuthKeyIDHex: tempHex, AuthKey: tempKey, KeyType: AuthKeyTypeTemp,
+		ServerSalt: 9, ExpiresIn: 3600, ExpiresAt: time.Now().Add(time.Hour).Unix(),
+		CreatedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("register stored temp: %v", err)
+	}
+	if tempSess.AuthKeyID() != tempID || tempSess.ServerSalt() != 9 {
+		t.Fatalf("stored temp key state lost: id=%d salt=%d", tempSess.AuthKeyID(), tempSess.ServerSalt())
+	}
+	expiredKey := make([]byte, 256)
+	if _, err := rand.Read(expiredKey); err != nil {
+		t.Fatal(err)
+	}
+	_, expiredHex := AuthKeyIDFromKey(expiredKey)
 	if _, err := m.RegisterStored(StoredAuthKey{
-		AuthKeyIDHex: hexID, AuthKey: key, KeyType: AuthKeyTypeTemp, CreatedAt: time.Now(),
+		AuthKeyIDHex: expiredHex, AuthKey: expiredKey, KeyType: AuthKeyTypeTemp,
+		ExpiresAt: time.Now().Add(-time.Minute).Unix(), CreatedAt: time.Now().Add(-time.Hour),
 	}); err == nil {
-		t.Fatal("temp key must never be restored")
+		t.Fatal("expired temp key must be rejected")
 	}
 	if _, err := m.RegisterStored(StoredAuthKey{
 		AuthKeyIDHex: "0101010101010101", AuthKey: key,

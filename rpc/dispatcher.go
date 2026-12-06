@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
@@ -21,8 +24,18 @@ import (
 //default layer when client did not declare one
 const defaultLayer = layerx.L228
 
+const (
+	rpcHandlerTimeout = 30 * time.Second
+	maxConcurrentRPCs = 1024
+)
+
 //layerMaxBody bounds gzip-expanded request bodies
 const layerMaxBody = 1 << 20
+
+type tempKeyBinding struct {
+	permHex string
+	expires time.Time
+}
 
 type Dispatcher struct {
 	table *layerx.Table
@@ -37,14 +50,20 @@ type Dispatcher struct {
 	sessions *mtp.SessionManager
 	//fix: temp auth_key hex -> perm auth_key hex (PFS binding)
 	tempMu          sync.Mutex
-	tempKeyBindings map[string]string
+	tempKeyBindings map[string]tempKeyBinding
+	rpcSlots chan struct{}
 }
 
 func NewDispatcher(log *slog.Logger) *Dispatcher {
 	if log == nil {
 		log = slog.Default()
 	}
-	d := &Dispatcher{table: layerx.NewTable(), log: log, tempKeyBindings: make(map[string]string)}
+	d := &Dispatcher{
+		table:           layerx.NewTable(),
+		log:             log,
+		tempKeyBindings: make(map[string]tempKeyBinding),
+		rpcSlots:        make(chan struct{}, maxConcurrentRPCs),
+	}
 	registerAuthHandlers(d)
 	registerBindTempAuthKeyHandler(d)
 	registerEmptyDialogsHandlers(d)
@@ -56,6 +75,126 @@ func (d *Dispatcher) SetStore(st *database.Store) { d.store = st }
 
 // SetSessions injects the shared session manager used to resolve perm keys.
 func (d *Dispatcher) SetSessions(m *mtp.SessionManager) { d.sessions = m }
+
+const (
+	tempBindingMaxTTL = 24 * time.Hour
+	maxTempBindings   = 200000
+)
+
+func (d *Dispatcher) bindTempKey(ctx context.Context, tmpHex, permHex string, expiresAtUnix int64) {
+	now := time.Now()
+	exp := now.Add(tempBindingMaxTTL)
+	if expiresAtUnix > 0 {
+		if t := time.Unix(expiresAtUnix, 0); t.Before(exp) {
+			exp = t
+		}
+	}
+	if exp.Before(now) {
+		exp = now.Add(time.Minute)
+	}
+
+	d.tempMu.Lock()
+	if len(d.tempKeyBindings) >= maxTempBindings {
+		d.pruneTempBindingsLocked(now)
+		if len(d.tempKeyBindings) >= maxTempBindings {
+			for k := range d.tempKeyBindings {
+				delete(d.tempKeyBindings, k)
+				break
+			}
+		}
+	}
+	d.tempKeyBindings[tmpHex] = tempKeyBinding{permHex: permHex, expires: exp}
+	d.tempMu.Unlock()
+
+	if d.store != nil {
+		if err := d.store.SaveTempBinding(ctx, tmpHex, permHex, exp.Unix()); err != nil {
+			d.log.Warn("rpc: persist temp binding", "err", err)
+		}
+	}
+}
+
+func (d *Dispatcher) lookupTempBinding(tmpHex string) (string, bool) {
+	d.tempMu.Lock()
+	defer d.tempMu.Unlock()
+	b, ok := d.tempKeyBindings[tmpHex]
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(b.expires) {
+		delete(d.tempKeyBindings, tmpHex)
+		return "", false
+	}
+	return b.permHex, true
+}
+
+func (d *Dispatcher) pruneTempBindingsLocked(now time.Time) {
+	for k, b := range d.tempKeyBindings {
+		if now.After(b.expires) {
+			delete(d.tempKeyBindings, k)
+		}
+	}
+}
+
+func (d *Dispatcher) LoadTempBindings(ctx context.Context) {
+	if d.store == nil {
+		return
+	}
+	binds, err := d.store.LoadTempBindings(ctx, time.Now().Unix())
+	if err != nil {
+		d.log.Warn("rpc: load temp bindings", "err", err)
+		return
+	}
+	now := time.Now()
+	d.tempMu.Lock()
+	for _, b := range binds {
+		exp := time.Unix(b.ExpiresAt, 0)
+		if b.ExpiresAt == 0 {
+			exp = now.Add(tempBindingMaxTTL)
+		}
+		d.tempKeyBindings[b.TempAuthKeyID] = tempKeyBinding{permHex: b.PermAuthKeyID, expires: exp}
+	}
+	d.tempMu.Unlock()
+}
+
+func (d *Dispatcher) PruneTempBindings() {
+	d.tempMu.Lock()
+	d.pruneTempBindingsLocked(time.Now())
+	d.tempMu.Unlock()
+}
+
+func (d *Dispatcher) ApplyTempBindings() {
+	if d.sessions == nil {
+		return
+	}
+	d.tempMu.Lock()
+	snapshot := make(map[string]string, len(d.tempKeyBindings))
+	for k, v := range d.tempKeyBindings {
+		snapshot[k] = v.permHex
+	}
+	d.tempMu.Unlock()
+
+	for tmpHex, permHex := range snapshot {
+		tmpID, err := hex.DecodeString(tmpHex)
+		if err != nil {
+			continue
+		}
+		permID, err := hex.DecodeString(permHex)
+		if err != nil {
+			continue
+		}
+		tmpSess, err := d.sessions.GetSessionByAuthKeyID(tmpID)
+		if err != nil {
+			continue
+		}
+		permSess, err := d.sessions.GetSessionByAuthKeyID(permID)
+		if err != nil {
+			continue
+		}
+		if permSess.UserID() != 0 {
+			tmpSess.SetUserID(permSess.UserID())
+		}
+	}
+}
 
 type sessionContextKey struct{}
 
@@ -90,6 +229,18 @@ func (d *Dispatcher) SetAPIValidator(known func(int32) bool, valid func(int32, s
 	d.apiValid = valid
 }
 
+func isPreLogin(sym layerx.Sym) bool {
+	switch sym {
+	case layerx.SymHelpGetConfig,
+		layerx.SymHelpGetAppConfig,
+		layerx.SymHelpGetCountriesList,
+		layerx.SymHelpGetNearestDC,
+		layerx.SymHelpGetTimezonesList:
+		return true
+	}
+	return strings.HasPrefix(layerx.SymName(sym), "auth.")
+}
+
 func sessionLayer(sess *mtp.Session) layerx.Layer {
 	if sess == nil {
 		return defaultLayer
@@ -120,6 +271,15 @@ func unzipLimited(data []byte) ([]byte, error) {
 // Handle implements gateway.RPCDispatcher.
 // body is already wrapper-stripped by gateway's UnwrapWithBudget; layerx sees the raw ctor.
 func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, rpcHandlerTimeout)
+	defer cancel()
+	select {
+	case d.rpcSlots <- struct{}{}:
+		defer func() { <-d.rpcSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
 	layer := sessionLayer(sess)
 	taken, err := d.table.TakeOpt(layer, &bin.Buffer{Buf: body}, layerx.Opts{Unzip: unzipLimited})
 	if err != nil {
@@ -130,6 +290,11 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 
 	sym := taken.Mark().Sym()
 	d.log.Debug("rpc: request", "sym", layerx.SymName(sym), "layer", layer, "ctor", ctor)
+
+	if !isPreLogin(sym) && (sess == nil || sess.UserID() == 0) {
+		d.log.Debug("rpc: unauthorized", "sym", layerx.SymName(sym), "layer", layer)
+		return mtp.RPCResult(msgID, mtp.RPCError(401, "AUTH_KEY_UNREGISTERED")), nil
+	}
 
 	//capture layer from invokeWithLayer wrapper if present
 	for _, w := range taken.Wraps() {

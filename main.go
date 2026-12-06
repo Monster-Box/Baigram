@@ -156,18 +156,33 @@ func main() {
 
 	s := gateway.New(cfg, kr)
 	dispatcher.SetSessions(s.SessionManager())
+	s.SessionManager().SetPersister(func(k *mtp.AuthKeyInfo) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := store.SaveAuthKey(ctx, k.AuthKeyIDHex(), k.AuthKey, 0,
+			k.AuthKeyType, k.ServerSalt, int(k.ExpiresIn), k.ExpiresAt); err != nil {
+			slog.Warn("persist temp auth key", "id", k.AuthKeyIDHex(), "err", err)
+			return err
+		}
+		return nil
+	})
+
 	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 10*time.Second)
 	records, loadErr := store.LoadAuthKeyRecords(loadCtx)
+	tempRecords, tempErr := store.LoadTempAuthKeyRecords(loadCtx, time.Now().Unix())
 	cancelLoad()
+	if tempErr != nil {
+		slog.Warn("load temp auth keys", "err", tempErr)
+	}
 	if loadErr != nil {
 		slog.Warn("load auth keys", "err", loadErr)
 	} else {
 		loaded := 0
-		for _, r := range records {
+		for _, r := range append(records, tempRecords...) {
 			_, err := s.RegisterStoredAuthKey(mtp.StoredAuthKey{
 				AuthKeyIDHex: r.AuthKeyIDHex, AuthKey: r.AuthKey, UserID: r.UserID,
 				KeyType: r.KeyType, ServerSalt: r.ServerSalt, ExpiresIn: r.ExpiresIn,
-				CreatedAt: r.CreatedAt,
+				ExpiresAt: r.ExpiresAt, CreatedAt: r.CreatedAt,
 			})
 			if err != nil {
 				slog.Warn("restore auth key", "id", r.AuthKeyIDHex, "err", err)
@@ -175,8 +190,10 @@ func main() {
 			}
 			loaded++
 		}
-		slog.Info("auth keys restored", "loaded", loaded, "total", len(records))
+		slog.Info("auth keys restored", "loaded", loaded, "total", len(records)+len(tempRecords))
 	}
+	dispatcher.LoadTempBindings(context.Background())
+	dispatcher.ApplyTempBindings()
 
 	if err := s.Start(); err != nil {
 		slog.Error("gateway start", "err", err)
@@ -185,6 +202,32 @@ func main() {
 
 	//打印日志
 	slog.Info("baigram listening", "tcp", cfg.TCPAddr, "wss", cfg.WSSAddr, "test", testMode)
+
+	janitorCtx, janitorCancel := context.WithCancel(context.Background())
+	defer janitorCancel()
+	go func() {
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-janitorCtx.Done():
+				return
+			case <-t.C:
+				if n := s.SessionManager().ExpireTempKeys(); n > 0 {
+					slog.Debug("sessions: expired temp keys", "count", n)
+				}
+				dispatcher.PruneTempBindings()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if n, err := store.DeleteExpiredAuthKeys(ctx, time.Now().Unix()); err == nil && n > 0 {
+					slog.Debug("auth keys: deleted expired", "count", n)
+				}
+				if n, err := store.DeleteExpiredTempBindings(ctx, time.Now().Unix()); err == nil && n > 0 {
+					slog.Debug("temp bindings: deleted expired", "count", n)
+				}
+				cancel()
+			}
+		}
+	}()
 
 	stop := make(chan os.Signal, 1)//关闭信号
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)

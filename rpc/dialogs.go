@@ -13,12 +13,18 @@ import (
 func registerEmptyDialogsHandlers(d *Dispatcher) {
 	//fix: desktop asks for folders right after login, no handler = 500 retry loop
 	if err := d.table.Add(layerx.SymMessagesGetDialogFilters, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		if _, err := requireUser(ctx); err != nil {
+			return nil, err
+		}
 		return &tg.MessagesDialogFilters{Filters: []tg.DialogFilterClass{}}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getDialogFilters", "err", err)
 	}
 
 	if err := d.table.Add(layerx.SymMessagesGetDialogs, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		if _, err := requireUser(ctx); err != nil {
+			return nil, err
+		}
 		return &tg.MessagesDialogsSlice{
 			Count:    0,
 			Dialogs:  []tg.DialogClass{},
@@ -31,12 +37,18 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 	}
 
 	if err := d.table.Add(layerx.SymUpdatesGetState, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		if _, err := requireUser(ctx); err != nil {
+			return nil, err
+		}
 		return &tg.UpdatesState{Date: int(time.Now().Unix())}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getState", "err", err)
 	}
 
 	if err := d.table.Add(layerx.SymUpdatesGetDifference, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		if _, err := requireUser(ctx); err != nil {
+			return nil, err
+		}
 		return &tg.UpdatesDifferenceEmpty{Date: int(time.Now().Unix()), Seq: 0}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getDifference", "err", err)

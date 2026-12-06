@@ -24,8 +24,26 @@ type AuthKeyInfo struct {
 	AuthKey     []byte //256 字节
 	AuthKeyType int
 	ExpiresIn   int32 //临时 key 用
+	ExpiresAt   int64 //临时 key的unix
 	ServerSalt  int64 //握手派生，落库时要一起存
 	CreatedAt   time.Time
+}
+
+//不可用
+func (k *AuthKeyInfo) Unavailable(now time.Time) bool {
+	if k == nil {
+		return true
+	}
+	if k.AuthKeyType == AuthKeyTypePerm {
+		return false
+	}
+	if k.ExpiresAt > 0 {
+		return now.Unix() >= k.ExpiresAt
+	}
+	if k.ExpiresIn > 0 {
+		return now.Sub(k.CreatedAt) >= time.Duration(k.ExpiresIn)*time.Second
+	}
+	return false
 }
 
 // auth_key_id 转 hex 当 map key
@@ -81,6 +99,11 @@ func (e *BadSaltError) Error() string {
 func (e *BadSaltError) Is(target error) bool { return target == ErrBadServerSalt }
 
 const maxTrackedClientMsgIDs = 400
+
+const (
+	maxSessionIDsPerAuthKey = 32
+	defaultMaxSessions      = 100000
+)
 
 //一个已认证的 session
 
@@ -353,6 +376,10 @@ func (s *Session) DecryptIncomingFrame(encryptedData []byte) (*Envelope, []byte,
 	if s.seenHeadBySession == nil {
 		s.seenHeadBySession = make(map[int64]int)
 	}
+	if _, known := s.lastMsgIDBySession[env.SessionID]; !known &&
+		len(s.lastMsgIDBySession) >= maxSessionIDsPerAuthKey {
+		s.evictOldestSessionIDLocked()
+	}
 	seen := s.seenMsgIDsBySession[env.SessionID]
 	if seen == nil {
 		seen = make(map[int64]struct{})
@@ -384,6 +411,32 @@ func (s *Session) DecryptIncomingFrame(encryptedData []byte) (*Envelope, []byte,
 	seen[env.MsgID] = struct{}{}
 
 	return env, padded, nil
+}
+
+func (s *Session) evictOldestSessionIDLocked() {
+	var oldest int64
+	var oldestMsg int64
+	found := false
+	for id, msg := range s.lastMsgIDBySession {
+		if !found || msg < oldestMsg {
+			oldest, oldestMsg, found = id, msg, true
+		}
+	}
+	if !found {
+		for id := range s.seqNoBySession {
+			oldest = id
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	delete(s.seqNoBySession, oldest)
+	delete(s.lastMsgIDBySession, oldest)
+	delete(s.seenMsgIDsBySession, oldest)
+	delete(s.seenOrderBySession, oldest)
+	delete(s.seenHeadBySession, oldest)
 }
 
 // 服务端回包 自己生成 msg_id 和 seq_no
@@ -474,26 +527,52 @@ func (s *Session) LastSessionID() int64 {
 type SessionManager struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session //auth_key_id hex
+	max      int
+	persist  AuthKeyPersister
 }
+
+//call for new
+type AuthKeyPersister func(*AuthKeyInfo) error
 
 // 新建
 func NewSessionManager() *SessionManager {
 	return &SessionManager{
 		sessions: make(map[string]*Session),
+		max:      defaultMaxSessions,
 	}
+}
+
+//install the durable sink
+func (m *SessionManager) SetPersister(p AuthKeyPersister) {
+	m.mu.Lock()
+	m.persist = p
+	m.mu.Unlock()
 }
 
 // 新协商的 auth key 建 session 已存在报错
 func (m *SessionManager) RegisterAuthKey(authKey *AuthKeyInfo) (*Session, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	keyHex := authKey.AuthKeyIDHex()
 	if _, exists := m.sessions[keyHex]; exists {
+		m.mu.Unlock()
 		return nil, fmt.Errorf("auth_key already exists: %s", keyHex)
+	}
+	if m.max > 0 && len(m.sessions) >= m.max {
+		m.expireTempKeysLocked()
+		if len(m.sessions) >= m.max && !m.evictOldestTempLocked() {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("mtp: session capacity reached (%d)", m.max)
+		}
 	}
 	sess := NewSession(authKey)
 	m.sessions[keyHex] = sess
+	persist := m.persist
+	m.mu.Unlock()
+
+	if persist != nil && authKey.AuthKeyType != AuthKeyTypePerm {
+		_ = persist(authKey)
+	}
 	return sess, nil
 }
 
@@ -505,21 +584,30 @@ type StoredAuthKey struct {
 	KeyType      int
 	ServerSalt   int64
 	ExpiresIn    int
+	ExpiresAt    int64
 	CreatedAt    time.Time
 }
 
-//RegisterStored restores a permanent auth key with its original salt and user.
+//RegisterStored restores a persisted auth key with its salt and user.
 func (m *SessionManager) RegisterStored(k StoredAuthKey) (*Session, error) {
-	//fix: no temp key may ever be restored as a login credential
-	if k.KeyType != AuthKeyTypePerm {
+	if k.KeyType != AuthKeyTypePerm && k.KeyType != AuthKeyTypeTemp && k.KeyType != AuthKeyTypeMediaTemp {
 		return nil, fmt.Errorf("mtp: refuse stored key type=%d", k.KeyType)
 	}
 	id, derived := AuthKeyIDFromKey(k.AuthKey)
 	if derived == "" || derived != k.AuthKeyIDHex {
 		return nil, fmt.Errorf("mtp: stored auth_key_id mismatch")
 	}
-	if k.ExpiresIn > 0 && time.Since(k.CreatedAt) > time.Duration(k.ExpiresIn)*time.Second {
-		return nil, fmt.Errorf("mtp: stored auth key expired")
+	if k.KeyType == AuthKeyTypePerm {
+		if k.ExpiresIn > 0 && time.Since(k.CreatedAt) > time.Duration(k.ExpiresIn)*time.Second {
+			return nil, fmt.Errorf("mtp: stored auth key expired")
+		}
+	} else {
+		if k.ExpiresAt > 0 && time.Now().Unix() >= k.ExpiresAt {
+			return nil, fmt.Errorf("mtp: stored temp auth key expired")
+		}
+		if k.ExpiresAt == 0 && k.ExpiresIn > 0 && time.Since(k.CreatedAt) > time.Duration(k.ExpiresIn)*time.Second {
+			return nil, fmt.Errorf("mtp: stored temp auth key expired")
+		}
 	}
 	info := NewAuthKeyInfoWithSalt(id, k.AuthKey, k.KeyType, k.ServerSalt)
 	if info == nil {
@@ -527,6 +615,7 @@ func (m *SessionManager) RegisterStored(k StoredAuthKey) (*Session, error) {
 	}
 	info.CreatedAt = k.CreatedAt
 	info.ExpiresIn = int32(k.ExpiresIn)
+	info.ExpiresAt = k.ExpiresAt
 	sess := NewSession(info)
 	sess.SetUserID(k.UserID)
 
@@ -636,16 +725,38 @@ func (m *SessionManager) AllSessions() []*Session {
 func (m *SessionManager) ExpireTempKeys() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.expireTempKeysLocked()
+}
+
+func (m *SessionManager) expireTempKeysLocked() int {
 	count := 0
+	now := time.Now()
 	for key, sess := range m.sessions {
-		if sess.AuthKey.AuthKeyType != AuthKeyTypePerm &&
-			sess.AuthKey.ExpiresIn > 0 &&
-			time.Since(sess.AuthKey.CreatedAt) > time.Duration(sess.AuthKey.ExpiresIn)*time.Second {
+		if sess.AuthKey.Unavailable(now) {
 			delete(m.sessions, key)
 			count++
 		}
 	}
 	return count
+}
+
+func (m *SessionManager) evictOldestTempLocked() bool {
+	var oldestKey string
+	var oldestAt time.Time
+	found := false
+	for key, sess := range m.sessions {
+		if sess.AuthKey.AuthKeyType == AuthKeyTypePerm {
+			continue
+		}
+		if !found || sess.CreatedAt.Before(oldestAt) {
+			oldestKey, oldestAt, found = key, sess.CreatedAt, true
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(m.sessions, oldestKey)
+	return true
 }
 
 //连接和 session 的绑定

@@ -50,6 +50,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	//do not use r.Context()
 
 	conn := s.createAndRegisterConnection(newWSWire(c, s.ctx, r.RemoteAddr, s.cfg.IdleTimeout, s.cfg.WriteTimeout, s.cfg.WSReadLimit))
+	conn.limitIP = ip
+	conn.limitToken = token
 	s.serveConnection(conn)
 }
 
@@ -60,15 +62,23 @@ func (s *Server) resolveClientIP(r *http.Request) string {
 			if i := strings.IndexByte(xff, ','); i >= 0 {
 				xff = xff[:i]
 			}
-			if ip := strings.TrimSpace(xff); ip != "" {
+			if ip := parseClientIP(xff); ip != "" {
 				return ip
 			}
 		}
-		if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); ip != "" {
+		if ip := parseClientIP(r.Header.Get("X-Real-IP")); ip != "" {
 			return ip
 		}
 	}
 	return remoteIP(&textAddr{r.RemoteAddr})
+}
+
+func parseClientIP(s string) string {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
 }
 
 // serveWSS runs the http server until the listener closes.

@@ -38,9 +38,7 @@ func registerBindTempAuthKeyHandler(d *Dispatcher) {
 
 		tmpHex := hex.EncodeToString(sess.AuthKeyIDBytes())
 		permHex := hex.EncodeToString(authKeyIDBytes(req.PermAuthKeyID))
-		d.tempMu.Lock()
-		d.tempKeyBindings[tmpHex] = permHex
-		d.tempMu.Unlock()
+		d.bindTempKey(ctx, tmpHex, permHex, int64(req.ExpiresAt))
 
 		//fix: the temp session inherits the login from its perm key
 		if perm := d.permSessionFor(sess); perm != nil && perm.UserID() != 0 {
@@ -130,9 +128,7 @@ func (d *Dispatcher) permSessionFor(temp *mtp.Session) *mtp.Session {
 	if d.sessions == nil || temp == nil || temp.AuthKey == nil {
 		return nil
 	}
-	d.tempMu.Lock()
-	permHex, ok := d.tempKeyBindings[temp.AuthKey.AuthKeyIDHex()]
-	d.tempMu.Unlock()
+	permHex, ok := d.lookupTempBinding(temp.AuthKey.AuthKeyIDHex())
 	if !ok {
 		return nil
 	}

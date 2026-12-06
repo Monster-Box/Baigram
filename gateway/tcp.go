@@ -109,6 +109,8 @@ func (s *Server) acceptTCP(ln net.Listener) {
 		}
 
 		c := s.createAndRegisterConnection(newTCPWire(nc, s.cfg.IdleTimeout, s.cfg.WriteTimeout))
+		c.limitIP = ip
+		c.limitToken = token
 		go func() {
 			defer s.limiter.Release(ip, token)
 			s.serveConnection(c)

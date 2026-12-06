@@ -3,12 +3,13 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -121,12 +122,26 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			key_type INT NOT NULL DEFAULT 1,
 			server_salt BIGINT NOT NULL DEFAULT 0,
 			expires_in INT NOT NULL DEFAULT 0,
+			expires_at BIGINT NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			KEY idx_user (user_id)
+			KEY idx_user (user_id),
+			KEY idx_expiry (key_type, expires_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS temp_key_bindings (
+			temp_auth_key_id VARCHAR(32) PRIMARY KEY,
+			perm_auth_key_id VARCHAR(32) NOT NULL,
+			expires_at BIGINT NOT NULL DEFAULT 0,
+			KEY idx_expiry (expires_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range schema {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	if _, err := s.DB.ExecContext(ctx, `ALTER TABLE auth_keys ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0`); err != nil {
+		var me *mysql.MySQLError
+		if !errors.As(err, &me) || me.Number != 1060 {
 			return err
 		}
 	}

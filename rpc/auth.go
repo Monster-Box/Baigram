@@ -34,6 +34,59 @@ func authStore(d *Dispatcher) (*database.Store, error) {
 	return d.store, nil
 }
 
+func normalizePhone(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	var b strings.Builder
+	for i, r := range raw {
+		switch {
+		case r == '+' && i == 0:
+			b.WriteRune(r)
+		case r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '\t':
+			// strip separators
+		default:
+			return "", false
+		}
+	}
+	s := b.String()
+	digits := strings.TrimPrefix(s, "+")
+	if len(digits) < 5 || len(digits) > 20 {
+		return "", false
+	}
+	return s, true
+}
+
+func validName(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	n := 0
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+		n++
+		if n > 128 {
+			return false
+		}
+	}
+	return true
+}
+
+func validCodeHash(h string) bool {
+	if len(h) != 32 {
+		return false
+	}
+	for _, c := range h {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // auth.sendCode: always SMS, test code goes to the log
 func registerSendCodeHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymAuthSendCode, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
@@ -45,7 +98,10 @@ func registerSendCodeHandler(d *Dispatcher) {
 			return nil, authErr(400, "API_ID_INVALID")
 		}
 		phone := strings.TrimSpace(req.PhoneNumber)
-		if phone == "" {
+		if len(phone) > 32 {
+			return nil, authErr(400, "PHONE_NUMBER_INVALID")
+		}
+		if _, ok := normalizePhone(phone); !ok {
 			return nil, authErr(400, "PHONE_NUMBER_INVALID")
 		}
 
@@ -92,11 +148,14 @@ func registerSignInHandler(d *Dispatcher) {
 		if !ok {
 			return nil, authErr(400, "REQUEST_INVALID")
 		}
-		phone := strings.TrimSpace(req.PhoneNumber)
-		if phone == "" {
+		phone, ok := normalizePhone(req.PhoneNumber)
+		if !ok {
 			return nil, authErr(400, "PHONE_NUMBER_INVALID")
 		}
 		hash := req.PhoneCodeHash
+		if !validCodeHash(hash) {
+			return nil, authErr(400, "PHONE_CODE_HASH_INVALID")
+		}
 		code, hasCode := req.GetPhoneCode()
 		if !hasCode || code == "" {
 			return nil, authErr(400, "PHONE_CODE_EMPTY")
@@ -151,13 +210,20 @@ func registerSignUpHandler(d *Dispatcher) {
 		if !ok {
 			return nil, authErr(400, "REQUEST_INVALID")
 		}
-		phone := strings.TrimSpace(req.PhoneNumber)
-		if phone == "" {
+		phone, ok := normalizePhone(req.PhoneNumber)
+		if !ok {
 			return nil, authErr(400, "PHONE_NUMBER_INVALID")
 		}
 		first := strings.TrimSpace(req.FirstName)
-		if first == "" {
+		if !validName(first) {
 			return nil, authErr(400, "FIRST_NAME_INVALID")
+		}
+		last := strings.TrimSpace(req.LastName)
+		if last != "" && !validName(last) {
+			return nil, authErr(400, "LAST_NAME_INVALID")
+		}
+		if !validCodeHash(req.PhoneCodeHash) {
+			return nil, authErr(400, "PHONE_CODE_HASH_INVALID")
 		}
 
 		st, err := authStore(d)
@@ -178,7 +244,7 @@ func registerSignUpHandler(d *Dispatcher) {
 			return nil, err
 		}
 		if u == nil {
-			u, err = st.CreateUser(ctx, pending, first, strings.TrimSpace(req.LastName))
+			u, err = st.CreateUser(ctx, pending, first, last)
 			if err != nil {
 				return nil, err
 			}
@@ -208,7 +274,7 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 	perm.SetUserID(u.ID)
 	//fix: salt must match the one used to encrypt this session
 	_ = st.SaveAuthKey(ctx, perm.AuthKey.AuthKeyIDHex(), perm.AuthKey.AuthKey,
-		u.ID, perm.AuthKey.AuthKeyType, perm.ServerSalt(), int(perm.AuthKey.ExpiresIn))
+		u.ID, perm.AuthKey.AuthKeyType, perm.ServerSalt(), int(perm.AuthKey.ExpiresIn), perm.AuthKey.ExpiresAt)
 }
 
 // tg.User for auth.authorization

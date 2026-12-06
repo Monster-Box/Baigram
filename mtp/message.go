@@ -507,7 +507,14 @@ func ParseInit(body []byte) (DeviceInfo, bool) {
 }
 
 // 跳一个 JSONValue 递归处理 object array
-func SkipJSON(r *TLReader) error {
+const maxJSONDepth = 16
+
+func SkipJSON(r *TLReader) error { return skipJSON(r, 0) }
+
+func skipJSON(r *TLReader, depth int) error {
+	if depth > maxJSONDepth {
+		return fmt.Errorf("JSONValue nesting too deep (>%d)", maxJSONDepth)
+	}
 	if r.Remaining() < 4 {
 		return ErrShortBuffer
 	}
@@ -530,14 +537,14 @@ func SkipJSON(r *TLReader) error {
 		_, _ = r.ReadString() //value string
 	case layerx.SymJSONArray:
 		_, _ = r.ReadUint32() //ctor
-		_ = SkipJSONVec(r)    //value Vector<JSONValue>
+		return skipJSONVec(r, depth+1)
 	case layerx.SymJSONObjectValue:
 		_, _ = r.ReadUint32() //ctor
 		_, _ = r.ReadString() //key
-		return SkipJSON(r)    //value
+		return skipJSON(r, depth+1)
 	case layerx.SymJSONObject:
 		_, _ = r.ReadUint32() //ctor
-		return SkipJSONVec(r) //value Vector<JSONObjectValue>
+		return skipJSONVec(r, depth+1)
 	default:
 		return fmt.Errorf("unknown JSONValue ctor: 0x%08x", ctor)
 	}
@@ -545,13 +552,18 @@ func SkipJSON(r *TLReader) error {
 }
 
 // 跳 boxed vector<JSONValue>
-func SkipJSONVec(r *TLReader) error {
+func SkipJSONVec(r *TLReader) error { return skipJSONVec(r, 0) }
+
+func skipJSONVec(r *TLReader, depth int) error {
+	if depth > maxJSONDepth {
+		return fmt.Errorf("JSONValue nesting too deep (>%d)", maxJSONDepth)
+	}
 	count, err := r.ReadVector()
 	if err != nil || count < 0 {
 		return err
 	}
 	for i := 0; i < count; i++ {
-		if err := SkipJSON(r); err != nil {
+		if err := skipJSON(r, depth+1); err != nil {
 			return err
 		}
 	}

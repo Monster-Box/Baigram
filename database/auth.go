@@ -67,8 +67,15 @@ type User struct {
 	LastName  string
 	CreatedAt time.Time
 }
+//phkey
+func validPhoneKey(phone string) bool {
+	return len(phone) > 0 && len(phone) <= 32
+}
 
 func (s *Store) AllowSendCode(ctx context.Context, phone, ip string) error {
+	if !validPhoneKey(phone) {
+		return fmt.Errorf("database: invalid phone")//回报
+	}
 	//one code per phone per cooldown window
 	ok, err := s.Redis.SetNX(ctx, "auth:sendcode:phone:"+phone, "1", s.sendCodeCooldown).Result()
 	if err != nil {
@@ -105,6 +112,9 @@ func (s *Store) AllowSendCode(ctx context.Context, phone, ip string) error {
 // SaveCode stores phone_code_hash -> code in Redis with TTL.
 // Returns the generated code and a random phone_code_hash (hex).
 func (s *Store) SaveCode(ctx context.Context, phone string, testMode bool) (code string, hash string, err error) {
+	if !validPhoneKey(phone) {
+		return "", "", fmt.Errorf("database: invalid phone")
+	}
 	if testMode {
 		code = "22222"
 	} else {
@@ -222,16 +232,15 @@ func (s *Store) FindOrCreateUser(ctx context.Context, phone string) (*User, erro
 }
 
 // SaveAuthKey persists an auth_key for reconnect after restart.
-func (s *Store) SaveAuthKey(ctx context.Context, authKeyIDHex string, key []byte, userID int64, keyType int, salt int64, expiresIn int) error {
-	//fix: temp/media keys must never become permanent sessions
-	if keyType != 1 {
-		return fmt.Errorf("refuse to persist temp auth key type=%d", keyType)
+func (s *Store) SaveAuthKey(ctx context.Context, authKeyIDHex string, key []byte, userID int64, keyType int, salt int64, expiresIn int, expiresAt int64) error {
+	if keyType < 1 || keyType > 3 {
+		return fmt.Errorf("refuse to persist auth key type=%d", keyType)
 	}
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT INTO auth_keys (auth_key_id, auth_key, user_id, key_type, server_salt, expires_in)
-		 VALUES (?,?,?,?,?,?)
-		 ON DUPLICATE KEY UPDATE user_id=VALUES(user_id), server_salt=VALUES(server_salt)`,
-		authKeyIDHex, key, userID, keyType, salt, expiresIn)
+		`INSERT INTO auth_keys (auth_key_id, auth_key, user_id, key_type, server_salt, expires_in, expires_at)
+		 VALUES (?,?,?,?,?,?,?)
+		 ON DUPLICATE KEY UPDATE user_id=VALUES(user_id), server_salt=VALUES(server_salt), expires_at=VALUES(expires_at)`,
+		authKeyIDHex, key, userID, keyType, salt, expiresIn, expiresAt)
 	return err
 }
 
@@ -243,13 +252,14 @@ type AuthKeyRecord struct {
 	KeyType      int
 	ServerSalt   int64
 	ExpiresIn    int
+	ExpiresAt    int64//i64
 	CreatedAt    time.Time
 }
 
 // LoadAuthKeyRecords loads only keys bound to a real user, never temp keys or orphans.
 func (s *Store) LoadAuthKeyRecords(ctx context.Context) ([]AuthKeyRecord, error) {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT k.auth_key_id, k.auth_key, k.user_id, k.key_type, k.server_salt, k.expires_in, k.created_at
+		SELECT k.auth_key_id, k.auth_key, k.user_id, k.key_type, k.server_salt, k.expires_in, k.expires_at, k.created_at
 		FROM auth_keys k JOIN users u ON u.id = k.user_id
 		WHERE k.key_type = 1`)
 	if err != nil {
@@ -260,12 +270,44 @@ func (s *Store) LoadAuthKeyRecords(ctx context.Context) ([]AuthKeyRecord, error)
 	for rows.Next() {
 		var r AuthKeyRecord
 		if err := rows.Scan(&r.AuthKeyIDHex, &r.AuthKey, &r.UserID, &r.KeyType,
-			&r.ServerSalt, &r.ExpiresIn, &r.CreatedAt); err != nil {
+			&r.ServerSalt, &r.ExpiresIn, &r.ExpiresAt, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+//加载tempauthkey
+func (s *Store) LoadTempAuthKeyRecords(ctx context.Context, now int64) ([]AuthKeyRecord, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT auth_key_id, auth_key, COALESCE(user_id,0), key_type, server_salt, expires_in, expires_at, created_at
+		FROM auth_keys
+		WHERE key_type <> 1 AND (expires_at = 0 OR expires_at > ?)`, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuthKeyRecord
+	for rows.Next() {
+		var r AuthKeyRecord
+		if err := rows.Scan(&r.AuthKeyIDHex, &r.AuthKey, &r.UserID, &r.KeyType,
+			&r.ServerSalt, &r.ExpiresIn, &r.ExpiresAt, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+//删除过期tmpauthkey
+func (s *Store) DeleteExpiredAuthKeys(ctx context.Context, now int64) (int64, error) {
+	res, err := s.DB.ExecContext(ctx,
+		`DELETE FROM auth_keys WHERE key_type <> 1 AND expires_at > 0 AND expires_at <= ?`, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // LoadAuthKeys returns all persisted auth keys as hex-id -> key bytes.

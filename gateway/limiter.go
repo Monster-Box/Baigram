@@ -40,6 +40,14 @@ redis.call('ZREM', KEYS[2], ARGV[1])
 return 1
 `
 
+const renewLimitLua = `
+redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
+redis.call('ZADD', KEYS[2], ARGV[1], ARGV[2])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('EXPIRE', KEYS[2], ARGV[3])
+return 1
+`
+
 
 type limiter struct {
 	mu       sync.Mutex
@@ -52,6 +60,7 @@ type limiter struct {
 	keyPrefix string
 	acquire   *redis.Script
 	release   *redis.Script
+	renew     *redis.Script
 	log       *slog.Logger
 }
 
@@ -85,6 +94,7 @@ func (l *limiter) useRedis(rdb *redis.Client, prefix string) {
 	l.keyPrefix = prefix
 	l.acquire = redis.NewScript(acquireLimitLua)
 	l.release = redis.NewScript(releaseLimitLua)
+	l.renew = redis.NewScript(renewLimitLua)
 }
 
 func newLimitToken() string {
@@ -135,9 +145,23 @@ func (l *limiter) Release(ip, token string) {
 	}
 }
 
+func (l *limiter) Touch(ip, token string) {
+	if l.redis == nil || token == "" || l.renew == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	totalKey, ipKey := l.keys(ip)
+	now := time.Now().Unix()
+	if err := l.renew.Run(ctx, l.redis, []string{totalKey, ipKey},
+		now, token, int(limitLeaseTTL/time.Second)).Err(); err != nil {
+		l.log.Warn("gateway: redis limiter renew", "err", err)
+	}
+}
+
 //current admitted connections
-func (l *limiter) Total() int {
-	l.mu.Lock()
+func (l *limiter) Total() int {	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.total
 }

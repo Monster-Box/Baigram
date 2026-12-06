@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -25,6 +26,10 @@ const (
 	maxHandshakeDuration       = 30 * time.Second
 	maxMessageStateIdentifiers = 1024
 
+	maxMessagesPerFrame = 4096
+	maxAckedIDsPerBatch = 1024
+	maxQueuedRPCBytes = 16 << 20
+
 	//bad_msg_notification call
 	errorCodeMessageIdTooLow      = 16
 	errorCodeMessageIdTooHigh     = 17
@@ -40,6 +45,8 @@ var (
 	errHandshakeExpired      = errors.New("gateway: handshake too slow")
 	errHandshakeExceeded     = errors.New("gateway: handshake request flood")
 	errMessageNestingTooDeep = errors.New("gateway: dispatch nesting too deep")
+	errMessageBudgetExceeded = errors.New("gateway: frame message budget exceeded")
+	errAuthKeyNotFound       = errors.New("gateway: auth key not found")
 )
 
 // Dispatch is the seam for the future rpc layer.
@@ -73,6 +80,9 @@ func newV1Dispatch(
 	ctx context.Context,
 	log *slog.Logger,
 ) *v1Dispatch {
+	if log == nil {
+		log = slog.Default()
+	}
 	return &v1Dispatch{
 		handshake: handshake,
 		sessions:  sessions,
@@ -102,9 +112,6 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		return errors.New("gateway: plaintext body too short")
 	}
 	ctor := binary.LittleEndian.Uint32(body)
-	if ctor == mt.ReqPqMultiRequestTypeID || ctor == mt.ReqPqRequestTypeID {
-		c.hsStart.Store(time.Now().UnixNano())
-	}
 	if err := handshakeAlive(c); err != nil {
 		return err
 	}
@@ -192,6 +199,9 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		if info == nil {
 			return errors.New("gateway: handshake produced a bad auth key")
 		}
+		if info.AuthKeyType != mtp.AuthKeyTypePerm && info.ExpiresIn > 0 {
+			info.ExpiresAt = time.Now().Unix() + int64(info.ExpiresIn)
+		}
 		sess, regErr := d.sessions.RegisterAuthKey(info)
 		if regErr != nil {
 			sess, regErr = d.sessions.GetSessionByAuthKeyIDInt(st.AuthKeyID)
@@ -201,6 +211,10 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		}
 		d.binding.Bind(c.ID(), sess)
 		d.handshake.End(c.ID())
+		c.hsStart.Store(0)
+		c.hsPQ.Store(0)
+		c.hsDH.Store(0)
+		c.hsDHFin.Store(0)
 		d.log.Debug("gateway: handshake done", "conn", c.ID(), "msg_id", msgID, "auth_key_id", st.AuthKeyID, "hash1", fmt.Sprintf("%x", res.NewNonceHash1))
 
 		return c.Send(mtp.WritePlainFrame(mtp.NewMsgID(), res.Encode()))
@@ -215,12 +229,20 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 	d.log.Debug("gateway: encrypted frame", "conn", c.ID(), "auth_key_id", fmt.Sprintf("%x", authKeyID), "bytes", len(encrypted))
 	sess, err := d.sessions.GetSessionByAuthKeyID(authKeyID)
 	if err != nil {
-		//fix: unknown key must not kill the conn, client may be mid re-handshake
 		if errors.Is(err, mtp.ErrBadAuthKeyID) {
-			d.log.Debug("gateway: unknown auth_key_id, drop", "conn", c.ID(), "auth_key_id", fmt.Sprintf("%x", authKeyID))
-			return nil
+			d.log.Debug("gateway: unknown auth_key_id, reply -404",
+				"conn", c.ID(), "auth_key_id", fmt.Sprintf("%x", authKeyID))
+			_ = c.SendTerminal(mtp.ProtoError(404))
+			return errAuthKeyNotFound
 		}
 		return err
+	}
+	if sess.AuthKey != nil && sess.AuthKey.Unavailable(time.Now()) {
+		d.log.Debug("gateway: expired auth_key_id, reply -404",
+			"conn", c.ID(), "auth_key_id", fmt.Sprintf("%x", authKeyID))
+		d.sessions.RemoveSession(authKeyID)
+		_ = c.SendTerminal(mtp.ProtoError(404))
+		return errAuthKeyNotFound
 	}
 	sess.SetLastIP(remoteIP(c.w.RemoteAddr()))//ip
 
@@ -241,7 +263,7 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 			if encErr != nil {
 				return encErr
 			}
-			return c.Send(enc)
+			return c.SendControl(enc)
 		}
 		if errors.Is(err, mtp.ErrDuplicateMsgID) {
 			if env == nil {
@@ -253,6 +275,9 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 			ctor, body, uerr := mtp.UnwrapWithBudget(env.Body, &budget)
 			if uerr == nil && ctor == mt.MsgContainerTypeID {
 				if ids := containerMsgIDs(body[4:]); len(ids) > 0 {
+					if len(ids) > maxAckedIDsPerBatch {
+						ids = ids[:maxAckedIDsPerBatch]
+					}
 					return d.queueAcknowledgements(c, sess, env, ids)
 				}
 			}
@@ -288,7 +313,7 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 		if encErr != nil {
 			return encErr
 		}
-		if err := c.Send(enc); err != nil {
+		if err := c.SendControl(enc); err != nil {
 			return err
 		}
 	}
@@ -306,7 +331,8 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 			return err
 		}
 	}
-	return d.handleBody(c, sess, env, env.MsgID, ctor, body, 0, &budget)
+	msgBudget := maxMessagesPerFrame
+	return d.handleBody(c, sess, env, env.MsgID, ctor, body, 0, &budget, &msgBudget)
 }
 
 func (d *v1Dispatch) queueBadMessageNotice(c *Conn, sess *mtp.Session, env *mtp.Envelope, code int) error {
@@ -314,7 +340,7 @@ func (d *v1Dispatch) queueBadMessageNotice(c *Conn, sess *mtp.Session, env *mtp.
 	if err != nil {
 		return err
 	}
-	return c.Send(enc)
+	return c.SendControl(enc)
 }
 
 func checkIncomingMessageShape(now time.Time, msgID int64, seqNo int32, ctor uint32) int {
@@ -410,7 +436,7 @@ func (d *v1Dispatch) queueAcknowledgements(c *Conn, sess *mtp.Session, env *mtp.
 	if err != nil {
 		return err
 	}
-	return c.Send(enc)
+	return c.SendControl(enc)
 }
 
 // handleBody routes one already unwrapped body. ctor comes from mtp.Unwrap.
@@ -423,9 +449,16 @@ func (d *v1Dispatch) handleBody(
 	body []byte,
 	depth int,
 	budget *int64,
+	msgBudget *int,
 ) error {
 	if depth > maxMessageNestingDepth {
 		return fmt.Errorf("%w: %d", errMessageNestingTooDeep, depth)
+	}
+	if msgBudget != nil {
+		*msgBudget--
+		if *msgBudget < 0 {
+			return errMessageBudgetExceeded
+		}
 	}
 	if len(body) < 4 {
 		return errors.New("gateway: body too short")
@@ -433,7 +466,7 @@ func (d *v1Dispatch) handleBody(
 
 	switch ctor {
 	case mt.MsgContainerTypeID:
-		return d.handleContainer(c, sess, env, body[4:], depth, budget)
+		return d.handleContainer(c, sess, env, body[4:], depth, budget, msgBudget)
 
 	case mt.PingRequestTypeID, mt.PingDelayDisconnectRequestTypeID:
 		var pingID int64
@@ -456,7 +489,7 @@ func (d *v1Dispatch) handleBody(
 		if err != nil {
 			return err
 		}
-		return c.Send(enc)
+		return c.SendControl(enc)
 
 	case mt.MsgsAckTypeID:
 		return nil
@@ -470,17 +503,7 @@ func (d *v1Dispatch) handleBody(
 	default:
 		//layerx rpc seam
 		if d.rpc != nil {
-			result, err := d.rpc.Handle(d.ctx, sess, env, msgID, ctor, body)
-			if err != nil {
-				return err
-			}
-			if result != nil {
-				enc, err := sess.EncryptResponse(env, result)
-				if err != nil {
-					return err
-				}
-				return c.Send(enc)
-			}
+			return d.enqueueRPC(c, sess, env, msgID, ctor, body)
 		}
 		// an rpc answer must always be rpc_result{req_msg_id, result}
 		enc, err := sess.EncryptResponse(env,
@@ -493,7 +516,7 @@ func (d *v1Dispatch) handleBody(
 }
 
 // handleContainer acks inner ids only, one msgs_ack for the whole batch.
-func (d *v1Dispatch) handleContainer(c *Conn, sess *mtp.Session, env *mtp.Envelope, data []byte, depth int, budget *int64) error {
+func (d *v1Dispatch) handleContainer(c *Conn, sess *mtp.Session, env *mtp.Envelope, data []byte, depth int, budget *int64, msgBudget *int) error {
 	r := mtp.NewTLReader(data)
 	count, err := r.ReadInt32()
 	if err != nil {
@@ -508,6 +531,16 @@ func (d *v1Dispatch) handleContainer(c *Conn, sess *mtp.Session, env *mtp.Envelo
 	}
 
 	var acked []int64
+	flushAcks := func() error {
+		if len(acked) == 0 {
+			return nil
+		}
+		if err := d.queueAcknowledgements(c, sess, env, acked); err != nil {
+			return err
+		}
+		acked = acked[:0]
+		return nil
+	}
 	for i := int32(0); i < count; i++ {
 		innerMsgID, err := r.ReadInt64()
 		if err != nil {
@@ -535,13 +568,18 @@ func (d *v1Dispatch) handleContainer(c *Conn, sess *mtp.Session, env *mtp.Envelo
 		}
 		if innerCtor != mt.MsgsAckTypeID {
 			acked = append(acked, innerMsgID)
+			if len(acked) >= maxAckedIDsPerBatch {
+				if err := flushAcks(); err != nil {
+					return err
+				}
+			}
 		}
 		// rpc_result inside the container must name the inner msg id
-		if err := d.handleBody(c, sess, env, innerMsgID, innerCtor, innerBody, depth+1, budget); err != nil {
+		if err := d.handleBody(c, sess, env, innerMsgID, innerCtor, innerBody, depth+1, budget, msgBudget); err != nil {
 			return err
 		}
 	}
-	return d.queueAcknowledgements(c, sess, env, acked)
+	return flushAcks()
 }
 
 func containerMsgIDs(data []byte) []int64 {
@@ -622,6 +660,78 @@ func (d *v1Dispatch) handleMsgsStateReq(c *Conn, sess *mtp.Session, env *mtp.Env
 		return err
 	}
 	return c.Send(enc)
+}
+
+type rpcJob struct {
+	sess  *mtp.Session
+	env   *mtp.Envelope
+	msgID int64
+	ctor  uint32
+	body  []byte
+}
+
+func (c *Conn) ensureRPCWorker(d *v1Dispatch) {
+	c.rpcOnce.Do(func() {
+		go d.rpcLoop(c.rpcCtx, c)
+	})
+}
+
+func (d *v1Dispatch) enqueueRPC(c *Conn, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) error {
+	job := rpcJob{sess: sess, env: env, msgID: msgID, ctor: ctor, body: body}
+	n := int64(len(body))
+	if c.rpcQueued.Add(n) > maxQueuedRPCBytes {
+		c.rpcQueued.Add(-n)
+		d.runRPC(c.rpcCtx, c, job)
+		return nil
+	}
+	c.ensureRPCWorker(d)
+	select {
+	case c.rpcCh <- job:
+		return nil
+	case <-c.rpcCtx.Done():
+		c.rpcQueued.Add(-n)
+		return ErrConnectionClosed
+	}
+}
+
+func (d *v1Dispatch) rpcLoop(ctx context.Context, c *Conn) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-c.rpcCh:
+			c.rpcQueued.Add(-int64(len(job.body)))
+			d.runRPC(ctx, c, job)
+		}
+	}
+}
+
+func (d *v1Dispatch) runRPC(ctx context.Context, c *Conn, job rpcJob) {
+	defer func() {
+		if r := recover(); r != nil {
+			d.log.Error("rpc: handler panic", "conn", c.ID(),
+				"ctor", fmt.Sprintf("0x%08x", job.ctor), "panic", r, "stack", string(debug.Stack()))
+			d.sendRPCResult(c, job, mtp.RPCResult(job.msgID, mtp.RPCError(500, "INTERNAL_SERVER_ERROR")))
+		}
+	}()
+	result, err := d.rpc.Handle(ctx, job.sess, job.env, job.msgID, job.ctor, job.body)
+	if err != nil {
+		d.log.Debug("rpc: handle error", "conn", c.ID(),
+			"ctor", fmt.Sprintf("0x%08x", job.ctor), "err", err)
+		result = mtp.RPCResult(job.msgID, mtp.RPCError(500, "INTERNAL_SERVER_ERROR"))
+	}
+	if result == nil {
+		result = mtp.RPCResult(job.msgID, mtp.RPCError(500, "NOT_IMPLEMENTED"))
+	}
+	d.sendRPCResult(c, job, result)
+}
+
+func (d *v1Dispatch) sendRPCResult(c *Conn, job rpcJob, result []byte) {
+	enc, err := job.sess.EncryptResponse(job.env, result)
+	if err != nil {
+		return
+	}
+	_ = c.Send(enc)
 }
 
 // OnClose drops per-connection state, session itself survives.

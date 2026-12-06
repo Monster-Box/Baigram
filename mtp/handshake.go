@@ -76,6 +76,21 @@ func (h *Handshake) End(connID uint64) {
 // 拿keyring
 func (h *Handshake) Keyring() *Keyring { return h.keyring }
 
+const (
+	minTempKeyTTL int32 = 60
+	maxTempKeyTTL int32 = 24 * 60 * 60
+)
+
+func clampTempTTL(v int32) int32 {
+	if v < minTempKeyTTL {
+		return minTempKeyTTL
+	}
+	if v > maxTempKeyTTL {
+		return maxTempKeyTTL
+	}
+	return v
+}
+
 //req_pq 到 resPQ
 // 处理 req_pq req_pq_multi
 // 生成新的 pq 对和 server_nonce 回 resPQ
@@ -440,14 +455,14 @@ func decodePQInnerData(body []byte) (pq, p, q, nonce, serverNonce, newNonce []by
 	case CtorPQInnerDataTemp: //p_q_inner_data_temp
 		authKeyType = AuthKeyTypeTemp
 		if expiresInVal, e := r.ReadInt32(); e == nil {
-			expiresIn = expiresInVal
+			expiresIn = clampTempTTL(expiresInVal)
 		}
 	case CtorPQInnerDataTempDc: //p_q_inner_data_temp_dc
 		//顺序 new_nonce dc expires_in dc 在前
 		//dc 负数就是媒体临时 key
 		dc, _ := r.ReadInt32()
 		if expiresInVal, e := r.ReadInt32(); e == nil {
-			expiresIn = expiresInVal
+			expiresIn = clampTempTTL(expiresInVal)
 		}
 		if dc < 0 {
 			authKeyType = AuthKeyTypeMediaTemp

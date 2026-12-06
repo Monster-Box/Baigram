@@ -271,7 +271,7 @@ func TestHandshakeFloodLimit(t *testing.T) {
 	}
 	hs := mtp.NewHandshake(kr)
 	d := newV1Dispatch(hs, mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
-	c := createConnectionState(1, stubWire{}, 64)
+	c := createConnectionState(context.Background(),1, stubWire{}, 64)
 	c.setCodec(stubCodec{})
 
 	body := encodeTL(t, &mt.ReqPqMultiRequest{Nonce: bin.Int128{9}})
@@ -284,7 +284,7 @@ func TestHandshakeFloodLimit(t *testing.T) {
 		t.Fatalf("req_pq overflow err = %v, want errHandshakeExceeded", err)
 	}
 
-	c2 := createConnectionState(2, stubWire{}, 4)
+	c2 := createConnectionState(context.Background(),2, stubWire{}, 4)
 	c2.setCodec(stubCodec{})
 	c2.hsStart.Store(time.Now().Add(-maxHandshakeDuration - time.Second).UnixNano())
 	if err := d.OnUnencrypted(c2, 1, body); !errors.Is(err, errHandshakeExpired) {
@@ -336,7 +336,7 @@ func TestGzipExpansionBudgetShared(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := newV1Dispatch(mtp.NewHandshake(kr), mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
-	c := createConnectionState(4, stubWire{}, 64)
+	c := createConnectionState(context.Background(),4, stubWire{}, 64)
 	c.setCodec(stubCodec{})
 
 	key := make([]byte, 256)
@@ -371,7 +371,8 @@ func TestGzipExpansionBudgetShared(t *testing.T) {
 
 	// less than two expansions of 60000 bytes: the second sibling must fail
 	budget := int64(100000)
-	if err := d.handleContainer(c, sess, env, w.Bytes()[4:], 0, &budget); err == nil {
+	msgBudget := maxMessagesPerFrame
+	if err := d.handleContainer(c, sess, env, w.Bytes()[4:], 0, &budget, &msgBudget); err == nil {
 		t.Fatal("sibling gzip bodies must share the expansion budget")
 	}
 }
@@ -508,7 +509,7 @@ func TestDHFinalFloodCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := newV1Dispatch(mtp.NewHandshake(kr), mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
-	c := createConnectionState(7, stubWire{}, 4)
+	c := createConnectionState(context.Background(),7, stubWire{}, 4)
 	c.setCodec(stubCodec{})
 	body := encodeTL(t, &mt.SetClientDHParamsRequest{})
 	for i := 0; i < maxDhRequestsPerHandshake; i++ {

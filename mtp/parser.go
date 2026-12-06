@@ -409,6 +409,13 @@ func RPCError(code int32, msg string) []byte {
 	return w.Bytes()
 }
 
+//bare tl error payload
+func ProtoError(code int32) []byte {
+	b := make([]byte, 4)
+	binary.LittleEndian.PutUint32(b, uint32(-code))
+	return b
+}
+
 //ctor 表 给日志用
 
 //by layerx
