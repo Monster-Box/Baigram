@@ -80,6 +80,8 @@ func (e *BadSaltError) Error() string {
 
 func (e *BadSaltError) Is(target error) bool { return target == ErrBadServerSalt }
 
+const maxTrackedClientMsgIDs = 400
+
 //一个已认证的 session
 
 // 一个客户端 session
@@ -109,6 +111,9 @@ type Session struct {
 	//没 ack 客户端会重传同一个 这是重复不是违规
 	//要再 ack 但不能重复执行
 	seenMsgIDsBySession map[int64]map[int64]struct{}
+	//ring order for duplicate window
+	seenOrderBySession map[int64][]int64
+	seenHeadBySession  map[int64]int
 
 	//最近一次客户端请求的 salt 回包要带上
 	lastSalt int64
@@ -299,13 +304,20 @@ func (s *Session) DecryptIncomingFrame(encryptedData []byte) (*Envelope, []byte,
 	//msg_id 按 session_id 校验 不是按 auth_key
 	//desktop 的 main media download 各自一套 msg_id
 	if env.MsgID%4 != 0 {
-		return nil, nil, fmt.Errorf("%w: client msg_id %d", ErrMsgIDParity, env.MsgID)
+		//keep env so caller can answer bad_msg_notification
+		return env, padded, fmt.Errorf("%w: client msg_id %d", ErrMsgIDParity, env.MsgID)
 	}
 	if s.lastMsgIDBySession == nil {
 		s.lastMsgIDBySession = make(map[int64]int64)
 	}
 	if s.seenMsgIDsBySession == nil {
 		s.seenMsgIDsBySession = make(map[int64]map[int64]struct{})
+	}
+	if s.seenOrderBySession == nil {
+		s.seenOrderBySession = make(map[int64][]int64)
+	}
+	if s.seenHeadBySession == nil {
+		s.seenHeadBySession = make(map[int64]int)
 	}
 	seen := s.seenMsgIDsBySession[env.SessionID]
 	if seen == nil {
@@ -318,13 +330,23 @@ func (s *Session) DecryptIncomingFrame(encryptedData []byte) (*Envelope, []byte,
 	}
 	last := s.lastMsgIDBySession[env.SessionID]
 	if env.MsgID <= last {
-		return nil, nil, fmt.Errorf("%w: session=%d %d <= %d", ErrMsgIDMonotonic, env.SessionID, env.MsgID, last)
+		return env, padded, fmt.Errorf("%w: session=%d %d <= %d", ErrMsgIDMonotonic, env.SessionID, env.MsgID, last)
 	}
 	s.lastMsgIDBySession[env.SessionID] = env.MsgID
-	if len(seen) >= 256 {
-		seen = make(map[int64]struct{})
-		s.seenMsgIDsBySession[env.SessionID] = seen
+
+	//ring
+	order := s.seenOrderBySession[env.SessionID]
+	head := s.seenHeadBySession[env.SessionID]
+	if len(order) < maxTrackedClientMsgIDs {
+		order = append(order, env.MsgID)
+	} else {
+		oldest := order[head]
+		delete(seen, oldest)
+		order[head] = env.MsgID
+		head = (head + 1) % len(order)
 	}
+	s.seenOrderBySession[env.SessionID] = order
+	s.seenHeadBySession[env.SessionID] = head
 	seen[env.MsgID] = struct{}{}
 
 	return env, padded, nil

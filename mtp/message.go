@@ -603,8 +603,17 @@ func Classify(body []byte) MsgType {
 // 剥 gzip invokeWithLayer initConnection 等
 // 最多 8 层 防止嵌套 gzip 把循环拖死
 func Unwrap(body []byte) (uint32, []byte, error) {
+	budget := int64(maxGzipExpandedTotal)
+	return UnwrapWithBudget(body, &budget)
+}
+
+//maxgzip
+func UnwrapWithBudget(body []byte, budget *int64) (uint32, []byte, error) {
+	if budget == nil {
+		local := int64(maxGzipExpandedTotal)
+		budget = &local
+	}
 	const maxWrapperDepth = 8
-	var expanded int64
 	for depth := 0; ; depth++ {
 		if depth >= maxWrapperDepth {
 			return 0, nil, fmt.Errorf("wrapper nesting too deep (>%d)", maxWrapperDepth)
@@ -623,11 +632,11 @@ func Unwrap(body []byte) (uint32, []byte, error) {
 			if err != nil {
 				return 0, nil, err
 			}
-			unpacked, err := gunzipLimited(packed, maxGzipExpandedTotal-expanded)
+			unpacked, err := gunzipLimited(packed, *budget)
 			if err != nil {
 				return 0, nil, err
 			}
-			expanded += int64(len(unpacked))
+			*budget -= int64(len(unpacked))
 			body = unpacked
 		case CtorInvokeWithLayer:
 			_, _, next := UnwrapLayer(body)
@@ -673,7 +682,7 @@ func Unwrap(body []byte) (uint32, []byte, error) {
 	}
 }
 
-//salt
+// salt
 // oom 是 sigkill recover抓不住
 // 嵌套总量由调用方卡
 func gunzipLimited(data []byte, limit int64) ([]byte, error) {
@@ -695,7 +704,7 @@ func gunzipLimited(data []byte, limit int64) ([]byte, error) {
 	return out, nil
 }
 
-//rdm 64bit salt
+// rdm 64bit salt
 func NewSalt() int64 {
 	var salt int64
 	_ = binary.Read(rand.Reader, binary.LittleEndian, &salt)

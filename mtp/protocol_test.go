@@ -384,7 +384,7 @@ func TestSessionUsesServerSalt(t *testing.T) {
 	}
 
 	//new_session_created path: before any inbound frame
-	raw, err := sess.EncryptOutgoingFromScratch([]byte{7})
+	raw, err := sess.EncryptOutgoingFromScratch([]byte{1, 2, 3, 4})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestSessionUsesServerSalt(t *testing.T) {
 		t.Fatalf("DecryptIncoming: %v", err)
 	}
 
-	resp, err := sess.EncryptResponse(env, []byte{9})
+	resp, err := sess.EncryptResponse(env, []byte{1, 2, 3, 4})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,5 +518,47 @@ func TestLoadKeyringAutoGenerate(t *testing.T) {
 	}
 	if again.Fingerprint != kr.Fingerprint {
 		t.Fatal("reloaded key fingerprint mismatch")
+	}
+}
+
+func TestDuplicateRingKeepsOldMsgID(t *testing.T) {
+	const salt = int64(0x55667788)
+	sess, authKey, id := newSaltTestSession(t, salt)
+	authID := (&AuthKeyInfo{AuthKeyID: id}).AuthKeyIDBytes()
+	body := []byte{1, 2, 3, 4}
+	for i := 0; i < maxTrackedClientMsgIDs+20; i++ {
+		mid := int64(4 + i*4)
+		plain := WriteEnvelope(salt, 0x99, mid, 1, body)
+		msg, err := EncryptData(authKey, authID, plain, SideClient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := sess.DecryptIncomingFrame(msg); err != nil {
+			t.Fatalf("frame %d: %v", i, err)
+		}
+	}
+	replayID := int64(4 + (maxTrackedClientMsgIDs+20-10)*4)
+	replayPlain := WriteEnvelope(salt, 0x99, replayID, 1, body)
+	replay, err := EncryptData(authKey, authID, replayPlain, SideClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sess.DecryptIncomingFrame(replay); !errors.Is(err, ErrDuplicateMsgID) {
+		t.Fatalf("recent msg_id %d err = %v, want ErrDuplicateMsgID", replayID, err)
+	}
+}
+
+func TestReadEnvelopeRejectsBadLengths(t *testing.T) {
+	//msg_len must be 4
+	bad := make([]byte, 36)
+	binary.LittleEndian.PutUint32(bad[28:32], 3)
+	if _, err := ReadEnvelope(bad); !errors.Is(err, ErrBadLength) {
+		t.Fatalf("unaligned err = %v, want ErrBadLength", err)
+	}
+	//padding cap
+	bad = make([]byte, 32+4+1025)
+	binary.LittleEndian.PutUint32(bad[28:32], 4)
+	if _, err := ReadEnvelope(bad); !errors.Is(err, ErrBadLength) {
+		t.Fatalf("padding err = %v, want ErrBadLength", err)
 	}
 }

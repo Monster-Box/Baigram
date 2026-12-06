@@ -356,8 +356,14 @@ func ReadEnvelope(plaintext []byte) (*Envelope, error) {
 		return nil, fmt.Errorf("%w: envelope too short (%d)", ErrShortBuffer, len(plaintext))
 	}
 	msgLen := int(binary.LittleEndian.Uint32(plaintext[28:32]))
+	if msgLen < 0 || msgLen%4 != 0 {
+		return nil, fmt.Errorf("%w: envelope msg_len %d", ErrBadLength, msgLen)
+	}
 	if len(plaintext) < 32+msgLen {
 		return nil, fmt.Errorf("%w: envelope body truncated", ErrShortBuffer)
+	}
+	if pad := len(plaintext) - 32 - msgLen; pad > 1024 {
+		return nil, fmt.Errorf("%w: envelope padding %d", ErrBadLength, pad)
 	}
 	return &Envelope{
 		Salt:      int64(binary.LittleEndian.Uint64(plaintext[0:8])),
