@@ -3,6 +3,7 @@ package gateway
 import (
 	"context" //add context
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -80,6 +81,9 @@ type v1Dispatch struct {
 	ownerMu sync.Mutex
 	owners  map[sessionKey]*Conn
 
+	userConns map[int64]map[uint64]*Conn
+	connUser  map[uint64]int64
+
 	httpHSMu sync.Mutex
 	httpHS   map[string]*httpHandshakeState
 }
@@ -106,6 +110,8 @@ func newV1Dispatch(
 		ctx:       ctx,
 		log:       log,
 		owners:    make(map[sessionKey]*Conn),
+		userConns: make(map[int64]map[uint64]*Conn),
+		connUser:  make(map[uint64]int64),
 		metrics:   NewMetrics(),
 		httpHS:    make(map[string]*httpHandshakeState),
 	}
@@ -477,6 +483,7 @@ func (d *v1Dispatch) handleBody(
 }
 
 func (d *v1Dispatch) claimSession(c *Conn, sess *mtp.Session, sessionID int64) {
+	d.syncConnUser(c, sess.UserID())
 	if c.ownerSet.Load() && c.ownerSessionID.Load() == sessionID {
 		return
 	}
@@ -512,13 +519,101 @@ func (d *v1Dispatch) claimSession(c *Conn, sess *mtp.Session, sessionID int64) {
 	}
 }
 
+//encrypts body for every live session owned by userID
+func (d *v1Dispatch) pushToUser(userID int64, body []byte) int {
+	if len(body) == 0 {
+		return 0
+	}
+	type target struct {
+		conn      *Conn
+		authKeyID string
+		sessionID int64
+	}
+	d.ownerMu.Lock()
+	targets := make([]target, 0, 4)
+	for _, conn := range d.userConns[userID] {
+		key := conn.ownerKey
+		if key == (sessionKey{}) {
+			continue
+		}
+		targets = append(targets, target{conn: conn, authKeyID: key.AuthKeyID, sessionID: key.SessionID})
+	}
+	d.ownerMu.Unlock()
+
+	sent := 0
+	for _, t := range targets {
+		raw, err := hex.DecodeString(t.authKeyID)
+		if err != nil {
+			continue
+		}
+		sess, err := d.sessions.GetSessionByAuthKeyID(raw)
+		if err != nil || sess == nil || sess.UserID() != userID {
+			continue
+		}
+		salt := sess.LastSalt()
+		if salt == 0 {
+			salt = sess.ServerSalt()
+		}
+		frame, err := sess.EncryptPush(salt, t.sessionID, mtp.NewMsgID(), sess.NextSeqNo(t.sessionID), body)
+		if err != nil {
+			continue
+		}
+		if err := t.conn.Send(frame); err == nil {
+			sent++
+		}
+	}
+	return sent
+}
+
+func (d *v1Dispatch) syncConnUser(c *Conn, userID int64) {
+	if c.indexedUser.Load() == userID {
+		return
+	}
+	d.ownerMu.Lock()
+	old := d.connUser[c.ID()]
+	if old == userID {
+		d.ownerMu.Unlock()
+		c.indexedUser.Store(userID)
+		return
+	}
+	if old != 0 {
+		if set := d.userConns[old]; set != nil {
+			delete(set, c.ID())
+			if len(set) == 0 {
+				delete(d.userConns, old)
+			}
+		}
+	}
+	d.connUser[c.ID()] = userID
+	if userID != 0 {
+		set := d.userConns[userID]
+		if set == nil {
+			set = make(map[uint64]*Conn)
+			d.userConns[userID] = set
+		}
+		set[c.ID()] = c
+	}
+	d.ownerMu.Unlock()
+	c.indexedUser.Store(userID)
+}
+
 // OnClose drops per-connection state, session itself survives.
 func (d *v1Dispatch) OnClose(c *Conn) {
 	d.ownerMu.Lock()
 	if c.ownerKey != (sessionKey{}) && d.owners[c.ownerKey] == c {
 		delete(d.owners, c.ownerKey)
 	}
+	if uid := d.connUser[c.ID()]; uid != 0 {
+		if set := d.userConns[uid]; set != nil {
+			delete(set, c.ID())
+			if len(set) == 0 {
+				delete(d.userConns, uid)
+			}
+		}
+		delete(d.connUser, c.ID())
+	}
 	d.ownerMu.Unlock()
+	c.indexedUser.Store(0)
 	d.binding.Unbind(c.ID())
 	d.handshake.End(c.ID())
 }

@@ -1,0 +1,149 @@
+package rpc
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+)
+
+type userVector []tg.UserClass
+
+func (v userVector) Encode(b *bin.Buffer) error { return v.EncodeVector(b) }
+
+func (userVector) Decode(*bin.Buffer) error { return errors.New("rpc: userVector decode") }
+
+func (v userVector) EncodeVector(b *bin.Buffer) error {
+	b.PutVectorHeader(len(v))
+	for _, u := range v {
+		if err := u.Encode(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const (
+	defaultSearchLimit = 20
+	maxSearchLimit     = 50
+)
+
+func registerSearchHandlers(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymContactsSearch, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.ContactsSearchRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		q := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Q), "@"))
+		if q == "" {
+			return nil, authErr(400, "SEARCH_QUERY_EMPTY")
+		}
+		limit := req.Limit
+		if limit <= 0 {
+			limit = defaultSearchLimit
+		}
+		if limit > maxSearchLimit {
+			limit = maxSearchLimit
+		}
+		users, err := st.SearchUsers(ctx, q, viewerID, limit)
+		if err != nil {
+			return nil, err
+		}
+		found := &tg.ContactsFound{
+			Results: make([]tg.PeerClass, 0, len(users)),
+			Chats:   []tg.ChatClass{},
+			Users:   make([]tg.UserClass, 0, len(users)),
+		}
+		for i := range users {
+			u := &users[i]
+			showPhoto, err := canViewProfilePhoto(ctx, st, u.ID, viewerID)
+			if err != nil {
+				return nil, err
+			}
+			found.Results = append(found.Results, &tg.PeerUser{UserID: u.ID})
+			found.Users = append(found.Users, userTLVisible(u, u.ID == viewerID, showPhoto))
+		}
+		return found, nil
+	}); err != nil {
+		d.log.Warn("rpc: register contacts.search", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymContactsResolveUsername, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.ContactsResolveUsernameRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Username), "@"))
+		if !validUsername(name) {
+			return nil, authErr(400, "USERNAME_INVALID")
+		}
+		u, err := st.GetUserByUsername(ctx, name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, authErr(400, "USERNAME_NOT_OCCUPIED")
+		}
+		if err != nil {
+			return nil, err
+		}
+		showPhoto, err := canViewProfilePhoto(ctx, st, u.ID, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		return &tg.ContactsResolvedPeer{
+			Peer:  &tg.PeerUser{UserID: u.ID},
+			Chats: []tg.ChatClass{},
+			Users: []tg.UserClass{userTLVisible(u, u.ID == viewerID, showPhoto)},
+		}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register contacts.resolveUsername", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymUsersGetUsers, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.UsersGetUsersRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		vec := make(userVector, 0, len(req.ID))
+		for _, v := range req.ID {
+			u, err := resolveUserRef(ctx, st, v, viewerID)
+			if err != nil {
+				continue
+			}
+			showPhoto, err := canViewProfilePhoto(ctx, st, u.ID, viewerID)
+			if err != nil {
+				return nil, err
+			}
+			vec = append(vec, userTLVisible(u, u.ID == viewerID, showPhoto))
+		}
+		return vec, nil
+	}); err != nil {
+		d.log.Warn("rpc: register users.getUsers", "err", err)
+	}
+}

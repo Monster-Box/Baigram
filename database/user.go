@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -73,6 +74,47 @@ func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 		return nil, err
 	}
 	return &u, nil
+}
+
+func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
+	var u User
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at
+		 FROM users WHERE username=?`, username,
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (s *Store) SearchUsers(ctx context.Context, q string, excludeID int64, limit int) ([]User, error) {
+	like := "%" + escapeLike(q) + "%"
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at
+		 FROM users
+		 WHERE id<>? AND (username LIKE ? OR first_name LIKE ? OR last_name LIKE ?)
+		 ORDER BY id LIMIT ?`, excludeID, like, like, like, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
 func (s *Store) UpdateUserProfile(ctx context.Context, id int64, first, last, bio *string) (*User, error) {

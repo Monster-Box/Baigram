@@ -207,6 +207,7 @@ func main() {
 
 	s := gateway.New(cfg, kr)
 	dispatcher.SetSessions(s.SessionManager())
+	dispatcher.SetPusher(s.PushToUser)
 	s.SessionManager().SetPersister(func(k *mtp.AuthKeyInfo) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

@@ -73,6 +73,7 @@ type Server struct {
 	limiter    *limiter
 	handshakes chan struct{}
 	dispatch   Dispatch
+	v1         *v1Dispatch
 
 	ctx             context.Context
 	cancel          context.CancelFunc
@@ -139,9 +140,18 @@ func New(cfg Config, keyring *mtp.Keyring) *Server {
 	s.limiter.useRedis(cfg.Redis, cfg.RedisLimitPrefix)
 	s.dispatch = newV1Dispatch(s.handshake, s.sessions, s.binding, cfg.RPC, ctx, logger)
 	if vd, ok := s.dispatch.(*v1Dispatch); ok {
+		s.v1 = vd
 		vd.metrics = s.metrics
 	}
 	return s
+}
+
+//encrypts body for every live session of userID and enqueues it
+func (s *Server) PushToUser(userID int64, body []byte) int {
+	if s.v1 == nil {
+		return 0
+	}
+	return s.v1.pushToUser(userID, body)
 }
 
 // RegisterStoredAuthKey restores a persisted permanent key before Start.

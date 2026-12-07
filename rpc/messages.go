@@ -1,0 +1,231 @@
+package rpc
+
+import (
+	"context"
+	"time"
+	"unicode/utf16"
+
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
+)
+
+const (
+	maxMessageChars = 4096
+	defaultPageSize = 50
+	maxPageSize     = 100
+)
+
+func registerMessageHandlers(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymMessagesSendMessage, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesSendMessageRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		if req.Message == "" {
+			return nil, authErr(400, "MESSAGE_EMPTY")
+		}
+		if len(utf16.Encode([]rune(req.Message))) > maxMessageChars {
+			return nil, authErr(400, "MESSAGE_TOO_LONG")
+		}
+		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		now := int(time.Now().Unix())
+		msg, err := st.SendMessage(ctx, viewerID, peer.ID, req.Message, now)
+		if err != nil {
+			return nil, err
+		}
+		d.history.invalidate(viewerID, peer.ID)
+		d.history.invalidate(peer.ID, viewerID)
+		d.dialogs.invalidate(viewerID)
+		d.dialogs.invalidate(peer.ID)
+		me, err := st.GetUserByID(ctx, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		upd := &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateMessageID{ID: int(msg.ID), RandomID: req.RandomID},
+				&tg.UpdateNewMessage{Message: messageTL(msg, viewerID), Pts: int(msg.ID), PtsCount: 1},
+			},
+			Users: []tg.UserClass{userTL(peer, peer.ID == viewerID), userTL(me, true)},
+			Chats: []tg.ChatClass{},
+			Date:  now,
+			Seq:   0,
+		}
+		d.pushMessageTo(ctx, st, msg, peer.ID)
+		if peer.ID != viewerID {
+			d.pushMessageTo(ctx, st, msg, viewerID)
+		}
+		return upd, nil
+	}); err != nil {
+		d.log.Warn("rpc: register sendMessage", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymMessagesGetDialogs, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesGetDialogsRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		limit := req.Limit
+		if limit <= 0 || limit > maxPageSize {
+			limit = defaultPageSize
+		}
+		tops, err := d.dialogs.get(ctx, st, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		if len(tops) > limit {
+			tops = tops[:limit]
+		}
+		dialogs := make([]tg.DialogClass, 0, len(tops))
+		messages := make([]tg.MessageClass, 0, len(tops))
+		users := make([]tg.UserClass, 0, len(tops)+1)
+		seen := make(map[int64]bool, len(tops)+1)
+		if me, err := st.GetUserByID(ctx, viewerID); err == nil {
+			users = append(users, userTL(me, true))
+			seen[viewerID] = true
+		}
+		for i := range tops {
+			msg := &tops[i]
+			peerID := msg.FromID
+			if viewerID == msg.FromID {
+				peerID = msg.ToID
+			}
+			dialogs = append(dialogs, &tg.Dialog{
+				Peer:            &tg.PeerUser{UserID: peerID},
+				TopMessage:      int(msg.ID),
+				ReadInboxMaxID:  int(msg.ID),
+				ReadOutboxMaxID: int(msg.ID),
+				NotifySettings:  tg.PeerNotifySettings{},
+			})
+			messages = append(messages, messageTL(msg, viewerID))
+			if !seen[peerID] {
+				seen[peerID] = true
+				if u, err := st.GetUserByID(ctx, peerID); err == nil {
+					users = append(users, userTL(u, peerID == viewerID))
+				}
+			}
+		}
+		return &tg.MessagesDialogs{
+			Dialogs:  dialogs,
+			Messages: messages,
+			Chats:    []tg.ChatClass{},
+			Users:    users,
+		}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register getDialogs", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymMessagesGetHistory, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesGetHistoryRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		limit := req.Limit
+		if limit <= 0 || limit > maxPageSize {
+			limit = defaultPageSize
+		}
+		var msgs []database.Message
+		if req.OffsetID == 0 && req.AddOffset == 0 && limit <= hotHistoryLimit {
+			msgs, err = d.history.get(ctx, st, viewerID, peer.ID)
+			if err == nil && len(msgs) > limit {
+				msgs = msgs[:limit]
+			}
+		} else {
+			msgs, err = st.GetHistoryPage(ctx, viewerID, peer.ID, req.OffsetID, req.AddOffset, req.MaxID, limit)
+		}
+		if err != nil {
+			return nil, err
+		}
+		messages := make([]tg.MessageClass, 0, len(msgs))
+		for i := range msgs {
+			messages = append(messages, messageTL(&msgs[i], viewerID))
+		}
+		users := []tg.UserClass{userTL(peer, peer.ID == viewerID)}
+		if me, err := st.GetUserByID(ctx, viewerID); err == nil {
+			users = append(users, userTL(me, true))
+		}
+		return &tg.MessagesMessages{
+			Messages: messages,
+			Chats:    []tg.ChatClass{},
+			Users:    users,
+		}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register getHistory", "err", err)
+	}
+}
+
+func messageTL(m *database.Message, viewerID int64) *tg.Message {
+	peerID := m.FromID
+	if viewerID == m.FromID {
+		peerID = m.ToID
+	}
+	msg := &tg.Message{
+		ID:      int(m.ID),
+		PeerID:  &tg.PeerUser{UserID: peerID},
+		Date:    m.Date,
+		Message: m.Text,
+	}
+	msg.SetOut(viewerID == m.FromID)
+	msg.SetFromID(&tg.PeerUser{UserID: m.FromID})
+	return msg
+}
+
+func (d *Dispatcher) pushMessageTo(ctx context.Context, st *database.Store, msg *database.Message, targetID int64) {
+	d.asyncPush(targetID, func() {
+		d.pushMessageNow(ctx, st, msg, targetID)
+	})
+}
+
+func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg *database.Message, targetID int64) {
+	from, err := st.GetUserByID(ctx, msg.FromID)
+	if err != nil {
+		return
+	}
+	to, err := st.GetUserByID(ctx, msg.ToID)
+	if err != nil {
+		return
+	}
+	upd := &tg.Updates{
+		Updates: []tg.UpdateClass{
+			&tg.UpdateNewMessage{Message: messageTL(msg, targetID), Pts: int(msg.ID), PtsCount: 1},
+		},
+		Users: []tg.UserClass{userTL(from, from.ID == targetID), userTL(to, to.ID == targetID)},
+		Chats: []tg.ChatClass{},
+		Date:  msg.Date,
+		Seq:   0,
+	}
+	d.pushToUser(targetID, upd)
+}

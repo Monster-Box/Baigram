@@ -142,8 +142,22 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			expires_at BIGINT NOT NULL DEFAULT 0,
 			KEY idx_expiry (expires_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
-		`CREATE TABLE IF NOT EXISTS user_privacy (
-			user_id BIGINT NOT NULL,
+		`CREATE TABLE IF NOT EXISTS messages (
+			id BIGINT PRIMARY KEY AUTO_INCREMENT,
+			from_id BIGINT NOT NULL,
+			to_id BIGINT NOT NULL,
+			text MEDIUMTEXT NOT NULL,
+			date INT NOT NULL,
+			KEY idx_from (from_id, id),
+			KEY idx_to (to_id, id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS user_state (
+			user_id BIGINT PRIMARY KEY,
+			pts INT NOT NULL DEFAULT 0,
+			seq INT NOT NULL DEFAULT 0,
+			date INT NOT NULL DEFAULT 0
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS user_privacy (			user_id BIGINT NOT NULL,
 			pkey VARCHAR(32) NOT NULL,
 			rules JSON NOT NULL,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,

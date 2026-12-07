@@ -21,35 +21,79 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 		d.log.Warn("rpc: register getDialogFilters", "err", err)
 	}
 
-	if err := d.table.Add(layerx.SymMessagesGetDialogs, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		if _, err := requireUser(ctx); err != nil {
-			return nil, err
-		}
-		return &tg.MessagesDialogsSlice{
-			Count:    0,
-			Dialogs:  []tg.DialogClass{},
-			Messages: []tg.MessageClass{},
-			Chats:    []tg.ChatClass{},
-			Users:    []tg.UserClass{},
-		}, nil
-	}); err != nil {
-		d.log.Warn("rpc: register getDialogs", "err", err)
-	}
-
 	if err := d.table.Add(layerx.SymUpdatesGetState, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		if _, err := requireUser(ctx); err != nil {
+		viewerID, err := requireUser(ctx)
+		if err != nil {
 			return nil, err
 		}
-		return &tg.UpdatesState{Date: int(time.Now().Unix())}, nil
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		pts, seq, date, err := st.GetUserState(ctx, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		if date == 0 {
+			date = int(time.Now().Unix())
+		}
+		return &tg.UpdatesState{Pts: pts, Seq: seq, Date: date}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getState", "err", err)
 	}
 
 	if err := d.table.Add(layerx.SymUpdatesGetDifference, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		if _, err := requireUser(ctx); err != nil {
+		req, ok := m.Obj().(*tg.UpdatesGetDifferenceRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
 			return nil, err
 		}
-		return &tg.UpdatesDifferenceEmpty{Date: int(time.Now().Unix()), Seq: 0}, nil
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		pts, seq, date, err := st.GetUserState(ctx, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		if date == 0 {
+			date = int(time.Now().Unix())
+		}
+		if req.Pts >= pts {
+			return &tg.UpdatesDifferenceEmpty{Date: date, Seq: seq}, nil
+		}
+		msgs, err := st.MessagesSince(ctx, viewerID, int64(req.Pts), maxPageSize)
+		if err != nil {
+			return nil, err
+		}
+		newMessages := make([]tg.MessageClass, 0, len(msgs))
+		seen := make(map[int64]bool, len(msgs)*2)
+		for i := range msgs {
+			msg := &msgs[i]
+			newMessages = append(newMessages, messageTL(msg, viewerID))
+			seen[msg.FromID] = true
+			seen[msg.ToID] = true
+		}
+		users := make([]tg.UserClass, 0, len(seen))
+		for id := range seen {
+			if u, err := st.GetUserByID(ctx, id); err == nil {
+				users = append(users, userTL(u, id == viewerID))
+			}
+		}
+		statePts := pts
+		if len(msgs) == maxPageSize {
+			statePts = int(msgs[len(msgs)-1].ID)
+		}
+		return &tg.UpdatesDifference{
+			NewMessages:  newMessages,
+			OtherUpdates: []tg.UpdateClass{},
+			Chats:        []tg.ChatClass{},
+			Users:        users,
+			State:        tg.UpdatesState{Pts: statePts, Seq: seq, Date: date},
+		}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getDifference", "err", err)
 	}

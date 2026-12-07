@@ -191,6 +191,7 @@ type Conn struct {
 	ownerKey       sessionKey
 	ownerSessionID atomic.Int64
 	ownerSet       atomic.Bool
+	indexedUser    atomic.Int64
 	serveDone      chan struct{}
 }
 

@@ -42,6 +42,8 @@ type Dispatcher struct {
 	store      *database.Store
 	photos     *photoCache
 	userPhotos *userPhotoCache
+	history    *historyCache
+	dialogs    *dialogsCache
 	media *media.Store
 	//sessions resolves perm auth keys for auth.bindTempAuthKey
 	sessions *mtp.SessionManager
@@ -49,6 +51,8 @@ type Dispatcher struct {
 	tempMu          sync.Mutex
 	tempKeyBindings map[string]tempKeyBinding
 	rpcSlots        chan struct{}
+	push            func(userID int64, body []byte) int
+	pushLanes       []chan func()
 }
 
 func NewDispatcher(log *slog.Logger) *Dispatcher {
@@ -62,11 +66,15 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		rpcSlots:        make(chan struct{}, maxConcurrentRPCs),
 		photos:          newPhotoCache(),
 		userPhotos:      newUserPhotoCache(),
+		history:         newHistoryCache(),
+		dialogs:         newDialogsCache(),
 	}
 	registerAuthHandlers(d)
 	registerBindTempAuthKeyHandler(d)
 	registerProfileHandler(d)
 	registerFullUserHandler(d)
+	registerSearchHandlers(d)
+	registerMessageHandlers(d)
 	registerPrivacyHandlers(d)
 	registerUsernameHandler(d)
 	registerCheckUsernameHandler(d)
@@ -74,6 +82,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerPhotoHandlers(d)
 	registerUploadHandlers(d)
 	registerEmptyDialogsHandlers(d)
+	d.initPushLanes()
 	return d
 }
 
@@ -84,6 +93,21 @@ func (d *Dispatcher) SetMedia(ms *media.Store) { d.media = ms }
 
 // SetSessions injects the shared session manager used to resolve perm keys.
 func (d *Dispatcher) SetSessions(m *mtp.SessionManager) { d.sessions = m }
+
+// SetPusher installs the gateway hook used to push updates to a user's sessions.
+func (d *Dispatcher) SetPusher(p func(userID int64, body []byte) int) { d.push = p }
+
+func (d *Dispatcher) pushToUser(userID int64, obj bin.Object) {
+	if d.push == nil {
+		return
+	}
+	var b bin.Buffer
+	if err := obj.Encode(&b); err != nil {
+		d.log.Debug("rpc: encode push", "err", err)
+		return
+	}
+	d.push(userID, b.Buf)
+}
 
 type sessionContextKey struct{}
 
