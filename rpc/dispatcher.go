@@ -16,6 +16,7 @@ import (
 	"github.com/gotd/td/tgerr"
 
 	"github.com/Monster-Box/Baigram/database"
+	"github.com/Monster-Box/Baigram/media"
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
@@ -38,7 +39,10 @@ type Dispatcher struct {
 	//knownApp checks api_id only, set by main before Start
 	knownApp func(int32) bool
 	//store backs auth handlers
-	store *database.Store
+	store      *database.Store
+	photos     *photoCache
+	userPhotos *userPhotoCache
+	media *media.Store
 	//sessions resolves perm auth keys for auth.bindTempAuthKey
 	sessions *mtp.SessionManager
 	//fix: temp auth_key hex -> perm auth_key hex (PFS binding)
@@ -56,17 +60,23 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		log:             log,
 		tempKeyBindings: make(map[string]tempKeyBinding),
 		rpcSlots:        make(chan struct{}, maxConcurrentRPCs),
+		photos:          newPhotoCache(),
+		userPhotos:      newUserPhotoCache(),
 	}
 	registerAuthHandlers(d)
 	registerBindTempAuthKeyHandler(d)
 	registerProfileHandler(d)
 	registerBirthdayHandler(d)
+	registerPhotoHandlers(d)
+	registerUploadHandlers(d)
 	registerEmptyDialogsHandlers(d)
 	return d
 }
 
 // SetStore injects the MySQL/Redis store used by auth handlers.
 func (d *Dispatcher) SetStore(st *database.Store) { d.store = st }
+
+func (d *Dispatcher) SetMedia(ms *media.Store) { d.media = ms }
 
 // SetSessions injects the shared session manager used to resolve perm keys.
 func (d *Dispatcher) SetSessions(m *mtp.SessionManager) { d.sessions = m }
@@ -163,7 +173,11 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 	}
 
 	var b bin.Buffer
-	if err := taken.Mark().PutRes(&b, out); err != nil {
+	if vr, ok := out.(interface{ EncodeVector(*bin.Buffer) error }); ok {
+		if err := vr.EncodeVector(&b); err != nil {
+			return nil, err
+		}
+	} else if err := taken.Mark().PutRes(&b, out); err != nil {
 		return nil, err
 	}
 	return mtp.RPCResult(msgID, b.Buf), nil

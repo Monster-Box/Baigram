@@ -20,3 +20,6 @@ baigram.exe
 #logs
 baigram.err.log
 baigram.out.log
+#media
+/data/media
+/data/uploads

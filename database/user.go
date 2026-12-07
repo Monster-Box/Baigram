@@ -8,34 +8,43 @@ import (
 )
 
 type User struct {
-	ID        int64
-	Phone     string
-	Username  string
-	FirstName string
-	LastName  string
-	Bio       string
-	CreatedAt time.Time
+	ID             int64
+	Phone          string
+	Username       string
+	FirstName      string
+	LastName       string
+	Bio            string
+	ProfilePhotoID    int64
+	ProfilePhotoDC    int
+	ProfilePhotoThumb []byte
+	CreatedAt         time.Time
 }
 
 // GetUserByPhone looks up a user by phone number.
 func (s *Store) GetUserByPhone(ctx context.Context, phone string) (*User, error) {
 	var u User
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, created_at
+		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at
 		 FROM users WHERE phone=?`, phone,
-	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.CreatedAt)
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return &u, nil
 }
 
+func (s *Store) GetUserPhotoID(ctx context.Context, id int64) (int64, error) {
+	var photoID int64
+	err := s.DB.QueryRowContext(ctx, `SELECT profile_photo_id FROM users WHERE id=?`, id).Scan(&photoID)
+	return photoID, err
+}
+
 func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 	var u User
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, created_at
+		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at
 		 FROM users WHERE id=?`, id,
-	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.CreatedAt)
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.CreatedAt)
 	if err != nil {
 		return nil, err
 	}

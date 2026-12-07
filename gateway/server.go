@@ -152,6 +152,7 @@ func (s *Server) RegisterStoredAuthKey(k mtp.StoredAuthKey) (*mtp.Session, error
 // SessionManager exposes the shared session manager for rpc handlers.
 func (s *Server) SessionManager() *mtp.SessionManager { return s.sessions }
 
+
 // Start binds both listeners and launches the loops. Non blocking.
 func (s *Server) Start() error {
 	if s.keyring == nil {

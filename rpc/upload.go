@@ -1,0 +1,234 @@
+package rpc
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
+)
+
+const maxPartBytes = 1 << 20
+
+func registerUploadHandlers(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymUploadSaveFilePart, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.UploadSaveFilePartRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		userID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if req.FilePart < 0 || req.FilePart >= maxFileParts {
+			return nil, authErr(400, "FILE_PART_INVALID")
+		}
+		if len(req.Bytes) == 0 {
+			return nil, authErr(400, "FILE_PART_EMPTY")
+		}
+		if len(req.Bytes) > maxPartBytes {
+			return nil, authErr(400, "FILE_PART_TOO_BIG")
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		if err := st.SaveUploadPart(ctx, userID, req.FileID, 0); err != nil {
+			if errors.Is(err, database.ErrUploadDone) {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			return nil, err
+		}
+		ms, err := d.mediaStore()
+		if err != nil {
+			return nil, err
+		}
+		if err := ms.SavePart(userID, req.FileID, req.FilePart, req.Bytes); err != nil {
+			return nil, err
+		}
+		return &tg.BoolTrue{}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register saveFilePart", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymUploadSaveBigFilePart, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.UploadSaveBigFilePartRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		userID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if req.FileTotalParts <= 0 || req.FileTotalParts > maxFileParts {
+			return nil, authErr(400, "FILE_PARTS_INVALID")
+		}
+		if req.FilePart < 0 || req.FilePart >= req.FileTotalParts {
+			return nil, authErr(400, "FILE_PART_INVALID")
+		}
+		if len(req.Bytes) == 0 {
+			return nil, authErr(400, "FILE_PART_EMPTY")
+		}
+		if len(req.Bytes) > maxPartBytes {
+			return nil, authErr(400, "FILE_PART_TOO_BIG")
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		if err := st.SaveUploadPart(ctx, userID, req.FileID, req.FileTotalParts); err != nil {
+			if errors.Is(err, database.ErrUploadDone) {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			return nil, err
+		}
+		ms, err := d.mediaStore()
+		if err != nil {
+			return nil, err
+		}
+		if err := ms.SavePart(userID, req.FileID, req.FilePart, req.Bytes); err != nil {
+			return nil, err
+		}
+		return &tg.BoolTrue{}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register saveBigFilePart", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymUploadGetFile, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.UploadGetFileRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		caller, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if req.Offset < 0 {
+			return nil, authErr(400, "OFFSET_INVALID")
+		}
+		if req.Limit < 0 {
+			return nil, authErr(400, "LIMIT_INVALID")
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		var photo *database.Photo
+		var sizeType string
+		switch loc := req.Location.(type) {
+		case *tg.InputPhotoFileLocation:
+			p, err := d.photos.get(ctx, st, loc.ID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			if err != nil {
+				return nil, err
+			}
+			if p.AccessHash != loc.AccessHash {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			if len(loc.FileReference) > 0 && !bytes.Equal(loc.FileReference, p.FileReference) {
+				return nil, authErr(400, "FILE_REFERENCE_INVALID")
+			}
+			photo = p
+			sizeType = loc.ThumbSize
+			if sizeType == "" {
+				sizeType = "c"
+			}
+		case *tg.InputPeerPhotoFileLocation:
+			peerID, ok := resolvePhotoPeer(loc.Peer, caller)
+			if !ok {
+				return nil, authErr(400, "LOCATION_INVALID")
+			}
+			current, err := d.userPhotos.get(ctx, st, peerID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, authErr(400, "PEER_ID_INVALID")
+			}
+			if err != nil {
+				return nil, err
+			}
+			if current == 0 || current != loc.PhotoID {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			p, err := d.photos.get(ctx, st, loc.PhotoID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			if err != nil {
+				return nil, err
+			}
+			photo = p
+			sizeType = "a"
+			if loc.Big {
+				sizeType = "c"
+			}
+		default:
+			return nil, authErr(400, "LOCATION_INVALID")
+		}
+		limit := req.Limit
+		if limit > maxPartBytes {
+			limit = maxPartBytes
+		}
+		ms, err := d.mediaStore()
+		if err != nil {
+			return nil, err
+		}
+		data, ok := ms.ReadPhoto(photo.ID, sizeType, req.Offset, limit)
+		if !ok {
+			return nil, authErr(400, "FILE_ID_INVALID")
+		}
+		return &tg.UploadFile{Type: storageType(data), Mtime: photo.Date, Bytes: data}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register getFile", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymUploadGetFileHashes, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		if _, err := requireUser(ctx); err != nil {
+			return nil, err
+		}
+		return emptyVector{}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register getFileHashes", "err", err)
+	}
+}
+
+type emptyVector struct{}
+
+func (emptyVector) Encode(b *bin.Buffer) error { b.PutVectorHeader(0); return nil }
+
+func (emptyVector) Decode(*bin.Buffer) error { return errors.New("rpc: emptyVector decode") }
+
+func (emptyVector) EncodeVector(b *bin.Buffer) error { b.PutVectorHeader(0); return nil }
+
+func resolvePhotoPeer(v tg.InputPeerClass, self int64) (int64, bool) {
+	switch p := v.(type) {
+	case *tg.InputPeerSelf:
+		return self, true
+	case *tg.InputPeerUser:
+		if p.UserID <= 0 {
+			return 0, false
+		}
+		return p.UserID, true
+	default:
+		return 0, false
+	}
+}
+
+func storageType(data []byte) tg.StorageFileTypeClass {
+	switch {
+	case len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff:
+		return &tg.StorageFileJpeg{}
+	case len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
+		return &tg.StorageFilePng{}
+	case len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a"):
+		return &tg.StorageFileGif{}
+	case len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP":
+		return &tg.StorageFileWebp{}
+	}
+	return &tg.StorageFileUnknown{}
+}

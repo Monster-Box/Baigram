@@ -16,6 +16,7 @@ import (
 
 	"github.com/Monster-Box/Baigram/database"//数据库
 	"github.com/Monster-Box/Baigram/gateway"
+	"github.com/Monster-Box/Baigram/media"
 	"github.com/Monster-Box/Baigram/mtp"
 	"github.com/Monster-Box/Baigram/rpc"
 )
@@ -135,8 +136,39 @@ func main() {
 	defer store.Close()
 	slog.Info("database connected")
 
+	mediaDir := get("MEDIA_DIR", "data/media")
+	driver := strings.ToLower(get("STORAGE_DRIVER", ""))
+	if driver == "" {
+		if get("MINIO_ENDPOINT", "") != "" {
+			driver = "s3"
+		} else {
+			driver = "local"
+		}
+	}
+	cacheMB, _ := strconv.Atoi(get("BLOB_CACHE_MB", "64"))
+	ms, err := media.New(media.Config{
+		MediaDir:  mediaDir,
+		UploadDir: get("UPLOAD_DIR", "data/uploads"),
+		Driver:    driver,
+		CacheMB:   cacheMB,
+		S3: media.S3Config{
+			Endpoint:  get("MINIO_ENDPOINT", ""),
+			AccessKey: get("MINIO_ACCESS_KEY", ""),
+			SecretKey: get("MINIO_SECRET_KEY", ""),
+			Bucket:    get("MINIO_BUCKET", "baigram"),
+			Region:    get("MINIO_REGION", ""),
+			UseSSL:    get("MINIO_USE_SSL", "false") == "true" || get("MINIO_USE_SSL", "false") == "1",
+		},
+	})
+	if err != nil {
+		slog.Error("media store", "err", err)
+		os.Exit(1)
+	}
+	slog.Info("media storage ready", "driver", driver, "dir", mediaDir, "cache_mb", cacheMB)
+
 	dispatcher := rpc.NewDispatcher(nil)
 	dispatcher.SetStore(store)
+	dispatcher.SetMedia(ms)
 	allowedAPIID, apiIDErr := strconv.Atoi(get("AUTH_API_ID", ""))
 	allowedAPIHash := get("AUTH_API_HASH", "")
 	if apiIDErr == nil && allowedAPIID > 0 && allowedAPIHash != "" {
@@ -242,6 +274,22 @@ func main() {
 				}
 				if n, err := store.DeleteExpiredTempBindings(ctx, time.Now().Unix()); err == nil && n > 0 {
 					slog.Debug("temp bindings: deleted expired", "count", n)
+				}
+				if uploads, err := store.ExpireUploads(ctx, time.Now().Add(-24*time.Hour)); err == nil {
+					for _, u := range uploads {
+						if err := ms.RemoveUpload(u.OwnerID, u.ClientID); err != nil {
+							slog.Warn("media: remove upload", "owner", u.OwnerID, "client", u.ClientID, "err", err)
+						}
+					}
+				} else {
+					slog.Warn("media: expire uploads", "err", err)
+				}
+				if photos, err := store.ExpirePhotos(ctx, time.Now().Add(-30*24*time.Hour)); err == nil {
+					for _, p := range photos {
+						ms.DeletePhoto(p.ID, p.Sizes)
+					}
+				} else {
+					slog.Warn("media: expire photos", "err", err)
 				}
 				cancel()
 			}

@@ -9,7 +9,9 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-//兜底config
+const serverDC = 2
+
+// 兜底config
 var (
 	configMu       sync.RWMutex
 	configDCIP     = "127.0.0.1"
@@ -30,7 +32,7 @@ func SetConfigOverride(ip string, port int, testMode bool) {
 	configMu.Unlock()
 }
 
-//set the me_url_prefix served to clients
+// set the me_url_prefix served to clients
 func SetMePrefix(prefix string) {
 	configMu.Lock()
 	if prefix != "" {
@@ -39,13 +41,13 @@ func SetMePrefix(prefix string) {
 	configMu.Unlock()
 }
 
-func testModeEnabled() bool {//test mode deal
+func testModeEnabled() bool { //test mode deal
 	configMu.RLock()
 	defer configMu.RUnlock()
 	return configTestMode
 }
 
-//tg.Config from scratch
+// tg.Config from scratch
 func buildConfig() *tg.Config {
 	configMu.RLock()
 	ip, port, testMode, mePrefix := configDCIP, configDCPort, configTestMode, configMePrefix
@@ -53,37 +55,37 @@ func buildConfig() *tg.Config {
 
 	now := time.Now()
 	c := &tg.Config{
-		Date:                       int(now.Unix()),
-		Expires:                    int(now.Add(24 * time.Hour).Unix()),
-		TestMode:                   testMode,
-		ThisDC:                     1,
-		DCOptions:                  []tg.DCOption{{ID: 1, IPAddress: ip, Port: port, Static: true}},
+		Date:      int(now.Unix()),
+		Expires:   int(now.Add(24 * time.Hour).Unix()),
+		TestMode:  testMode,
+		ThisDC:    serverDC,
+		DCOptions: []tg.DCOption{{ID: serverDC, IPAddress: ip, Port: port, Static: true}},
 		//DCTxtDomainName left empty
-		ChatSizeMax:                200,
-		MegagroupSizeMax:           200000,
-		ForwardedCountMax:          100,
-		OnlineUpdatePeriodMs:       210000,
-		OfflineBlurTimeoutMs:       5000,
-		OfflineIdleTimeoutMs:       30000,
-		OnlineCloudTimeoutMs:       300000,
-		NotifyCloudDelayMs:         30000,
-		NotifyDefaultDelayMs:       1500,
-		PushChatPeriodMs:           60000,
-		PushChatLimit:              2,
-		EditTimeLimit:              172800,
-		RevokeTimeLimit:            2147483647,
-		RevokePmTimeLimit:          2147483647,
-		RatingEDecay:               2419200,
-		StickersRecentLimit:        200,
-		ChannelsReadMediaPeriod:    604800,
-		CallReceiveTimeoutMs:       20000,
-		CallRingTimeoutMs:          90000,
-		CallConnectTimeoutMs:       30000,
-		CallPacketTimeoutMs:        10000,
-		MeURLPrefix:                mePrefix,
-		CaptionLengthMax:           1024,
-		MessageLengthMax:           4096,
-		WebfileDCID:                1,
+		ChatSizeMax:             200,
+		MegagroupSizeMax:        200000,
+		ForwardedCountMax:       100,
+		OnlineUpdatePeriodMs:    210000,
+		OfflineBlurTimeoutMs:    5000,
+		OfflineIdleTimeoutMs:    30000,
+		OnlineCloudTimeoutMs:    300000,
+		NotifyCloudDelayMs:      30000,
+		NotifyDefaultDelayMs:    1500,
+		PushChatPeriodMs:        60000,
+		PushChatLimit:           2,
+		EditTimeLimit:           172800,
+		RevokeTimeLimit:         2147483647,
+		RevokePmTimeLimit:       2147483647,
+		RatingEDecay:            2419200,
+		StickersRecentLimit:     200,
+		ChannelsReadMediaPeriod: 604800,
+		CallReceiveTimeoutMs:    20000,
+		CallRingTimeoutMs:       90000,
+		CallConnectTimeoutMs:    30000,
+		CallPacketTimeoutMs:     10000,
+		MeURLPrefix:             mePrefix,
+		CaptionLengthMax:        1024,
+		MessageLengthMax:        4096,
+		WebfileDCID:             serverDC,
 	}
 	//conditional fields needset Flags bits
 	c.SetDefaultP2PContacts(true)
@@ -94,7 +96,7 @@ func buildConfig() *tg.Config {
 	return c
 }
 
-//wires help.getConfig
+// wires help.getConfig
 func registerConfigHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymHelpGetConfig, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		return buildConfig(), nil

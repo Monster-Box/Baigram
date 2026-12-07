@@ -13,7 +13,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-//redis and db config
+// redis and db config
 type Config struct {
 	MySQLHost     string
 	MySQLPort     int
@@ -31,7 +31,7 @@ type Config struct {
 	MaxSendCodeGlobal int
 }
 
-//store
+// store
 type Store struct {
 	DB    *sql.DB
 	Redis *redis.Client
@@ -41,7 +41,7 @@ type Store struct {
 	maxSendCodeGlobal int
 }
 
-//open connects
+// open connects
 func Open(cfg Config) (*Store, error) {
 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=True&loc=Local",
 		cfg.MySQLUser, cfg.MySQLPassword, cfg.MySQLHost, cfg.MySQLPort, cfg.MySQLDatabase)
@@ -92,7 +92,7 @@ func Open(cfg Config) (*Store, error) {
 	return s, nil
 }
 
-//close pool
+// close pool
 func (s *Store) Close() error {
 	if s.Redis != nil {
 		_ = s.Redis.Close()
@@ -103,7 +103,7 @@ func (s *Store) Close() error {
 	return nil
 }
 
-//初始表
+// 初始表
 func (s *Store) ensureSchema(ctx context.Context) error {
 	schema := []string{
 		`CREATE TABLE IF NOT EXISTS users (
@@ -116,6 +116,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			birthday_day TINYINT UNSIGNED NOT NULL DEFAULT 0,
 			birthday_month TINYINT UNSIGNED NOT NULL DEFAULT 0,
 			birthday_year SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+			profile_photo_id BIGINT NOT NULL DEFAULT 0,
+			profile_photo_dc INT NOT NULL DEFAULT 0,
+			profile_photo_thumb MEDIUMBLOB DEFAULT NULL,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -137,6 +140,39 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			expires_at BIGINT NOT NULL DEFAULT 0,
 			KEY idx_expiry (expires_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS files (
+			id BIGINT PRIMARY KEY AUTO_INCREMENT,
+			owner_id BIGINT NOT NULL,
+			client_id BIGINT NOT NULL,
+			parts INT NOT NULL DEFAULT 0,
+			size BIGINT NOT NULL DEFAULT 0,
+			md5 CHAR(32) NOT NULL DEFAULT '',
+			path VARCHAR(255) NOT NULL DEFAULT '',
+			status TINYINT NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE KEY uk_owner_client (owner_id, client_id),
+			KEY idx_status_created (status, created_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS photos (
+			id BIGINT PRIMARY KEY,
+			owner_id BIGINT NOT NULL,
+			file_id BIGINT NOT NULL,
+			access_hash BIGINT NOT NULL,
+			file_reference VARBINARY(32) NOT NULL,
+			date INT NOT NULL,
+			dc_id INT NOT NULL DEFAULT 2,
+			width INT NOT NULL DEFAULT 0,
+			height INT NOT NULL DEFAULT 0,
+			size BIGINT NOT NULL DEFAULT 0,
+			sizes JSON DEFAULT NULL,
+			thumb MEDIUMBLOB DEFAULT NULL,
+			deleted_at DATETIME DEFAULT NULL,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			KEY idx_owner_live (owner_id, deleted_at, id),
+			KEY idx_owner_date (owner_id, deleted_at, date, id),
+			KEY idx_file (file_id),
+			KEY idx_deleted (deleted_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range schema {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -149,9 +185,24 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE users ADD COLUMN birthday_day TINYINT UNSIGNED NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN birthday_month TINYINT UNSIGNED NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN birthday_year SMALLINT UNSIGNED NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN profile_photo_id BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN profile_photo_dc INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE photos ADD COLUMN sizes JSON DEFAULT NULL`,
+		`ALTER TABLE photos ADD COLUMN thumb MEDIUMBLOB DEFAULT NULL`,
+		`ALTER TABLE photos ADD KEY idx_owner_date (owner_id, deleted_at, date, id)`,
+		`ALTER TABLE users ADD COLUMN profile_photo_thumb MEDIUMBLOB DEFAULT NULL`,
 	}
 	for _, ddl := range columns {
 		if err := s.addColumn(ctx, ddl); err != nil {
+			return err
+		}
+	}
+	normalize := []string{
+		`UPDATE photos SET dc_id=2 WHERE dc_id<>2`,
+		`UPDATE users SET profile_photo_dc=2 WHERE profile_photo_id<>0 AND profile_photo_dc<>2`,
+	}
+	for _, stmt := range normalize {
+		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
@@ -161,7 +212,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 func (s *Store) addColumn(ctx context.Context, ddl string) error {
 	if _, err := s.DB.ExecContext(ctx, ddl); err != nil {
 		var me *mysql.MySQLError
-		if !errors.As(err, &me) || me.Number != 1060 {
+		if !errors.As(err, &me) || (me.Number != 1060 && me.Number != 1061) {
 			return err
 		}
 	}
