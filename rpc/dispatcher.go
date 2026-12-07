@@ -66,6 +66,8 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerAuthHandlers(d)
 	registerBindTempAuthKeyHandler(d)
 	registerProfileHandler(d)
+	registerUsernameHandler(d)
+	registerCheckUsernameHandler(d)
 	registerBirthdayHandler(d)
 	registerPhotoHandlers(d)
 	registerUploadHandlers(d)

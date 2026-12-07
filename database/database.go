@@ -110,6 +110,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			id BIGINT PRIMARY KEY AUTO_INCREMENT,
 			phone VARCHAR(32) NOT NULL UNIQUE,
 			username VARCHAR(64) DEFAULT NULL,
+			UNIQUE KEY uk_username (username),
 			first_name VARCHAR(128) NOT NULL DEFAULT '',
 			last_name VARCHAR(128) NOT NULL DEFAULT '',
 			bio VARCHAR(140) NOT NULL DEFAULT '',
@@ -191,6 +192,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE photos ADD COLUMN thumb MEDIUMBLOB DEFAULT NULL`,
 		`ALTER TABLE photos ADD KEY idx_owner_date (owner_id, deleted_at, date, id)`,
 		`ALTER TABLE users ADD COLUMN profile_photo_thumb MEDIUMBLOB DEFAULT NULL`,
+		`ALTER TABLE users ADD UNIQUE KEY uk_username (username)`,
 	}
 	for _, ddl := range columns {
 		if err := s.addColumn(ctx, ddl); err != nil {

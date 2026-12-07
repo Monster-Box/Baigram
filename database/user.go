@@ -3,9 +3,15 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strconv"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
+
+
+var ErrUsernameTaken = errors.New("username taken")
 
 type User struct {
 	ID             int64
@@ -78,6 +84,44 @@ func (s *Store) UpdateUserBirthday(ctx context.Context, id int64, day, month, ye
 	}
 	_, err := s.GetUserByID(ctx, id)
 	return err
+}
+
+
+func (s *Store) UsernameTaken(ctx context.Context, username string, excludeID int64) (bool, error) {
+	var one int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT 1 FROM users WHERE username=? AND id<>? LIMIT 1`, username, excludeID).Scan(&one)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, err
+}
+
+
+func (s *Store) SetUsername(ctx context.Context, id int64, username string) (*User, error) {
+	var value any
+	if username != "" {
+		taken, err := s.UsernameTaken(ctx, username, id)
+		if err != nil {
+			return nil, err
+		}
+		if taken {
+			return nil, ErrUsernameTaken
+		}
+		value = username
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE users SET username=? WHERE id=?`, value, id); err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1062 {
+			return nil, ErrUsernameTaken
+		}
+		return nil, err
+	}
+	return s.GetUserByID(ctx, id)
 }
 
 // CreateUser inserts a new user.
