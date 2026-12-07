@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -65,8 +66,10 @@ type User struct {
 	Username  string
 	FirstName string
 	LastName  string
+	Bio       string
 	CreatedAt time.Time
 }
+
 //phkey
 func validPhoneKey(phone string) bool {
 	return len(phone) > 0 && len(phone) <= 32
@@ -74,7 +77,7 @@ func validPhoneKey(phone string) bool {
 
 func (s *Store) AllowSendCode(ctx context.Context, phone, ip string) error {
 	if !validPhoneKey(phone) {
-		return fmt.Errorf("database: invalid phone")//回报
+		return fmt.Errorf("database: invalid phone") //回报
 	}
 	//one code per phone per cooldown window
 	ok, err := s.Redis.SetNX(ctx, "auth:sendcode:phone:"+phone, "1", s.sendCodeCooldown).Result()
@@ -200,13 +203,44 @@ func (s *Store) PhoneForHash(ctx context.Context, hash string) (string, error) {
 func (s *Store) GetUserByPhone(ctx context.Context, phone string) (*User, error) {
 	var u User
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), first_name, last_name, created_at
+		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, created_at
 		 FROM users WHERE phone=?`, phone,
-	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.CreatedAt)
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return &u, nil
+}
+
+func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
+	var u User
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, created_at
+		 FROM users WHERE id=?`, id,
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (s *Store) UpdateUserProfile(ctx context.Context, id int64, first, last, bio *string) (*User, error) {
+	var f, l, b sql.NullString
+	if first != nil {
+		f = sql.NullString{String: *first, Valid: true}
+	}
+	if last != nil {
+		l = sql.NullString{String: *last, Valid: true}
+	}
+	if bio != nil {
+		b = sql.NullString{String: *bio, Valid: true}
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE users SET first_name=COALESCE(?, first_name), last_name=COALESCE(?, last_name), bio=COALESCE(?, bio) WHERE id=?`,
+		f, l, b, id); err != nil {
+		return nil, err
+	}
+	return s.GetUserByID(ctx, id)
 }
 
 // CreateUser inserts a new user.
@@ -252,7 +286,7 @@ type AuthKeyRecord struct {
 	KeyType      int
 	ServerSalt   int64
 	ExpiresIn    int
-	ExpiresAt    int64//i64
+	ExpiresAt    int64 //i64
 	CreatedAt    time.Time
 }
 

@@ -1,0 +1,78 @@
+package rpc
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"unicode/utf16"
+
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
+)
+
+const maxBioLength = 70
+
+func registerBioHandler(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymAccountUpdateProfile, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.AccountUpdateProfileRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		userID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+
+		var first, last, bio *string
+		if v, ok := req.GetFirstName(); ok {
+			v = strings.TrimSpace(v)
+			if !validName(v) {
+				return nil, authErr(400, "FIRSTNAME_INVALID")
+			}
+			first = &v
+		}
+		if v, ok := req.GetLastName(); ok {
+			v = strings.TrimSpace(v)
+			if v != "" && !validName(v) {
+				return nil, authErr(400, "LASTNAME_INVALID")
+			}
+			last = &v
+		}
+		if v, ok := req.GetAbout(); ok {
+			if len(utf16.Encode([]rune(v))) > maxBioLength {
+				return nil, authErr(400, "ABOUT_TOO_LONG")
+			}
+			bio = &v
+		}
+
+		u, err := st.UpdateUserProfile(ctx, userID, first, last, bio)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, authErr(401, "AUTH_KEY_UNREGISTERED")
+		}
+		if err != nil {
+			return nil, err
+		}
+		return profileUser(u), nil
+	}); err != nil {
+		d.log.Warn("rpc: register updateProfile", "err", err)
+	}
+}
+
+func profileUser(u *database.User) *tg.User {
+	user := &tg.User{ID: u.ID}
+	user.SetSelf(true)
+	user.SetFirstName(u.FirstName)
+	user.SetLastName(u.LastName)
+	if u.Username != "" {
+		user.SetUsername(u.Username)
+	}
+	user.SetPhone(u.Phone)
+	return user
+}

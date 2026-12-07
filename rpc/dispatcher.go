@@ -66,6 +66,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	}
 	registerAuthHandlers(d)
 	registerBindTempAuthKeyHandler(d)
+	registerBioHandler(d)
 	registerEmptyDialogsHandlers(d)
 	return d
 }

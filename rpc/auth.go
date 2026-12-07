@@ -92,7 +92,7 @@ func registerSendCodeHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymAuthSendCode, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.AuthSendCodeRequest)
 		if !ok {
-			return nil, authErr(400, "REQUEST_INVALID")
+			return nil, authErr(400, "BAD_REQUEST")
 		}
 		if !d.apiAllowed(req.APIID, req.APIHash) {
 			return nil, authErr(400, "API_ID_INVALID")
@@ -146,7 +146,7 @@ func registerSignInHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymAuthSignIn, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.AuthSignInRequest)
 		if !ok {
-			return nil, authErr(400, "REQUEST_INVALID")
+			return nil, authErr(400, "BAD_REQUEST")
 		}
 		phone, ok := normalizePhone(req.PhoneNumber)
 		if !ok {
@@ -154,7 +154,7 @@ func registerSignInHandler(d *Dispatcher) {
 		}
 		hash := req.PhoneCodeHash
 		if !validCodeHash(hash) {
-			return nil, authErr(400, "PHONE_CODE_HASH_INVALID")
+			return nil, authErr(400, "BAD_REQUEST")
 		}
 		code, hasCode := req.GetPhoneCode()
 		if !hasCode || code == "" {
@@ -167,7 +167,7 @@ func registerSignInHandler(d *Dispatcher) {
 		}
 		storedPhone, err := st.PhoneForHash(ctx, hash)
 		if errors.Is(err, redis.Nil) || errors.Is(err, database.ErrCodeNotFound) {
-			return nil, authErr(400, "PHONE_CODE_HASH_INVALID")
+			return nil, authErr(400, "PHONE_CODE_EXPIRED")
 		}
 		if err != nil {
 			return nil, err
@@ -208,7 +208,7 @@ func registerSignUpHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymAuthSignUp, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.AuthSignUpRequest)
 		if !ok {
-			return nil, authErr(400, "REQUEST_INVALID")
+			return nil, authErr(400, "BAD_REQUEST")
 		}
 		phone, ok := normalizePhone(req.PhoneNumber)
 		if !ok {
@@ -216,14 +216,14 @@ func registerSignUpHandler(d *Dispatcher) {
 		}
 		first := strings.TrimSpace(req.FirstName)
 		if !validName(first) {
-			return nil, authErr(400, "FIRST_NAME_INVALID")
+			return nil, authErr(400, "FIRSTNAME_INVALID")
 		}
 		last := strings.TrimSpace(req.LastName)
 		if last != "" && !validName(last) {
-			return nil, authErr(400, "LAST_NAME_INVALID")
+			return nil, authErr(400, "LASTNAME_INVALID")
 		}
 		if !validCodeHash(req.PhoneCodeHash) {
-			return nil, authErr(400, "PHONE_CODE_HASH_INVALID")
+			return nil, authErr(400, "BAD_REQUEST")
 		}
 
 		st, err := authStore(d)
@@ -232,7 +232,7 @@ func registerSignUpHandler(d *Dispatcher) {
 		}
 		pending, err := st.TakePendingSignup(ctx, req.PhoneCodeHash)
 		if errors.Is(err, database.ErrCodeNotFound) {
-			return nil, authErr(400, "PHONE_CODE_HASH_INVALID")
+			return nil, authErr(400, "PHONE_CODE_EXPIRED")
 		}
 		if err != nil {
 			return nil, err

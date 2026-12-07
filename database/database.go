@@ -112,6 +112,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			username VARCHAR(64) DEFAULT NULL,
 			first_name VARCHAR(128) NOT NULL DEFAULT '',
 			last_name VARCHAR(128) NOT NULL DEFAULT '',
+			bio VARCHAR(140) NOT NULL DEFAULT '',
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -140,6 +141,12 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		}
 	}
 	if _, err := s.DB.ExecContext(ctx, `ALTER TABLE auth_keys ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0`); err != nil {
+		var me *mysql.MySQLError
+		if !errors.As(err, &me) || me.Number != 1060 {
+			return err
+		}
+	}
+	if _, err := s.DB.ExecContext(ctx, `ALTER TABLE users ADD COLUMN bio VARCHAR(140) NOT NULL DEFAULT ''`); err != nil {
 		var me *mysql.MySQLError
 		if !errors.As(err, &me) || me.Number != 1060 {
 			return err

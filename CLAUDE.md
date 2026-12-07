@@ -16,3 +16,15 @@ Authorization is the first requirement for every RPC, above features and compati
 - Login is not permission to read any peer. Never trust client-supplied `user_id`, `peer_id`, `auth_key_id` or `access_hash` as identity; resolve identity from the session and verify access against the store.
 - Adding a method to the pre-login whitelist requires explicit review.
 - Every new business handler needs a cross-user denial test (user A must not reach user B's resource). A handler without an authorization check is not mergeable.
+
+# RPC errors (official strings only)
+
+Clients branch on the exact RPC error string, so an invented variant is a bug even when the numeric code is right.
+
+- Use only error names defined by Telegram, never hand-made ones. Check the gobd fork before writing any error:
+  - `go list -m -f '{{.Dir}}' github.com/gotd/td` resolves the gobd module directory.
+  - `tg/tl_errors_gen.go` holds the official constants (e.g. `ErrFirstnameInvalid = "FIRSTNAME_INVALID"`).
+  - The method's generated file `tg/tl_<method>_gen.go` documents its "Possible errors" block.
+- Known traps: `FIRSTNAME_INVALID` and `LASTNAME_INVALID` (no underscore between first/last and name), `ABOUT_TOO_LONG`, `BAD_REQUEST` (not `REQUEST_INVALID`), `AUTH_KEY_UNREGISTERED` for a missing or unregistered auth key (401).
+- `500` infrastructure errors such as `AUTH_STORE_UNAVAILABLE` are project-custom and allowed only for server-side failures.
+- Every handler test that expects a client-visible error must assert the exact message string, not just the numeric code.
