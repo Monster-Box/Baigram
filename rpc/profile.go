@@ -15,7 +15,7 @@ import (
 
 const maxBioLength = 70
 
-func registerBioHandler(d *Dispatcher) {
+func registerProfileHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymAccountUpdateProfile, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.AccountUpdateProfileRequest)
 		if !ok {
@@ -30,26 +30,13 @@ func registerBioHandler(d *Dispatcher) {
 			return nil, err
 		}
 
-		var first, last, bio *string
-		if v, ok := req.GetFirstName(); ok {
-			v = strings.TrimSpace(v)
-			if !validName(v) {
-				return nil, authErr(400, "FIRSTNAME_INVALID")
-			}
-			first = &v
+		first, last, err := parseNameUpdate(req)
+		if err != nil {
+			return nil, err
 		}
-		if v, ok := req.GetLastName(); ok {
-			v = strings.TrimSpace(v)
-			if v != "" && !validName(v) {
-				return nil, authErr(400, "LASTNAME_INVALID")
-			}
-			last = &v
-		}
-		if v, ok := req.GetAbout(); ok {
-			if len(utf16.Encode([]rune(v))) > maxBioLength {
-				return nil, authErr(400, "ABOUT_TOO_LONG")
-			}
-			bio = &v
+		bio, err := parseBioUpdate(req)
+		if err != nil {
+			return nil, err
 		}
 
 		u, err := st.UpdateUserProfile(ctx, userID, first, last, bio)
@@ -63,6 +50,34 @@ func registerBioHandler(d *Dispatcher) {
 	}); err != nil {
 		d.log.Warn("rpc: register updateProfile", "err", err)
 	}
+}
+
+func parseNameUpdate(req *tg.AccountUpdateProfileRequest) (first, last *string, err error) {
+	if v, ok := req.GetFirstName(); ok {
+		v = strings.TrimSpace(v)
+		if !validName(v) {
+			return nil, nil, authErr(400, "FIRSTNAME_INVALID")
+		}
+		first = &v
+	}
+	if v, ok := req.GetLastName(); ok {
+		v = strings.TrimSpace(v)
+		if v != "" && !validName(v) {
+			return nil, nil, authErr(400, "LASTNAME_INVALID")
+		}
+		last = &v
+	}
+	return first, last, nil
+}
+
+func parseBioUpdate(req *tg.AccountUpdateProfileRequest) (*string, error) {
+	if v, ok := req.GetAbout(); ok {
+		if len(utf16.Encode([]rune(v))) > maxBioLength {
+			return nil, authErr(400, "ABOUT_TOO_LONG")
+		}
+		return &v, nil
+	}
+	return nil, nil
 }
 
 func profileUser(u *database.User) *tg.User {
