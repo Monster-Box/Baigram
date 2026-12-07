@@ -140,12 +140,26 @@ func registerUploadHandlers(d *Dispatcher) {
 			if sizeType == "" {
 				sizeType = "c"
 			}
-		case *tg.InputPeerPhotoFileLocation:
-			peerID, ok := resolvePhotoPeer(loc.Peer, caller)
-			if !ok {
-				return nil, authErr(400, "LOCATION_INVALID")
+			showPhoto, err := canViewProfilePhoto(ctx, st, p.OwnerID, caller)
+			if err != nil {
+				return nil, err
 			}
-			current, err := d.userPhotos.get(ctx, st, peerID)
+			if !showPhoto {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+		case *tg.InputPeerPhotoFileLocation:
+			peer, err := resolvePeerUser(ctx, st, loc.Peer, caller)
+			if err != nil {
+				return nil, err
+			}
+			showPhoto, err := canViewProfilePhoto(ctx, st, peer.ID, caller)
+			if err != nil {
+				return nil, err
+			}
+			if !showPhoto {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			current, err := d.userPhotos.get(ctx, st, peer.ID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, authErr(400, "PEER_ID_INVALID")
 			}
@@ -205,18 +219,30 @@ func (emptyVector) Decode(*bin.Buffer) error { return errors.New("rpc: emptyVect
 
 func (emptyVector) EncodeVector(b *bin.Buffer) error { b.PutVectorHeader(0); return nil }
 
-func resolvePhotoPeer(v tg.InputPeerClass, self int64) (int64, bool) {
+func resolvePeerUser(ctx context.Context, st *database.Store, v tg.InputPeerClass, self int64) (*database.User, error) {
+	var id, access int64
 	switch p := v.(type) {
 	case *tg.InputPeerSelf:
-		return self, true
+		id = self
 	case *tg.InputPeerUser:
 		if p.UserID <= 0 {
-			return 0, false
+			return nil, authErr(400, "LOCATION_INVALID")
 		}
-		return p.UserID, true
+		id, access = p.UserID, p.AccessHash
 	default:
-		return 0, false
+		return nil, authErr(400, "LOCATION_INVALID")
 	}
+	u, err := st.GetUserByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, authErr(400, "LOCATION_INVALID")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if id != self && (access == 0 || u.AccessHash == 0 || u.AccessHash != access) {
+		return nil, authErr(400, "LOCATION_INVALID")
+	}
+	return u, nil
 }
 
 func storageType(data []byte) tg.StorageFileTypeClass {

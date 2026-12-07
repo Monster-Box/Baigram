@@ -82,8 +82,13 @@ func parseBioUpdate(req *tg.AccountUpdateProfileRequest) (*string, error) {
 
 func profileUser(u *database.User) *tg.User { return userTL(u, true) }
 
-func userTL(u *database.User, self bool) *tg.User {
+func userTL(u *database.User, self bool) *tg.User { return userTLVisible(u, self, true) }
+
+func userTLVisible(u *database.User, self, showPhoto bool) *tg.User {
 	user := &tg.User{ID: u.ID}
+	if u.AccessHash != 0 {
+		user.SetAccessHash(u.AccessHash)
+	}
 	if self {
 		user.SetSelf(true)
 	}
@@ -92,8 +97,10 @@ func userTL(u *database.User, self bool) *tg.User {
 	if u.Username != "" {
 		user.SetUsername(u.Username)
 	}
-	user.SetPhone(u.Phone)
-	if u.ProfilePhotoID != 0 {
+	if self {
+		user.SetPhone(u.Phone)
+	}
+	if showPhoto && u.ProfilePhotoID != 0 {
 		dc := u.ProfilePhotoDC
 		if dc == 0 {
 			dc = photoDC

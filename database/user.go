@@ -2,7 +2,9 @@ package database
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"strconv"
 	"time"
@@ -13,13 +15,29 @@ import (
 
 var ErrUsernameTaken = errors.New("username taken")
 
+func newAccessHash() (int64, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, err
+	}
+	v := int64(binary.LittleEndian.Uint64(b[:]) & 0x7fffffffffffffff)
+	if v == 0 {
+		v = 1
+	}
+	return v, nil
+}
+
 type User struct {
 	ID             int64
 	Phone          string
 	Username       string
+	AccessHash     int64
 	FirstName      string
 	LastName       string
 	Bio            string
+	BirthdayDay   int
+	BirthdayMonth int
+	BirthdayYear  int
 	ProfilePhotoID    int64
 	ProfilePhotoDC    int
 	ProfilePhotoThumb []byte
@@ -30,9 +48,9 @@ type User struct {
 func (s *Store) GetUserByPhone(ctx context.Context, phone string) (*User, error) {
 	var u User
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at
+		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at
 		 FROM users WHERE phone=?`, phone,
-	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.CreatedAt)
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -48,9 +66,9 @@ func (s *Store) GetUserPhotoID(ctx context.Context, id int64) (int64, error) {
 func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 	var u User
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at
+		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at
 		 FROM users WHERE id=?`, id,
-	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.CreatedAt)
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -126,8 +144,12 @@ func (s *Store) SetUsername(ctx context.Context, id int64, username string) (*Us
 
 // CreateUser inserts a new user.
 func (s *Store) CreateUser(ctx context.Context, phone, first, last string) (*User, error) {
+	accessHash, err := newAccessHash()
+	if err != nil {
+		return nil, err
+	}
 	res, err := s.DB.ExecContext(ctx,
-		`INSERT INTO users (phone, first_name, last_name) VALUES (?,?,?)`, phone, first, last)
+		`INSERT INTO users (phone, first_name, last_name, access_hash) VALUES (?,?,?,?)`, phone, first, last, accessHash)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +157,7 @@ func (s *Store) CreateUser(ctx context.Context, phone, first, last string) (*Use
 	if err != nil {
 		return nil, err
 	}
-	return &User{ID: id, Phone: phone, FirstName: first, LastName: last, CreatedAt: time.Now()}, nil
+	return &User{ID: id, Phone: phone, FirstName: first, LastName: last, AccessHash: accessHash, CreatedAt: time.Now()}, nil
 }
 
 // FindOrCreateUser returns existing user or creates one.

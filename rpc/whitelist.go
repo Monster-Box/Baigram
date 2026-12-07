@@ -1,8 +1,6 @@
 package rpc
 
 import (
-	"strings"
-
 	"github.com/gotd/td/layerx"
 )
 
@@ -29,8 +27,12 @@ func isPreLogin(sym layerx.Sym) bool {
 		layerx.SymHelpGetAppConfig,
 		layerx.SymHelpGetCountriesList,
 		layerx.SymHelpGetNearestDC,
-		layerx.SymHelpGetTimezonesList:
+		layerx.SymHelpGetTimezonesList,
+		layerx.SymAuthSendCode,
+		layerx.SymAuthSignIn,
+		layerx.SymAuthSignUp,
+		layerx.SymAuthBindTempAuthKey:
 		return true
 	}
-	return strings.HasPrefix(layerx.SymName(sym), "auth.")
+	return false
 }

@@ -110,6 +110,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			id BIGINT PRIMARY KEY AUTO_INCREMENT,
 			phone VARCHAR(32) NOT NULL UNIQUE,
 			username VARCHAR(64) DEFAULT NULL,
+			access_hash BIGINT NOT NULL DEFAULT 0,
 			UNIQUE KEY uk_username (username),
 			first_name VARCHAR(128) NOT NULL DEFAULT '',
 			last_name VARCHAR(128) NOT NULL DEFAULT '',
@@ -140,6 +141,13 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			perm_auth_key_id VARCHAR(32) NOT NULL,
 			expires_at BIGINT NOT NULL DEFAULT 0,
 			KEY idx_expiry (expires_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS user_privacy (
+			user_id BIGINT NOT NULL,
+			pkey VARCHAR(32) NOT NULL,
+			rules JSON NOT NULL,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, pkey)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS files (
 			id BIGINT PRIMARY KEY AUTO_INCREMENT,
@@ -192,12 +200,16 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE photos ADD COLUMN thumb MEDIUMBLOB DEFAULT NULL`,
 		`ALTER TABLE photos ADD KEY idx_owner_date (owner_id, deleted_at, date, id)`,
 		`ALTER TABLE users ADD COLUMN profile_photo_thumb MEDIUMBLOB DEFAULT NULL`,
+		`ALTER TABLE users ADD COLUMN access_hash BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD UNIQUE KEY uk_username (username)`,
 	}
 	for _, ddl := range columns {
 		if err := s.addColumn(ctx, ddl); err != nil {
 			return err
 		}
+	}
+	if err := s.backfillAccessHashes(ctx); err != nil {
+		return err
 	}
 	normalize := []string{
 		`UPDATE photos SET dc_id=2 WHERE dc_id<>2`,
@@ -215,6 +227,36 @@ func (s *Store) addColumn(ctx context.Context, ddl string) error {
 	if _, err := s.DB.ExecContext(ctx, ddl); err != nil {
 		var me *mysql.MySQLError
 		if !errors.As(err, &me) || (me.Number != 1060 && me.Number != 1061) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) backfillAccessHashes(ctx context.Context) error {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM users WHERE access_hash=0`)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		h, err := newAccessHash()
+		if err != nil {
+			return err
+		}
+		if _, err := s.DB.ExecContext(ctx, `UPDATE users SET access_hash=? WHERE id=?`, h, id); err != nil {
 			return err
 		}
 	}

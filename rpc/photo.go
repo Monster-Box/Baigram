@@ -245,16 +245,18 @@ func registerPhotoHandlers(d *Dispatcher) {
 		if req.MaxID < 0 {
 			return nil, authErr(400, "MAX_ID_INVALID")
 		}
-		target, err := resolvePhotoUser(req.UserID, caller)
+		u, err := resolveUserRef(ctx, st, req.UserID, caller)
 		if err != nil {
 			return nil, err
 		}
-		u, err := st.GetUserByID(ctx, target)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, authErr(400, "USER_ID_INVALID")
-		}
+		target := u.ID
+		showPhoto, err := canViewProfilePhoto(ctx, st, target, caller)
 		if err != nil {
 			return nil, err
+		}
+		users := []tg.UserClass{userTLVisible(u, target == caller, showPhoto)}
+		if !showPhoto {
+			return &tg.PhotosPhotos{Photos: []tg.PhotoClass{}, Users: users}, nil
 		}
 		limit := req.Limit
 		if limit <= 0 || limit > maxPhotoList {
@@ -272,7 +274,6 @@ func registerPhotoHandlers(d *Dispatcher) {
 		for i := range photos {
 			list = append(list, photoTL(&photos[i]))
 		}
-		users := []tg.UserClass{userTL(u, target == caller)}
 		if total > offset+len(photos) {
 			return &tg.PhotosPhotosSlice{Count: total, Photos: list, Users: users}, nil
 		}
@@ -289,18 +290,35 @@ func (d *Dispatcher) mediaStore() (*media.Store, error) {
 	return d.media, nil
 }
 
-func resolvePhotoUser(v tg.InputUserClass, self int64) (int64, error) {
+func resolveUserRef(ctx context.Context, st *database.Store, v tg.InputUserClass, self int64) (*database.User, error) {
+	var id, access int64
 	switch u := v.(type) {
 	case *tg.InputUserSelf:
-		return self, nil
+		id = self
 	case *tg.InputUser:
 		if u.UserID <= 0 {
-			return 0, authErr(400, "USER_ID_INVALID")
+			return nil, authErr(400, "USER_ID_INVALID")
 		}
-		return u.UserID, nil
+		id, access = u.UserID, u.AccessHash
 	default:
-		return 0, authErr(400, "USER_ID_INVALID")
+		return nil, authErr(400, "USER_ID_INVALID")
 	}
+	user, err := st.GetUserByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		if id == self {
+			return nil, authErr(401, "AUTH_KEY_UNREGISTERED")
+		}
+		return nil, authErr(400, "USER_ID_INVALID")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if access != 0 || id != self {
+		if user.AccessHash == 0 || user.AccessHash != access {
+			return nil, authErr(400, "USER_ID_INVALID")
+		}
+	}
+	return user, nil
 }
 
 func photoSecrets() (int64, []byte, error) {
