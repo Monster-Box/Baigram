@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,12 +31,14 @@ const (
 	defaultMaxTotalConns             = 16384//提高
 	defaultHandshakeConcurrencyLimit = 256
 	limitRenewInterval = 10 * time.Minute
+	maxRetainedConnBuffer = 2 << 20
 )
 
 // Config gateway knobs. zero values fall back to sane defaults.
 type Config struct {
 	TCPAddr                 string        // empty = no tcp listener
 	WSSAddr                 string        // empty = no wss listener
+	MetricsAddr             string        // empty = no metrics listener
 	IdleTimeout             time.Duration // 60s
 	WriteTimeout            time.Duration // 10s
 	MaxConnsPerIP           int
@@ -46,6 +49,8 @@ type Config struct {
 	WSOrigins               []string
 	WSAllowAllOrigins       bool
 	TrustProxy              bool
+	TLSCertFile             string
+	TLSKeyFile              string
 	OutboundQueue           int
 	Logger                  *slog.Logger
 	RPC                     RPCDispatcher //optional layerx-backed rpc layer
@@ -63,6 +68,8 @@ type Server struct {
 	sessions   *mtp.SessionManager
 	binding    *mtp.ConnectionBinding
 	budget     *mtp.Budget
+	outBudget  *outboundBudget
+	metrics    *Metrics
 	limiter    *limiter
 	handshakes chan struct{}
 	dispatch   Dispatch
@@ -79,6 +86,8 @@ type Server struct {
 	tcpLn      net.Listener
 	wssLn      net.Listener
 	httpServer *http.Server
+	metricsLn  net.Listener
+	metricsHTTP *http.Server
 
 	nextConnID atomic.Uint64
 }
@@ -119,6 +128,8 @@ func New(cfg Config, keyring *mtp.Keyring) *Server {
 		sessions:   mtp.NewSessionManager(),
 		binding:    mtp.NewConnectionBinding(),
 		budget:     mtp.NewBudget(cfg.InboundBudget),
+		outBudget:  newOutboundBudget(defaultOutboundBulkBytes, defaultOutboundControlBytes),
+		metrics:    NewMetrics(),
 		limiter:    newLimiter(cfg.MaxConnsPerIP, cfg.MaxTotalConns, logger),
 		handshakes: make(chan struct{}, cfg.MaxConcurrentHandshakes),
 		ctx:        ctx,
@@ -127,6 +138,9 @@ func New(cfg Config, keyring *mtp.Keyring) *Server {
 	}
 	s.limiter.useRedis(cfg.Redis, cfg.RedisLimitPrefix)
 	s.dispatch = newV1Dispatch(s.handshake, s.sessions, s.binding, cfg.RPC, ctx, logger)
+	if vd, ok := s.dispatch.(*v1Dispatch); ok {
+		vd.metrics = s.metrics
+	}
 	return s
 }
 
@@ -176,14 +190,57 @@ func (s *Server) Start() error {
 			}
 			return fmt.Errorf("gateway: listen wss %s: %w", s.cfg.WSSAddr, err)
 		}
-		wssLn = ln
+		if s.cfg.TLSCertFile != "" && s.cfg.TLSKeyFile != "" {
+			cert, err := tls.LoadX509KeyPair(s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
+			if err != nil {
+				_ = ln.Close()
+				if tcpLn != nil {
+					_ = tcpLn.Close()
+				}
+				return fmt.Errorf("gateway: load tls: %w", err)
+			}
+			wssLn = tls.NewListener(ln, &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+				NextProtos:   []string{"http/1.1"},
+			})
+		} else {
+			wssLn = ln
+		}
 
 		mux := http.NewServeMux()
 		// exact match only, no prefix swallowing
 		for _, p := range wsPaths {
 			mux.HandleFunc(p, s.handleWS)
 		}
+		for _, p := range httpPaths {
+			mux.HandleFunc(p, s.handleHTTPTransport)
+		}
 		httpServer = &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
+	var (
+		metricsLn   net.Listener
+		metricsHTTP *http.Server
+	)
+	if s.cfg.MetricsAddr != "" {
+		ln, err := net.Listen("tcp", s.cfg.MetricsAddr)
+		if err != nil {
+			if tcpLn != nil {
+				_ = tcpLn.Close()
+			}
+			if wssLn != nil {
+				_ = wssLn.Close()
+			}
+			return fmt.Errorf("gateway: listen metrics %s: %w", s.cfg.MetricsAddr, err)
+		}
+		metricsLn = ln
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", s.metrics)
+		metricsHTTP = &http.Server{
 			Handler:           mux,
 			ReadHeaderTimeout: 10 * time.Second,
 		}
@@ -193,6 +250,8 @@ func (s *Server) Start() error {
 	s.tcpLn = tcpLn
 	s.wssLn = wssLn
 	s.httpServer = httpServer
+	s.metricsLn = metricsLn
+	s.metricsHTTP = metricsHTTP
 	s.started = true
 	s.mu.Unlock()
 
@@ -204,10 +263,15 @@ func (s *Server) Start() error {
 		s.serverWaitGroup.Add(1)
 		go s.serveWSS(httpServer, wssLn)
 	}
+	if metricsLn != nil {
+		s.serverWaitGroup.Add(1)
+		go s.serveMetrics(metricsHTTP, metricsLn)
+	}
 
 	s.log.Info("gateway: started",
 		"tcp", addrString(tcpLn),
 		"wss", addrString(wssLn),
+		"metrics", addrString(metricsLn),
 	)
 	return nil
 }
@@ -225,6 +289,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.shutdown = true
 	tcpLn, wssLn, httpServer := s.tcpLn, s.wssLn, s.httpServer
+	metricsLn, metricsHTTP := s.metricsLn, s.metricsHTTP
 	s.mu.Unlock()
 
 	if tcpLn != nil {
@@ -233,6 +298,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if wssLn != nil {
 		_ = wssLn.Close()
 	}
+	if metricsLn != nil {
+		_ = metricsLn.Close()
+	}
 	s.cancel()
 	s.serverWaitGroup.Wait()
 
@@ -240,6 +308,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	if httpServer != nil {
 		_ = httpServer.Shutdown(ctx)
+	}
+	if metricsHTTP != nil {
+		_ = metricsHTTP.Shutdown(ctx)
 	}
 
 	if err := s.waitConns(ctx); err != nil {
@@ -307,6 +378,8 @@ func (s *Server) waitConns(ctx context.Context) error {
 // so Shutdown can always find and close it.
 func (s *Server) createAndRegisterConnection(w wire) *Conn {
 	c := createConnectionState(s.ctx, s.nextConnID.Add(1), w, s.cfg.OutboundQueue)
+	c.outBudget = s.outBudget
+	c.metrics = s.metrics
 	s.registerConn(c)
 	return c
 }
@@ -361,9 +434,18 @@ func (s *Server) serveConnection(c *Conn) {
 			continue
 		}
 		s.log.Debug("gateway: transport detect failed", "conn", connID, "err", err)
+		s.metrics.DecodeErrors.Add(1)
 		return
 	}
 	c.setCodec(codec)
+	if bc, ok := codec.(mtp.BudgetedCodec); ok {
+		bc.SetInboundBudget(s.budget)
+		defer func() {
+			if n := bc.TakeReservedBytes(); n > 0 {
+				s.budget.Release(n)
+			}
+		}()
+	}
 	s.log.Debug("gateway: connection accepted",
 		"conn", connID, "kind", w.Kind(), "transport", codec.Protocol(), "addr", w.RemoteAddr())
 
@@ -378,9 +460,15 @@ func (s *Server) serveConnection(c *Conn) {
 		}
 		if err != nil {
 			s.log.Debug("gateway: decode", "conn", connID, "err", err)
+			s.metrics.DecodeErrors.Add(1)
 			return
 		}
 		if len(payload) == 0 {
+			if bc, ok := codec.(mtp.BudgetedCodec); ok {
+				if n := bc.TakeReservedBytes(); n > 0 {
+					s.budget.Release(n)
+				}
+			}
 			// no data yet, must block instead of spinning
 			if werr := w.WaitMore(); werr != nil {
 				s.log.Debug("gateway: read", "conn", connID, "err", werr)
@@ -399,20 +487,38 @@ func (s *Server) serveConnection(c *Conn) {
 				return
 			}
 		}
-		n := int64(len(payload))
-		if !s.budget.Reserve(n) {
-			if unencrypted {
-				<-s.handshakes
-			}
-			s.log.Warn("gateway: inbound budget exceeded", "conn", connID, "bytes", n)
-			return
+		reserved := int64(0)
+		if bc, ok := codec.(mtp.BudgetedCodec); ok {
+			reserved = bc.TakeReservedBytes()
 		}
-		err = s.handlePayload(c, payload, needAck)
-		s.budget.Release(n)
-		if unencrypted {
-			<-s.handshakes
+		if reserved == 0 {
+			n := int64(len(payload))
+			if !s.budget.Reserve(n) {
+				if unencrypted {
+					<-s.handshakes
+				}
+				s.log.Warn("gateway: inbound budget exceeded", "conn", connID, "bytes", n)
+				s.metrics.InboundBudget.Add(1)
+				return
+			}
+			reserved = n
+		}
+		func() {
+			if unencrypted {
+				defer func() { <-s.handshakes }()
+			}
+			if reserved > 0 {
+				defer s.budget.Release(reserved)
+			}
+			err = s.handlePayload(c, payload, needAck)
+		}()
+		if t, ok := w.(interface{ Trim() }); ok {
+			t.Trim()
 		}
 		if err != nil {
+			if unencrypted {
+				s.metrics.HandshakesFail.Add(1)
+			}
 			if !errors.Is(err, ErrConnectionClosed) && !errors.Is(err, net.ErrClosed) {
 				s.log.Debug("gateway: dispatch", "conn", connID, "err", err)
 			}
@@ -453,13 +559,16 @@ func (s *Server) registerConn(c *Conn) {
 	s.mu.Lock()
 	s.conns[c.id] = c
 	s.mu.Unlock()
+	s.metrics.ConnsActive.Add(1)
+	s.metrics.ConnsTotal.Add(1)
 }
 
 func (s *Server) unregisterConn(c *Conn) {
-	s.dispatch.OnClose(c.id)
+	s.dispatch.OnClose(c)
 	s.mu.Lock()
 	delete(s.conns, c.id)
 	s.mu.Unlock()
+	s.metrics.ConnsActive.Add(-1)
 	close(c.serveDone)
 }
 

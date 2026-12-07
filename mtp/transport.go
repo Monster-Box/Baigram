@@ -88,6 +88,40 @@ type TransportCodec interface {
 	Protocol() string
 }
 
+//reserves inbound bytes
+type BudgetedCodec interface {
+	SetInboundBudget(*Budget)
+	TakeReservedBytes() int64
+}
+
+type inboundBudget struct {
+	budget   *Budget
+	reserved int64
+}
+
+func (b *inboundBudget) SetInboundBudget(budget *Budget) { b.budget = budget }
+
+func (b *inboundBudget) TakeReservedBytes() int64 {
+	n := b.reserved
+	b.reserved = 0
+	return n
+}
+
+func (b *inboundBudget) reserve(n int) error {
+	if b == nil || b.budget == nil || b.reserved > 0 {
+		return nil
+	}
+	if n <= 0 || n > maxFrameSize {
+		return ErrBadLength
+	}
+	want := int64(n) * 2
+	if !b.budget.Reserve(want) {
+		return ErrInboundBudget
+	}
+	b.reserved = want
+	return nil
+}
+
 //单次 decode 内的零拷贝读
 //每次 decode 先 peek 快照 用 readN/peekN 往前走
 //readN 立刻 discard 出错时连接状态停在最后一个完整字节
@@ -141,6 +175,7 @@ func (r *frameReader) peekN(n int) ([]byte, bool) {
 //长包 1 字节 0x7f 再 3 字节小端长度
 
 type AbridgedCodec struct {
+	inboundBudget
 	state     int
 	packetLen [4]byte
 	needAck   bool
@@ -259,6 +294,9 @@ func (c *AbridgedCodec) extPayloadLen() int {
 }
 
 func (c *AbridgedCodec) finishPayload(in *frameReader, n int) (bool, []byte, error) {
+	if err := c.reserve(n); err != nil {
+		return false, nil, err
+	}
 	b, ok := in.readN(n)
 	if !ok {
 		return false, nil, ErrUnexpectedEOF
@@ -275,6 +313,7 @@ func (c *AbridgedCodec) finishPayload(in *frameReader, n int) (bool, []byte, err
 
 // intermediate 和 padded 共用
 type intermediateDecoder struct {
+	inboundBudget
 	state     int
 	packetLen uint32
 	needAck   bool
@@ -313,6 +352,9 @@ func (c *intermediateDecoder) decode(conn CodecReader) (bool, []byte, error) {
 		}
 	}
 
+	if err := c.reserve(n); err != nil {
+		return false, nil, err
+	}
 	b, ok := in.readN(n)
 	if !ok {
 		return false, nil, ErrUnexpectedEOF
@@ -342,6 +384,9 @@ type IntermediateCodec struct {
 	dec intermediateDecoder
 }
 
+func (c *IntermediateCodec) SetInboundBudget(b *Budget) { c.dec.SetInboundBudget(b) }
+func (c *IntermediateCodec) TakeReservedBytes() int64   { return c.dec.TakeReservedBytes() }
+
 func newIntermediateCodec(crypto *obfuscatedCrypto) *IntermediateCodec {
 	return &IntermediateCodec{dec: intermediateDecoder{state: stateWaitLength, crypto: crypto}}
 }
@@ -367,6 +412,9 @@ func (c *IntermediateCodec) Decode(conn CodecReader) (bool, []byte, error) {
 type PaddedIntermediateCodec struct {
 	dec intermediateDecoder
 }
+
+func (c *PaddedIntermediateCodec) SetInboundBudget(b *Budget) { c.dec.SetInboundBudget(b) }
+func (c *PaddedIntermediateCodec) TakeReservedBytes() int64   { return c.dec.TakeReservedBytes() }
 
 func newPaddedIntermediateCodec(crypto *obfuscatedCrypto) *PaddedIntermediateCodec {
 	return &PaddedIntermediateCodec{dec: intermediateDecoder{state: stateWaitLength, padding: true, crypto: crypto}}
@@ -411,6 +459,7 @@ func (c *PaddedIntermediateCodec) Decode(conn CodecReader) (bool, []byte, error)
 //不支持 quick ack
 
 type FullCodec struct {
+	inboundBudget
 	recvSeqNo int32
 	sendSeqNo atomic.Int32 //concurrent ec writers race
 }
@@ -455,6 +504,9 @@ func (c *FullCodec) Decode(conn CodecReader) (bool, []byte, error) {
 	}
 
 	remainLen := totalLen - 4
+	if err := c.reserve(totalLen); err != nil {
+		return false, nil, err
+	}
 	b, ok = in.peekN(remainLen)
 	if !ok {
 		return false, nil, ErrUnexpectedEOF
@@ -490,6 +542,19 @@ func (c *FullCodec) Decode(conn CodecReader) (bool, []byte, error) {
 type ObfuscatedCodec struct {
 	TransportCodec
 	dcID int16
+}
+
+func (c *ObfuscatedCodec) SetInboundBudget(b *Budget) {
+	if bc, ok := c.TransportCodec.(BudgetedCodec); ok {
+		bc.SetInboundBudget(b)
+	}
+}
+
+func (c *ObfuscatedCodec) TakeReservedBytes() int64 {
+	if bc, ok := c.TransportCodec.(BudgetedCodec); ok {
+		return bc.TakeReservedBytes()
+	}
+	return 0
 }
 
 // obfuscated 头里的 dc id
@@ -616,6 +681,9 @@ var (
 
 	//长度非法
 	ErrBadLength = errors.New("mtp: bad frame length")
+
+	//入站预算不足
+	ErrInboundBudget = errors.New("mtp: inbound frame budget exceeded")
 
 	//full crc32挂了
 	ErrBadCRC = errors.New("mtp: bad crc32")

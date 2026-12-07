@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"log/slog"
@@ -14,8 +15,106 @@ import (
 
 const (
 	defaultControlQueue = 64
-	defaultRPCQueue = 32
+
+	defaultOutboundBulkBytes    = 512 << 20
+	defaultOutboundControlBytes = 64 << 20
+	maxConnBulkBytes            = 32 << 20
+	maxConnControlBytes         = 4 << 20
 )
+
+type outLane uint8
+
+const (
+	laneBulk outLane = iota
+	laneControl
+)
+
+type outboundBudget struct {
+	mu         sync.Mutex
+	bulk       int64
+	control    int64
+	maxBulk    int64
+	maxControl int64
+}
+
+func newOutboundBudget(bulk, control int64) *outboundBudget {
+	if bulk <= 0 {
+		bulk = defaultOutboundBulkBytes
+	}
+	if control <= 0 {
+		control = defaultOutboundControlBytes
+	}
+	return &outboundBudget{maxBulk: bulk, maxControl: control}
+}
+
+func (b *outboundBudget) reserve(lane outLane, n int64) bool {
+	if b == nil || n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if lane == laneControl {
+		if b.control+n > b.maxControl {
+			return false
+		}
+		b.control += n
+		return true
+	}
+	if b.bulk+n > b.maxBulk {
+		return false
+	}
+	b.bulk += n
+	return true
+}
+
+func (b *outboundBudget) release(lane outLane, n int64) {
+	if b == nil || n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	if lane == laneControl {
+		b.control -= n
+		if b.control < 0 {
+			b.control = 0
+		}
+	} else {
+		b.bulk -= n
+		if b.bulk < 0 {
+			b.bulk = 0
+		}
+	}
+	b.mu.Unlock()
+}
+
+type outReservation struct {
+	conn   *Conn
+	budget *outboundBudget
+	lane   outLane
+	size   int64
+	once   sync.Once
+}
+
+func (r *outReservation) release() {
+	if r == nil {
+		return
+	}
+	r.once.Do(func() {
+		if r.budget != nil {
+			r.budget.release(r.lane, r.size)
+		}
+		if r.conn != nil {
+			r.conn.releaseOutBytes(r.lane, r.size)
+		}
+	})
+}
+
+// outItem is one unit of writer work.
+type outItem struct {
+	payload []byte //plain tl body or an already encrypted frame
+	ack     bool
+	token   uint32
+	res     *outReservation
+}
 
 // wire hides the tcp/ws
 type wire interface {
@@ -39,13 +138,6 @@ var (
 	errWSBufferFull = errors.New("gateway: websocket buffered bytes limit exceeded")
 )
 
-// outItem is one unit of writer work.
-type outItem struct {
-	payload []byte //plain tl body or an already encrypted frame
-	ack     bool
-	token   uint32
-}
-
 type Conn struct {
 	id    uint64
 	w     wire
@@ -62,11 +154,27 @@ type Conn struct {
 	//writeMu serializes codec state
 	writeMu sync.Mutex
 
-	rpcCh     chan rpcJob
+	outMu     sync.Mutex
+	outClosed bool
+	outBudget *outboundBudget
+	outBulk   atomic.Int64
+	outCtrl   atomic.Int64
+	metrics   *Metrics
+
+	sentMu    sync.Mutex
+	sent      map[int64]*sentFrame
+	sentOrder *list.List
+	sentBytes int64
+
+	rpcMu      sync.Mutex
+	rpcQueue   []rpcJob
+	rpcQueued  int64
+	rpcRunning bool
+	rpcClosed  bool
+	rpcSched   *rpcScheduler
+
 	rpcCtx    context.Context
 	rpcCancel context.CancelFunc
-	rpcOnce   sync.Once
-	rpcQueued atomic.Int64
 
 	limitIP        string
 	limitToken     string
@@ -80,6 +188,9 @@ type Conn struct {
 	hsDHFin atomic.Int32
 
 	sessionCreated atomic.Bool
+	ownerKey       sessionKey
+	ownerSessionID atomic.Int64
+	ownerSet       atomic.Bool
 	serveDone      chan struct{}
 }
 
@@ -96,9 +207,9 @@ func createConnectionState(ctx context.Context, id uint64, w wire, queueSize int
 		w:         w,
 		q:         make(chan outItem, queueSize),
 		ctrlQ:     make(chan outItem, defaultControlQueue),
-		rpcCh:     make(chan rpcJob, defaultRPCQueue),
 		rpcCtx:    rpcCtx,
 		rpcCancel: rpcCancel,
+		metrics:   NewMetrics(),
 		done:      make(chan struct{}),
 		wDone:     make(chan struct{}),
 		serveDone: make(chan struct{}),
@@ -132,33 +243,74 @@ func (c *Conn) Send(payload []byte) error {
 	if len(payload) == 0 {
 		return nil
 	}
-	return c.enqueue(c.q, outItem{payload: payload})
+	return c.enqueue(c.q, laneBulk, outItem{payload: payload}, int64(len(payload)))
 }
 
 func (c *Conn) SendControl(payload []byte) error {
 	if len(payload) == 0 {
 		return nil
 	}
-	return c.enqueue(c.ctrlQ, outItem{payload: payload})
+	return c.enqueue(c.ctrlQ, laneControl, outItem{payload: payload}, int64(len(payload)))
 }
 
 // queue a transport level quick ack.
 func (c *Conn) QueueQuickAck(token uint32) error {
-	return c.enqueue(c.ctrlQ, outItem{ack: true, token: token})
+	return c.enqueue(c.ctrlQ, laneControl, outItem{ack: true, token: token}, 4)
 }
 
-func (c *Conn) enqueue(q chan outItem, it outItem) error {
-	select {
-	case <-c.done:
+func (c *Conn) enqueue(q chan outItem, lane outLane, it outItem, size int64) error {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	if c.outClosed {
 		return ErrConnectionClosed
-	default:
 	}
+	if !c.reserveOutBytes(lane, size) {
+		c.metrics.OutboundBudget.Add(1)
+		return ErrSendQueueFull
+	}
+	if !c.outBudget.reserve(lane, size) {
+		c.metrics.OutboundBudget.Add(1)
+		c.releaseOutBytes(lane, size)
+		return ErrSendQueueFull
+	}
+	it.res = &outReservation{conn: c, budget: c.outBudget, lane: lane, size: size}
 	select {
 	case q <- it:
 		return nil
 	default:
+		c.metrics.OutboundQueueFull.Add(1)
+		it.res.release()
 		return ErrSendQueueFull
 	}
+}
+
+func (c *Conn) reserveOutBytes(lane outLane, n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	if lane == laneControl {
+		if c.outCtrl.Add(n) > maxConnControlBytes {
+			c.outCtrl.Add(-n)
+			return false
+		}
+		return true
+	}
+	if c.outBulk.Add(n) > maxConnBulkBytes {
+		c.outBulk.Add(-n)
+		return false
+	}
+	return true
+}
+
+func (c *Conn) releaseOutBytes(lane outLane, n int64) {
+	if n <= 0 {
+		return
+	}
+	if lane == laneControl {
+		c.outCtrl.Add(-n)
+		return
+	}
+	c.outBulk.Add(-n)
 }
 
 func (c *Conn) writeLoop() {
@@ -200,6 +352,9 @@ func (c *Conn) writeLoop() {
 }
 
 func (c *Conn) writeItem(it outItem) error {
+	if it.res != nil {
+		defer it.res.release()
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
@@ -255,8 +410,32 @@ func (c *Conn) Close() error {
 		if c.rpcCancel != nil {
 			c.rpcCancel()
 		}
+		c.closeRPC()
+		c.outMu.Lock()
+		c.outClosed = true
 		close(c.done)
+		c.drainOutLocked(c.q)
+		c.drainOutLocked(c.ctrlQ)
+		c.outMu.Unlock()
+		c.sentMu.Lock()
+		c.sent = nil
+		c.sentOrder = nil
+		c.sentBytes = 0
+		c.sentMu.Unlock()
 		err = c.w.Close()
 	})
 	return err
+}
+
+func (c *Conn) drainOutLocked(q chan outItem) {
+	for {
+		select {
+		case it := <-q:
+			if it.res != nil {
+				it.res.release()
+			}
+		default:
+			return
+		}
+	}
 }

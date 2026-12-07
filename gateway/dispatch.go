@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -53,7 +54,8 @@ var (
 type Dispatch interface {
 	OnUnencrypted(c *Conn, msgID int64, body []byte) error
 	OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, needAck bool) error
-	OnClose(connID uint64)
+	OnClose(c *Conn)
+	HTTPTransport(body []byte) ([]byte, error)
 }
 
 //处理rpc encoded
@@ -63,6 +65,11 @@ type RPCDispatcher interface {
 
 // v1Dispatch does handshake, ping, ack and container/gzip only.
 // real methods get a 500 inside rpc_result until the rpc layer lands.
+type sessionKey struct {
+	AuthKeyID string
+	SessionID int64
+}
+
 type v1Dispatch struct {
 	handshake *mtp.Handshake
 	sessions  *mtp.SessionManager
@@ -70,6 +77,14 @@ type v1Dispatch struct {
 	rpc       RPCDispatcher
 	ctx       context.Context
 	log       *slog.Logger
+	sched     *rpcScheduler
+	metrics   *Metrics
+
+	ownerMu sync.Mutex
+	owners  map[sessionKey]*Conn
+
+	httpHSMu sync.Mutex
+	httpHS   map[string]*httpHandshakeState
 }
 
 func newV1Dispatch(
@@ -83,14 +98,22 @@ func newV1Dispatch(
 	if log == nil {
 		log = slog.Default()
 	}
-	return &v1Dispatch{
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d := &v1Dispatch{
 		handshake: handshake,
 		sessions:  sessions,
 		binding:   binding,
 		rpc:       rpc,
 		ctx:       ctx,
 		log:       log,
+		owners:    make(map[sessionKey]*Conn),
+		metrics:   NewMetrics(),
+		httpHS:    make(map[string]*httpHandshakeState),
 	}
+	d.sched = newRPCScheduler(ctx, defaultRPCWorkers, defaultRPCGlobalBytes, log, d.runRPC)
+	return d
 }
 
 // handshakeAlive stops an attacker from keeping a half-open handshake alive.
@@ -215,6 +238,7 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		c.hsPQ.Store(0)
 		c.hsDH.Store(0)
 		c.hsDHFin.Store(0)
+		d.metrics.HandshakesOK.Add(1)
 		d.log.Debug("gateway: handshake done", "conn", c.ID(), "msg_id", msgID, "auth_key_id", st.AuthKeyID, "hash1", fmt.Sprintf("%x", res.NewNonceHash1))
 
 		return c.Send(mtp.WritePlainFrame(mtp.NewMsgID(), res.Encode()))
@@ -232,6 +256,7 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 		if errors.Is(err, mtp.ErrBadAuthKeyID) {
 			d.log.Debug("gateway: unknown auth_key_id, reply -404",
 				"conn", c.ID(), "auth_key_id", fmt.Sprintf("%x", authKeyID))
+			d.metrics.AuthKeyNotFound.Add(1)
 			_ = c.SendTerminal(mtp.ProtoError(404))
 			return errAuthKeyNotFound
 		}
@@ -240,6 +265,7 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 	if sess.AuthKey != nil && sess.AuthKey.Unavailable(time.Now()) {
 		d.log.Debug("gateway: expired auth_key_id, reply -404",
 			"conn", c.ID(), "auth_key_id", fmt.Sprintf("%x", authKeyID))
+		d.metrics.AuthKeyNotFound.Add(1)
 		d.sessions.RemoveSession(authKeyID)
 		_ = c.SendTerminal(mtp.ProtoError(404))
 		return errAuthKeyNotFound
@@ -247,6 +273,9 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 	sess.SetLastIP(remoteIP(c.w.RemoteAddr()))//ip
 
 	env, padded, err := sess.DecryptIncomingFrame(encrypted)
+	if env != nil {
+		d.claimSession(c, sess, env.SessionID)
+	}
 	if err != nil {
 		if errors.Is(err, mtp.ErrBadServerSalt) {
 			if env == nil {
@@ -269,8 +298,6 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 			if env == nil {
 				return err
 			}
-			// a resent container keeps its inner ids: ack them so the client
-			// stops retrying, but never execute the body a second time
 			budget := int64(maxDecompressedBytesPerFrame)
 			ctor, body, uerr := mtp.UnwrapWithBudget(env.Body, &budget)
 			if uerr == nil && ctor == mt.MsgContainerTypeID {
@@ -278,15 +305,31 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 					if len(ids) > maxAckedIDsPerBatch {
 						ids = ids[:maxAckedIDsPerBatch]
 					}
+					d.resendCachedResults(c, sess, env, ids)
 					return d.queueAcknowledgements(c, sess, env, ids)
 				}
 			}
+			d.resendCachedResults(c, sess, env, []int64{env.MsgID})
 			return d.queueAcknowledgement(c, sess, env, env.MsgID)
 		}
 		if env != nil && errors.Is(err, mtp.ErrMsgIDParity) {
 			return d.queueBadMessageNotice(c, sess, env, errorCodeMessageIdInvalidBits)
 		}
 		if env != nil && errors.Is(err, mtp.ErrMsgIDMonotonic) {
+			budget := int64(maxDecompressedBytesPerFrame)
+			ctor, body, uerr := mtp.UnwrapWithBudget(env.Body, &budget)
+			if uerr == nil && ctor == mt.MsgContainerTypeID {
+				if ids := containerMsgIDs(body[4:]); len(ids) > 0 {
+					if len(ids) > maxAckedIDsPerBatch {
+						ids = ids[:maxAckedIDsPerBatch]
+					}
+					if d.resendCachedResults(c, sess, env, ids) {
+						return d.queueAcknowledgements(c, sess, env, ids)
+					}
+				}
+			} else if d.resendCachedResults(c, sess, env, []int64{env.MsgID}) {
+				return d.queueAcknowledgement(c, sess, env, env.MsgID)
+			}
 			return d.queueBadMessageNotice(c, sess, env, errorCodeMessageIdTooLow)
 		}
 		return err
@@ -492,7 +535,14 @@ func (d *v1Dispatch) handleBody(
 		return c.SendControl(enc)
 
 	case mt.MsgsAckTypeID:
+		var req mt.MsgsAck
+		if err := req.Decode(&bin.Buffer{Buf: body}); err == nil && len(req.MsgIDs) <= maxMessageStateIdentifiers {
+			c.ackSentFrames(req.MsgIDs)
+		}
 		return nil
+
+	case mt.MsgResendReqTypeID:
+		return d.handleMsgsResendReq(c, body)
 
 	case mt.MsgsStateReqTypeID:
 		return d.handleMsgsStateReq(c, sess, env, msgID, body)
@@ -503,7 +553,26 @@ func (d *v1Dispatch) handleBody(
 	default:
 		//layerx rpc seam
 		if d.rpc != nil {
-			return d.enqueueRPC(c, sess, env, msgID, ctor, body)
+			cached, inflight, owner := sess.BeginRPC(env.SessionID, msgID)
+			if !owner {
+				if cached != nil {
+					d.metrics.ReplayHits.Add(1)
+					enc, err := sess.EncryptResponse(env, cached)
+					if err != nil {
+						return err
+					}
+					return c.Send(enc)
+				}
+				if inflight {
+					d.metrics.ReplayMisses.Add(1)
+					return nil
+				}
+			}
+			if err := d.enqueueRPC(c, sess, env, msgID, ctor, body); err != nil {
+				sess.AbortRPC(env.SessionID, msgID)
+				return err
+			}
+			return nil
 		}
 		// an rpc answer must always be rpc_result{req_msg_id, result}
 		enc, err := sess.EncryptResponse(env,
@@ -670,45 +739,41 @@ type rpcJob struct {
 	body  []byte
 }
 
-func (c *Conn) ensureRPCWorker(d *v1Dispatch) {
-	c.rpcOnce.Do(func() {
-		go d.rpcLoop(c.rpcCtx, c)
-	})
-}
-
 func (d *v1Dispatch) enqueueRPC(c *Conn, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) error {
 	job := rpcJob{sess: sess, env: env, msgID: msgID, ctor: ctor, body: body}
 	n := int64(len(body))
-	if c.rpcQueued.Add(n) > maxQueuedRPCBytes {
-		c.rpcQueued.Add(-n)
+	c.setScheduler(d.sched)
+	if !d.sched.reserveBytes(n) {
+		d.metrics.RPCQueueRejected.Add(1)
 		d.runRPC(c.rpcCtx, c, job)
 		return nil
 	}
-	c.ensureRPCWorker(d)
-	select {
-	case c.rpcCh <- job:
-		return nil
-	case <-c.rpcCtx.Done():
-		c.rpcQueued.Add(-n)
-		return ErrConnectionClosed
-	}
-}
-
-func (d *v1Dispatch) rpcLoop(ctx context.Context, c *Conn) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case job := <-c.rpcCh:
-			c.rpcQueued.Add(-int64(len(job.body)))
-			d.runRPC(ctx, c, job)
+	schedule, ok, closed := c.pushRPC(job, n)
+	if !ok {
+		d.metrics.RPCQueueRejected.Add(1)
+		d.sched.releaseBytes(n)
+		if closed {
+			sess.AbortRPC(env.SessionID, msgID)
+			return ErrConnectionClosed
 		}
+		d.runRPC(c.rpcCtx, c, job)
+		return nil
 	}
+	d.metrics.RPCQueued.Add(1)
+	if schedule {
+		d.sched.ensureStarted()
+		d.sched.enqueue(c)
+	}
+	return nil
 }
 
 func (d *v1Dispatch) runRPC(ctx context.Context, c *Conn, job rpcJob) {
+	d.metrics.RPCRunning.Add(1)
+	defer d.metrics.RPCRunning.Add(-1)
 	defer func() {
 		if r := recover(); r != nil {
+			d.metrics.RPCPanics.Add(1)
+			job.sess.AbortRPC(job.env.SessionID, job.msgID)
 			d.log.Error("rpc: handler panic", "conn", c.ID(),
 				"ctor", fmt.Sprintf("0x%08x", job.ctor), "panic", r, "stack", string(debug.Stack()))
 			d.sendRPCResult(c, job, mtp.RPCResult(job.msgID, mtp.RPCError(500, "INTERNAL_SERVER_ERROR")))
@@ -716,26 +781,118 @@ func (d *v1Dispatch) runRPC(ctx context.Context, c *Conn, job rpcJob) {
 	}()
 	result, err := d.rpc.Handle(ctx, job.sess, job.env, job.msgID, job.ctor, job.body)
 	if err != nil {
+		d.metrics.RPCFailed.Add(1)
+		job.sess.AbortRPC(job.env.SessionID, job.msgID)
 		d.log.Debug("rpc: handle error", "conn", c.ID(),
 			"ctor", fmt.Sprintf("0x%08x", job.ctor), "err", err)
 		result = mtp.RPCResult(job.msgID, mtp.RPCError(500, "INTERNAL_SERVER_ERROR"))
-	}
-	if result == nil {
-		result = mtp.RPCResult(job.msgID, mtp.RPCError(500, "NOT_IMPLEMENTED"))
+	} else {
+		if result == nil {
+			d.metrics.RPCFailed.Add(1)
+			result = mtp.RPCResult(job.msgID, mtp.RPCError(500, "NOT_IMPLEMENTED"))
+		} else {
+			d.metrics.RPCCompleted.Add(1)
+		}
+		job.sess.FinishRPC(job.env.SessionID, job.msgID, result)
 	}
 	d.sendRPCResult(c, job, result)
 }
 
+func (d *v1Dispatch) resendCachedResults(c *Conn, sess *mtp.Session, env *mtp.Envelope, msgIDs []int64) bool {
+	sent := false
+	for _, id := range msgIDs {
+		cached := sess.LookupRPCResult(env.SessionID, id)
+		if cached == nil {
+			continue
+		}
+		d.metrics.ReplayHits.Add(1)
+		enc, err := sess.EncryptResponse(env, cached)
+		if err != nil {
+			d.log.Debug("gateway: resend cached result", "conn", c.ID(), "msg_id", id, "err", err)
+			continue
+		}
+		if err := c.Send(enc); err == nil {
+			sent = true
+		}
+	}
+	return sent
+}
+
 func (d *v1Dispatch) sendRPCResult(c *Conn, job rpcJob, result []byte) {
-	enc, err := job.sess.EncryptResponse(job.env, result)
+	enc, msgID, err := job.sess.EncryptResponseWithID(job.env, result)
 	if err != nil {
 		return
 	}
-	_ = c.Send(enc)
+	c.trackSentFrame(msgID, enc)
+	if err := c.Send(enc); err != nil {
+		c.ackSentFrames([]int64{msgID})
+		return
+	}
+}
+
+func (d *v1Dispatch) handleMsgsResendReq(c *Conn, body []byte) error {
+	var req mt.MsgResendReq
+	if err := req.Decode(&bin.Buffer{Buf: body}); err != nil {
+		return err
+	}
+	if len(req.MsgIDs) > maxMessageStateIdentifiers {
+		return fmt.Errorf("gateway: too many msgs_resend ids %d", len(req.MsgIDs))
+	}
+	for _, id := range req.MsgIDs {
+		enc := c.sentFrame(id)
+		if enc == nil {
+			continue
+		}
+		if err := c.Send(enc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *v1Dispatch) claimSession(c *Conn, sess *mtp.Session, sessionID int64) {
+	if c.ownerSet.Load() && c.ownerSessionID.Load() == sessionID {
+		return
+	}
+	key := sessionKey{AuthKeyID: sess.AuthKey.AuthKeyIDHex(), SessionID: sessionID}
+
+	d.ownerMu.Lock()
+	if c.ownerSet.Load() && c.ownerSessionID.Load() == sessionID {
+		d.ownerMu.Unlock()
+		return
+	}
+	prevKey := c.ownerKey
+	old := d.owners[key]
+	if old == c {
+		c.ownerKey = key
+		c.ownerSessionID.Store(sessionID)
+		c.ownerSet.Store(true)
+		d.ownerMu.Unlock()
+		return
+	}
+	if prevKey != (sessionKey{}) && d.owners[prevKey] == c {
+		delete(d.owners, prevKey)
+	}
+	d.owners[key] = c
+	c.ownerKey = key
+	c.ownerSessionID.Store(sessionID)
+	c.ownerSet.Store(true)
+	d.ownerMu.Unlock()
+
+	if old != nil {
+		d.metrics.SessionTakeovers.Add(1)
+		d.log.Debug("gateway: session takeover", "old", old.ID(), "new", c.ID(), "session", sessionID)
+		_ = old.Close()
+	}
 }
 
 // OnClose drops per-connection state, session itself survives.
-func (d *v1Dispatch) OnClose(connID uint64) {
-	d.binding.Unbind(connID)
-	d.handshake.End(connID)
+func (d *v1Dispatch) OnClose(c *Conn) {
+	d.ownerMu.Lock()
+	if c.ownerKey != (sessionKey{}) && d.owners[c.ownerKey] == c {
+		delete(d.owners, c.ownerKey)
+	}
+	d.ownerMu.Unlock()
+	d.binding.Unbind(c.ID())
+	d.handshake.End(c.ID())
 }

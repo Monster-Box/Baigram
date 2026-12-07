@@ -21,8 +21,7 @@ import (
 )
 
 //读.env配置文件
-func readEnv(path string) (map[string]string, error) {
-	f, err := os.Open(path)
+func readEnv(path string) (map[string]string, error) {	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -46,6 +45,20 @@ func readEnv(path string) (map[string]string, error) {
 		}
 	}
 	return out, sc.Err() //err
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 //main func
 func main() {
@@ -147,6 +160,12 @@ func main() {
 	cfg := gateway.Config{
 		TCPAddr: net.JoinHostPort(host, tcpPort),
 		WSSAddr: net.JoinHostPort(host, wssPort),
+		MetricsAddr: get("METRICS_ADDR", ""),
+		WSOrigins: splitCSV(get("WS_ORIGINS", "")),
+		WSAllowAllOrigins: get("WS_ALLOW_ALL_ORIGINS", "false") == "true" || get("WS_ALLOW_ALL_ORIGINS", "false") == "1",
+		TrustProxy: get("TRUST_PROXY", "false") == "true" || get("TRUST_PROXY", "false") == "1",
+		TLSCertFile: get("TLS_CERT_FILE", ""),
+		TLSKeyFile: get("TLS_KEY_FILE", ""),
 		RPC:     dispatcher,
 		Redis:            store.Redis,
 		RedisLimitPrefix: get("LIMIT_KEY_PREFIX", "baigram:limit"),

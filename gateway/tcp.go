@@ -82,6 +82,13 @@ func (w *tcpWire) Write(b []byte) error {
 	return nil
 }
 
+func (w *tcpWire) Trim() {
+	if cap(w.buf) <= maxRetainedConnBuffer || len(w.buf) > maxRetainedConnBuffer {
+		return
+	}
+	w.buf = append([]byte(nil), w.buf...)
+}
+
 // runs the accept loop until the listen close
 func (s *Server) acceptTCP(ln net.Listener) {
 	defer s.serverWaitGroup.Done()

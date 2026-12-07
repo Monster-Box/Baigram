@@ -90,6 +90,14 @@ func (s *Server) serveWSS(httpServer *http.Server, ln net.Listener) {
 	}
 }
 
+func (s *Server) serveMetrics(httpServer *http.Server, ln net.Listener) {
+	defer s.serverWaitGroup.Done()
+	err := httpServer.Serve(ln)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		s.log.Warn("gateway: metrics serve", "err", err)
+	}
+}
+
 // textAddr keeps the remote address string without resolving it.
 type textAddr struct{ s string }
 
@@ -151,6 +159,13 @@ func (w *wsWire) Write(b []byte) error {
 	ctx, cancel := context.WithTimeout(w.ctx, w.writeTimeout)
 	defer cancel()
 	return w.c.Write(ctx, websocket.MessageBinary, b)
+}
+
+func (w *wsWire) Trim() {
+	if cap(w.buf) <= maxRetainedConnBuffer || len(w.buf) > maxRetainedConnBuffer {
+		return
+	}
+	w.buf = append([]byte(nil), w.buf...)
 }
 
 // mtp.CodecReader
