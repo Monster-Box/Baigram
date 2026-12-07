@@ -2,7 +2,7 @@ package gateway
 
 import (
 	"bytes"
-	"context"//add context
+	"context" //add context
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -29,7 +29,7 @@ const (
 
 	maxMessagesPerFrame = 4096
 	maxAckedIDsPerBatch = 1024
-	maxQueuedRPCBytes = 16 << 20
+	maxQueuedRPCBytes   = 16 << 20
 
 	//bad_msg_notification call
 	errorCodeMessageIdTooLow      = 16
@@ -270,7 +270,7 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 		_ = c.SendTerminal(mtp.ProtoError(404))
 		return errAuthKeyNotFound
 	}
-	sess.SetLastIP(remoteIP(c.w.RemoteAddr()))//ip
+	sess.SetLastIP(remoteIP(c.w.RemoteAddr())) //ip
 
 	env, padded, err := sess.DecryptIncomingFrame(encrypted)
 	if env != nil {
@@ -576,7 +576,7 @@ func (d *v1Dispatch) handleBody(
 		}
 		// an rpc answer must always be rpc_result{req_msg_id, result}
 		enc, err := sess.EncryptResponse(env,
-			mtp.RPCResult(msgID, mtp.RPCError(500, "NOT_IMPLEMENTED")))
+			mtp.RPCResult(msgID, mtp.RPCError(404, "NOT_FOUND")))
 		if err != nil {
 			return err
 		}
@@ -776,7 +776,7 @@ func (d *v1Dispatch) runRPC(ctx context.Context, c *Conn, job rpcJob) {
 			job.sess.AbortRPC(job.env.SessionID, job.msgID)
 			d.log.Error("rpc: handler panic", "conn", c.ID(),
 				"ctor", fmt.Sprintf("0x%08x", job.ctor), "panic", r, "stack", string(debug.Stack()))
-			d.sendRPCResult(c, job, mtp.RPCResult(job.msgID, mtp.RPCError(500, "INTERNAL_SERVER_ERROR")))
+			d.sendRPCResult(c, job, mtp.RPCResult(job.msgID, mtp.RPCError(500, "INTERNAL")))
 		}
 	}()
 	result, err := d.rpc.Handle(ctx, job.sess, job.env, job.msgID, job.ctor, job.body)
@@ -785,11 +785,11 @@ func (d *v1Dispatch) runRPC(ctx context.Context, c *Conn, job rpcJob) {
 		job.sess.AbortRPC(job.env.SessionID, job.msgID)
 		d.log.Debug("rpc: handle error", "conn", c.ID(),
 			"ctor", fmt.Sprintf("0x%08x", job.ctor), "err", err)
-		result = mtp.RPCResult(job.msgID, mtp.RPCError(500, "INTERNAL_SERVER_ERROR"))
+		result = mtp.RPCResult(job.msgID, mtp.RPCError(500, "INTERNAL"))
 	} else {
 		if result == nil {
 			d.metrics.RPCFailed.Add(1)
-			result = mtp.RPCResult(job.msgID, mtp.RPCError(500, "NOT_IMPLEMENTED"))
+			result = mtp.RPCResult(job.msgID, mtp.RPCError(404, "NOT_FOUND"))
 		} else {
 			d.metrics.RPCCompleted.Add(1)
 		}

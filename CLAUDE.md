@@ -25,6 +25,6 @@ Clients branch on the exact RPC error string, so an invented variant is a bug ev
   - `go list -m -f '{{.Dir}}' github.com/gotd/td` resolves the gobd module directory.
   - `tg/tl_errors_gen.go` holds the official constants (e.g. `ErrFirstnameInvalid = "FIRSTNAME_INVALID"`).
   - The method's generated file `tg/tl_<method>_gen.go` documents its "Possible errors" block.
-- Known traps: `FIRSTNAME_INVALID` and `LASTNAME_INVALID` (no underscore between first/last and name), `ABOUT_TOO_LONG`, `BAD_REQUEST` (not `REQUEST_INVALID`), `AUTH_KEY_UNREGISTERED` for a missing or unregistered auth key (401).
+- Known traps: `FIRSTNAME_INVALID` and `LASTNAME_INVALID` (no underscore between first/last and name), `ABOUT_TOO_LONG`, `BAD_REQUEST` (not `REQUEST_INVALID`), `AUTH_KEY_UNREGISTERED` for a missing or unregistered auth key (401), `INTERNAL` (not `INTERNAL_SERVER_ERROR`) for a generic 500, `NOT_FOUND` (404, not `NOT_IMPLEMENTED`) for a method the server does not implement.
 - `500` infrastructure errors such as `AUTH_STORE_UNAVAILABLE` are project-custom and allowed only for server-side failures.
 - Every handler test that expects a client-visible error must assert the exact message string, not just the numeric code.

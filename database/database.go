@@ -113,6 +113,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			first_name VARCHAR(128) NOT NULL DEFAULT '',
 			last_name VARCHAR(128) NOT NULL DEFAULT '',
 			bio VARCHAR(140) NOT NULL DEFAULT '',
+			birthday_day TINYINT UNSIGNED NOT NULL DEFAULT 0,
+			birthday_month TINYINT UNSIGNED NOT NULL DEFAULT 0,
+			birthday_year SMALLINT UNSIGNED NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -140,13 +143,23 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			return err
 		}
 	}
-	if _, err := s.DB.ExecContext(ctx, `ALTER TABLE auth_keys ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0`); err != nil {
-		var me *mysql.MySQLError
-		if !errors.As(err, &me) || me.Number != 1060 {
+	columns := []string{
+		`ALTER TABLE auth_keys ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN bio VARCHAR(140) NOT NULL DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN birthday_day TINYINT UNSIGNED NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN birthday_month TINYINT UNSIGNED NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN birthday_year SMALLINT UNSIGNED NOT NULL DEFAULT 0`,
+	}
+	for _, ddl := range columns {
+		if err := s.addColumn(ctx, ddl); err != nil {
 			return err
 		}
 	}
-	if _, err := s.DB.ExecContext(ctx, `ALTER TABLE users ADD COLUMN bio VARCHAR(140) NOT NULL DEFAULT ''`); err != nil {
+	return nil
+}
+
+func (s *Store) addColumn(ctx context.Context, ddl string) error {
+	if _, err := s.DB.ExecContext(ctx, ddl); err != nil {
 		var me *mysql.MySQLError
 		if !errors.As(err, &me) || me.Number != 1060 {
 			return err

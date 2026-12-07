@@ -1,0 +1,94 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"strconv"
+	"time"
+)
+
+type User struct {
+	ID        int64
+	Phone     string
+	Username  string
+	FirstName string
+	LastName  string
+	Bio       string
+	CreatedAt time.Time
+}
+
+// GetUserByPhone looks up a user by phone number.
+func (s *Store) GetUserByPhone(ctx context.Context, phone string) (*User, error) {
+	var u User
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, created_at
+		 FROM users WHERE phone=?`, phone,
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
+	var u User
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT id, phone, COALESCE(username,''), first_name, last_name, bio, created_at
+		 FROM users WHERE id=?`, id,
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.FirstName, &u.LastName, &u.Bio, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (s *Store) UpdateUserProfile(ctx context.Context, id int64, first, last, bio *string) (*User, error) {
+	var f, l, b sql.NullString
+	if first != nil {
+		f = sql.NullString{String: *first, Valid: true}
+	}
+	if last != nil {
+		l = sql.NullString{String: *last, Valid: true}
+	}
+	if bio != nil {
+		b = sql.NullString{String: *bio, Valid: true}
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE users SET first_name=COALESCE(?, first_name), last_name=COALESCE(?, last_name), bio=COALESCE(?, bio) WHERE id=?`,
+		f, l, b, id); err != nil {
+		return nil, err
+	}
+	return s.GetUserByID(ctx, id)
+}
+
+func (s *Store) UpdateUserBirthday(ctx context.Context, id int64, day, month, year int) error {
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE users SET birthday_day=?, birthday_month=?, birthday_year=? WHERE id=?`,
+		day, month, year, id); err != nil {
+		return err
+	}
+	_, err := s.GetUserByID(ctx, id)
+	return err
+}
+
+// CreateUser inserts a new user.
+func (s *Store) CreateUser(ctx context.Context, phone, first, last string) (*User, error) {
+	res, err := s.DB.ExecContext(ctx,
+		`INSERT INTO users (phone, first_name, last_name) VALUES (?,?,?)`, phone, first, last)
+	if err != nil {
+		return nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return &User{ID: id, Phone: phone, FirstName: first, LastName: last, CreatedAt: time.Now()}, nil
+}
+
+// FindOrCreateUser returns existing user or creates one.
+func (s *Store) FindOrCreateUser(ctx context.Context, phone string) (*User, error) {
+	if u, err := s.GetUserByPhone(ctx, phone); err == nil {
+		return u, nil
+	}
+	return s.CreateUser(ctx, phone, "User", strconv.FormatInt(time.Now().UnixNano()%10000, 10))
+}

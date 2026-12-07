@@ -51,7 +51,7 @@ type Dispatcher struct {
 	//fix: temp auth_key hex -> perm auth_key hex (PFS binding)
 	tempMu          sync.Mutex
 	tempKeyBindings map[string]tempKeyBinding
-	rpcSlots chan struct{}
+	rpcSlots        chan struct{}
 }
 
 func NewDispatcher(log *slog.Logger) *Dispatcher {
@@ -67,6 +67,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerAuthHandlers(d)
 	registerBindTempAuthKeyHandler(d)
 	registerProfileHandler(d)
+	registerBirthdayHandler(d)
 	registerEmptyDialogsHandlers(d)
 	return d
 }
@@ -311,7 +312,7 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 			return mtp.RPCResult(msgID, mtp.RPCError(int32(rpcErr.Code), rpcErr.Message)), nil
 		}
 		d.log.Debug("rpc: handler error", "sym", layerx.SymName(taken.Mark().Sym()), "err", err)
-		return mtp.RPCResult(msgID, mtp.RPCError(500, "INTERNAL_SERVER_ERROR")), nil
+		return mtp.RPCResult(msgID, mtp.RPCError(500, "INTERNAL")), nil
 	}
 	if out == nil {
 		return nil, nil // handler wrote its own response

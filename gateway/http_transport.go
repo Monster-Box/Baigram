@@ -320,7 +320,7 @@ func (d *v1Dispatch) httpHandleBody(
 
 	default:
 		if d.rpc == nil {
-			*responses = append(*responses, httpResponse{body: mtp.RPCResult(msgID, mtp.RPCError(500, "NOT_IMPLEMENTED")), content: true})
+			*responses = append(*responses, httpResponse{body: mtp.RPCResult(msgID, mtp.RPCError(404, "NOT_FOUND")), content: true})
 			return nil
 		}
 		cached, inflight, owner := sess.BeginRPC(env.SessionID, msgID)
@@ -337,11 +337,11 @@ func (d *v1Dispatch) httpHandleBody(
 		if err != nil {
 			d.metrics.RPCFailed.Add(1)
 			sess.AbortRPC(env.SessionID, msgID)
-			result = mtp.RPCResult(msgID, mtp.RPCError(500, "INTERNAL_SERVER_ERROR"))
+			result = mtp.RPCResult(msgID, mtp.RPCError(500, "INTERNAL"))
 		} else {
 			if result == nil {
 				d.metrics.RPCFailed.Add(1)
-				result = mtp.RPCResult(msgID, mtp.RPCError(500, "NOT_IMPLEMENTED"))
+				result = mtp.RPCResult(msgID, mtp.RPCError(404, "NOT_FOUND"))
 			} else {
 				d.metrics.RPCCompleted.Add(1)
 			}
@@ -426,7 +426,8 @@ func httpWaitDelay(body []byte) time.Duration {
 	return 10 * time.Second
 }
 
-func (d *v1Dispatch) packHTTPResponses(sess *mtp.Session, env *mtp.Envelope, responses []httpResponse) ([]byte, error) {	if len(responses) == 0 {
+func (d *v1Dispatch) packHTTPResponses(sess *mtp.Session, env *mtp.Envelope, responses []httpResponse) ([]byte, error) {
+	if len(responses) == 0 {
 		return nil, nil
 	}
 	if len(responses) == 1 {
