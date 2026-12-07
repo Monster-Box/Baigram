@@ -279,13 +279,5 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 
 // tg.User for auth.authorization
 func authorizationFor(u *database.User) *tg.AuthAuthorization {
-	user := &tg.User{ID: u.ID}
-	user.SetSelf(true)
-	user.SetFirstName(u.FirstName)
-	user.SetLastName(u.LastName)
-	if u.Username != "" {
-		user.SetUsername(u.Username)
-	}
-	user.SetPhone(u.Phone)
-	return &tg.AuthAuthorization{User: user}
+	return &tg.AuthAuthorization{User: profileUser(u)}
 }
