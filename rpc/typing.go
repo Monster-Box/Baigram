@@ -1,0 +1,73 @@
+package rpc
+
+import (
+	"context"
+	"time"
+
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+)
+
+func registerTypingHandlers(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymMessagesSetTyping, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesSetTypingRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		if err != nil {
+			d.log.Debug("rpc: setTyping resolve failed", "err", err)
+			return &tg.BoolTrue{}, nil
+		}
+		if peer.ID == viewerID {
+			return &tg.BoolTrue{}, nil
+		}
+		action := req.Action
+		if action == nil {
+			action = &tg.SendMessageTypingAction{}
+		}
+		d.log.Debug("rpc: setTyping", "peer", peer.ID, "action", action.TypeName())
+		upd := &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateUserTyping{UserID: viewerID, Action: action},
+			},
+			Users: []tg.UserClass{},
+			Chats: []tg.ChatClass{},
+			Date:  int(time.Now().Unix()),
+			Seq:   0,
+		}
+		d.pushToUser(peer.ID, upd)
+		return &tg.BoolTrue{}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register setTyping", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymMessagesReadHistory, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		if _, ok := m.Obj().(*tg.MessagesReadHistoryRequest); !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		pts, _, _, err := st.GetUserState(ctx, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		return &tg.MessagesAffectedMessages{Pts: pts, PtsCount: 0}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register readHistory", "err", err)
+	}
+}

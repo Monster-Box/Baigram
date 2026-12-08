@@ -75,6 +75,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerFullUserHandler(d)
 	registerSearchHandlers(d)
 	registerMessageHandlers(d)
+	registerTypingHandlers(d)
 	registerPrivacyHandlers(d)
 	registerUsernameHandler(d)
 	registerCheckUsernameHandler(d)
