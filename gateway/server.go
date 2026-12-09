@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gotd/td/bin"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Monster-Box/Baigram/mtp"
@@ -27,11 +28,11 @@ const (
 	defaultInboundBudget             = 512 << 20
 	defaultWSReadLimit               = 4 << 20
 	defaultOutboundQueue             = 256
-	defaultMaxConnsPerIP             = 16//降低
-	defaultMaxTotalConns             = 16384//提高
+	defaultMaxConnsPerIP             = 16    //降低
+	defaultMaxTotalConns             = 16384 //提高
 	defaultHandshakeConcurrencyLimit = 256
-	limitRenewInterval = 10 * time.Minute
-	maxRetainedConnBuffer = 2 << 20
+	limitRenewInterval               = 10 * time.Minute
+	maxRetainedConnBuffer            = 2 << 20
 )
 
 // Config gateway knobs. zero values fall back to sane defaults.
@@ -84,10 +85,10 @@ type Server struct {
 	started  bool
 	shutdown bool
 
-	tcpLn      net.Listener
-	wssLn      net.Listener
-	httpServer *http.Server
-	metricsLn  net.Listener
+	tcpLn       net.Listener
+	wssLn       net.Listener
+	httpServer  *http.Server
+	metricsLn   net.Listener
 	metricsHTTP *http.Server
 
 	nextConnID atomic.Uint64
@@ -146,12 +147,12 @@ func New(cfg Config, keyring *mtp.Keyring) *Server {
 	return s
 }
 
-//encrypts body for every live session of userID and enqueues it
-func (s *Server) PushToUser(userID int64, body []byte) int {
+// encrypts body for every live session of userID and enqueues it
+func (s *Server) PushToUser(userID int64, obj bin.Object) int {
 	if s.v1 == nil {
 		return 0
 	}
-	return s.v1.pushToUser(userID, body)
+	return s.v1.pushToUser(userID, obj)
 }
 
 // RegisterStoredAuthKey restores a persisted permanent key before Start.
@@ -162,6 +163,20 @@ func (s *Server) RegisterStoredAuthKey(k mtp.StoredAuthKey) (*mtp.Session, error
 // SessionManager exposes the shared session manager for rpc handlers.
 func (s *Server) SessionManager() *mtp.SessionManager { return s.sessions }
 
+func (s *Server) HasUserConn(userID int64) bool {
+	if s.v1 == nil {
+		return false
+	}
+	return s.v1.hasUserConn(userID)
+}
+
+func (s *Server) SetPresenceHooks(onConn, offConn func(userID int64)) {
+	if s.v1 == nil {
+		return
+	}
+	s.v1.onUserOnline = onConn
+	s.v1.onUserOffline = offConn
+}
 
 // Start binds both listeners and launches the loops. Non blocking.
 func (s *Server) Start() error {

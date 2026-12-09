@@ -65,7 +65,7 @@ func TestHandleAllowsAuthenticatedBusinessRPC(t *testing.T) {
 
 func TestHandlerDeniesCrossUserAccess(t *testing.T) {
 	d := NewDispatcher(nil)
-	sym := layerx.SymUsersGetFullUser
+	sym := layerx.SymMessagesGetPinnedDialogs
 	ctor, ok := layerx.Ctor(layerx.L228, sym)
 	if !ok {
 		t.Fatalf("no ctor for %s", layerx.SymName(sym))
@@ -82,7 +82,7 @@ func TestHandlerDeniesCrossUserAccess(t *testing.T) {
 	sess := &mtp.Session{}
 	sess.SetUserID(1)
 	var b bin.Buffer
-	if err := (&tg.UsersGetFullUserRequest{ID: &tg.InputUserSelf{}}).Encode(&b); err != nil {
+	if err := (&tg.MessagesGetPinnedDialogsRequest{FolderID: 0}).Encode(&b); err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	out, err := d.Handle(context.Background(), sess, &mtp.Envelope{}, 123, ctor, b.Buf)

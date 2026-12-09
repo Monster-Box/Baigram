@@ -45,7 +45,7 @@ func registerUsernameHandler(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		return profileUser(u), nil
+		return d.userTLFor(ctx, st, u, userID), nil
 	}); err != nil {
 		d.log.Warn("rpc: register updateUsername", "err", err)
 	}

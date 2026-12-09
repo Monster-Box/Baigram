@@ -52,7 +52,7 @@ func registerPhotoHandlers(d *Dispatcher) {
 				return nil, err
 			}
 			d.userPhotos.invalidate(userID)
-			return &tg.PhotosPhoto{Photo: &tg.PhotoEmpty{}, Users: []tg.UserClass{profileUser(u)}}, nil
+			return &tg.PhotosPhoto{Photo: &tg.PhotoEmpty{}, Users: []tg.UserClass{d.userTLFor(ctx, st, u, userID)}}, nil
 		case *tg.InputPhoto:
 			p, err := st.SetProfilePhoto(ctx, userID, id.ID, id.AccessHash)
 			if errors.Is(err, database.ErrPhotoNotFound) {
@@ -70,7 +70,7 @@ func registerPhotoHandlers(d *Dispatcher) {
 			}
 			d.photos.invalidate(id.ID)
 			d.userPhotos.invalidate(userID)
-			return &tg.PhotosPhoto{Photo: photoTL(p), Users: []tg.UserClass{profileUser(u)}}, nil
+			return &tg.PhotosPhoto{Photo: photoTL(p), Users: []tg.UserClass{d.userTLFor(ctx, st, u, userID)}}, nil
 		default:
 			return nil, authErr(400, "PHOTO_ID_INVALID")
 		}
@@ -189,7 +189,7 @@ func registerPhotoHandlers(d *Dispatcher) {
 		}
 		d.photos.invalidate(p.ID)
 		d.userPhotos.invalidate(userID)
-		return &tg.PhotosPhoto{Photo: photoTL(p), Users: []tg.UserClass{profileUser(u)}}, nil
+		return &tg.PhotosPhoto{Photo: photoTL(p), Users: []tg.UserClass{d.userTLFor(ctx, st, u, userID)}}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register uploadProfilePhoto", "err", err)
 	}
@@ -254,7 +254,7 @@ func registerPhotoHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		users := []tg.UserClass{userTLVisible(u, target == caller, showPhoto)}
+		users := []tg.UserClass{d.userTLVisibleFor(ctx, st, u, caller, showPhoto)}
 		if !showPhoto {
 			return &tg.PhotosPhotos{Photos: []tg.PhotoClass{}, Users: users}, nil
 		}

@@ -57,9 +57,9 @@ func registerMessageHandlers(d *Dispatcher) {
 		upd := &tg.Updates{
 			Updates: []tg.UpdateClass{
 				&tg.UpdateMessageID{ID: int(msg.ID), RandomID: req.RandomID},
-				&tg.UpdateNewMessage{Message: messageTL(msg, viewerID), Pts: int(msg.ID), PtsCount: 1},
+				&tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: int(msg.ID), PtsCount: 1},
 			},
-			Users: []tg.UserClass{userTL(peer, peer.ID == viewerID), userTL(me, true)},
+			Users: []tg.UserClass{d.userTLFor(ctx, st, peer, viewerID), d.userTLFor(ctx, st, me, viewerID)},
 			Chats: []tg.ChatClass{},
 			Date:  now,
 			Seq:   0,
@@ -102,7 +102,7 @@ func registerMessageHandlers(d *Dispatcher) {
 		users := make([]tg.UserClass, 0, len(tops)+1)
 		seen := make(map[int64]bool, len(tops)+1)
 		if me, err := st.GetUserByID(ctx, viewerID); err == nil {
-			users = append(users, userTL(me, true))
+			users = append(users, d.userTLFor(ctx, st, me, viewerID))
 			seen[viewerID] = true
 		}
 		for i := range tops {
@@ -118,11 +118,11 @@ func registerMessageHandlers(d *Dispatcher) {
 				ReadOutboxMaxID: int(msg.ID),
 				NotifySettings:  tg.PeerNotifySettings{},
 			})
-			messages = append(messages, messageTL(msg, viewerID))
+			messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
 			if !seen[peerID] {
 				seen[peerID] = true
 				if u, err := st.GetUserByID(ctx, peerID); err == nil {
-					users = append(users, userTL(u, peerID == viewerID))
+					users = append(users, d.userTLFor(ctx, st, u, viewerID))
 				}
 			}
 		}
@@ -171,11 +171,11 @@ func registerMessageHandlers(d *Dispatcher) {
 		}
 		messages := make([]tg.MessageClass, 0, len(msgs))
 		for i := range msgs {
-			messages = append(messages, messageTL(&msgs[i], viewerID))
+			messages = append(messages, d.messageTL(ctx, st, &msgs[i], viewerID))
 		}
-		users := []tg.UserClass{userTL(peer, peer.ID == viewerID)}
+		users := []tg.UserClass{d.userTLFor(ctx, st, peer, viewerID)}
 		if me, err := st.GetUserByID(ctx, viewerID); err == nil {
-			users = append(users, userTL(me, true))
+			users = append(users, d.userTLFor(ctx, st, me, viewerID))
 		}
 		return &tg.MessagesMessages{
 			Messages: messages,
@@ -187,10 +187,26 @@ func registerMessageHandlers(d *Dispatcher) {
 	}
 }
 
-func messageTL(m *database.Message, viewerID int64) *tg.Message {
+func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *database.Message, viewerID int64) tg.MessageClass {
 	peerID := m.FromID
 	if viewerID == m.FromID {
 		peerID = m.ToID
+	}
+	if m.ServiceAction != 0 {
+		svc := &tg.MessageService{
+			ID:     int(m.ID),
+			PeerID: &tg.PeerUser{UserID: peerID},
+			Date:   m.Date,
+			Action: &tg.MessageActionPinMessage{},
+		}
+		svc.SetOut(viewerID == m.FromID)
+		svc.SetFromID(&tg.PeerUser{UserID: m.FromID})
+		if m.ReplyToID != 0 {
+			reply := &tg.MessageReplyHeader{}
+			reply.SetReplyToMsgID(int(m.ReplyToID))
+			svc.SetReplyTo(reply)
+		}
+		return svc
 	}
 	msg := &tg.Message{
 		ID:      int(m.ID),
@@ -200,6 +216,9 @@ func messageTL(m *database.Message, viewerID int64) *tg.Message {
 	}
 	msg.SetOut(viewerID == m.FromID)
 	msg.SetFromID(&tg.PeerUser{UserID: m.FromID})
+	if d.isPinned(ctx, st, viewerID, peerID, m.ID) {
+		msg.SetPinned(true)
+	}
 	return msg
 }
 
@@ -220,9 +239,9 @@ func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg
 	}
 	upd := &tg.Updates{
 		Updates: []tg.UpdateClass{
-			&tg.UpdateNewMessage{Message: messageTL(msg, targetID), Pts: int(msg.ID), PtsCount: 1},
+			&tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, targetID), Pts: int(msg.ID), PtsCount: 1},
 		},
-		Users: []tg.UserClass{userTL(from, from.ID == targetID), userTL(to, to.ID == targetID)},
+		Users: []tg.UserClass{d.userTLFor(ctx, st, from, targetID), d.userTLFor(ctx, st, to, targetID)},
 		Chats: []tg.ChatClass{},
 		Date:  msg.Date,
 		Seq:   0,

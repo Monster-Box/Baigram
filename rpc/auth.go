@@ -197,7 +197,7 @@ func registerSignInHandler(d *Dispatcher) {
 			return nil, err
 		}
 		d.bindSessionUser(ctx, st, u)
-		return authorizationFor(u), nil
+		return d.authorizationFor(ctx, st, u), nil
 	}); err != nil {
 		d.log.Warn("rpc: register signIn", "err", err)
 	}
@@ -250,7 +250,7 @@ func registerSignUpHandler(d *Dispatcher) {
 			}
 		}
 		d.bindSessionUser(ctx, st, u)
-		return authorizationFor(u), nil
+		return d.authorizationFor(ctx, st, u), nil
 	}); err != nil {
 		d.log.Warn("rpc: register signUp", "err", err)
 	}
@@ -263,6 +263,9 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 		return
 	}
 	sess.SetUserID(u.ID)
+	_ = st.MarkOnline(ctx, u.ID)
+	d.invalidatePresence(u.ID)
+	d.broadcastUserStatus(ctx, st, u.ID)
 	perm := sess
 	//fix: login rides the temp key, persist the perm key it was bound to
 	if sess.AuthKey == nil || sess.AuthKey.AuthKeyType != mtp.AuthKeyTypePerm {
@@ -278,6 +281,6 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 }
 
 // tg.User for auth.authorization
-func authorizationFor(u *database.User) *tg.AuthAuthorization {
-	return &tg.AuthAuthorization{User: profileUser(u)}
+func (d *Dispatcher) authorizationFor(ctx context.Context, st *database.Store, u *database.User) *tg.AuthAuthorization {
+	return &tg.AuthAuthorization{User: d.userTLFor(ctx, st, u, u.ID)}
 }

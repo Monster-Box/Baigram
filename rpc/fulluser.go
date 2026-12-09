@@ -41,6 +41,10 @@ func registerFullUserHandler(d *Dispatcher) {
 			Settings:       tg.PeerSettings{},
 			NotifySettings: tg.PeerNotifySettings{},
 		}
+		full.SetCanPinMessage(true)
+		if top, err := st.TopPinnedMessageID(ctx, viewerID, u.ID); err == nil && top > 0 {
+			full.SetPinnedMsgID(int(top))
+		}
 		if showAbout && u.Bio != "" {
 			full.SetAbout(u.Bio)//bio简介
 		}
@@ -59,7 +63,7 @@ func registerFullUserHandler(d *Dispatcher) {
 
 		return &tg.UsersUserFull{
 			FullUser: *full,
-			Users:    []tg.UserClass{userTLVisible(u, self, showPhoto)},
+			Users:    []tg.UserClass{d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto)},
 		}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getFullUser", "err", err)

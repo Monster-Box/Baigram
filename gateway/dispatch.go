@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/mt"
 
 	"github.com/Monster-Box/Baigram/mtp"
@@ -56,7 +57,7 @@ type Dispatch interface {
 	HTTPTransport(body []byte) ([]byte, error)
 }
 
-//处理rpc encoded
+// 处理rpc encoded
 type RPCDispatcher interface {
 	Handle(ctx context.Context, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error)
 }
@@ -83,6 +84,9 @@ type v1Dispatch struct {
 
 	userConns map[int64]map[uint64]*Conn
 	connUser  map[uint64]int64
+
+	onUserOnline  func(userID int64)
+	onUserOffline func(userID int64)
 
 	httpHSMu sync.Mutex
 	httpHS   map[string]*httpHandshakeState
@@ -519,9 +523,15 @@ func (d *v1Dispatch) claimSession(c *Conn, sess *mtp.Session, sessionID int64) {
 	}
 }
 
-//encrypts body for every live session owned by userID
-func (d *v1Dispatch) pushToUser(userID int64, body []byte) int {
-	if len(body) == 0 {
+func (d *v1Dispatch) hasUserConn(userID int64) bool {
+	d.ownerMu.Lock()
+	defer d.ownerMu.Unlock()
+	return len(d.userConns[userID]) > 0
+}
+
+// encrypts body for every live session owned by userID
+func (d *v1Dispatch) pushToUser(userID int64, obj bin.Object) int {
+	if obj == nil {
 		return 0
 	}
 	type target struct {
@@ -540,6 +550,7 @@ func (d *v1Dispatch) pushToUser(userID int64, body []byte) int {
 	}
 	d.ownerMu.Unlock()
 
+	encoded := make(map[layerx.Layer][]byte, 2)
 	sent := 0
 	for _, t := range targets {
 		raw, err := hex.DecodeString(t.authKeyID)
@@ -549,6 +560,20 @@ func (d *v1Dispatch) pushToUser(userID int64, body []byte) int {
 		sess, err := d.sessions.GetSessionByAuthKeyID(raw)
 		if err != nil || sess == nil || sess.UserID() != userID {
 			continue
+		}
+		layer := layerx.Layer(sess.Layer())
+		if !layerx.Known(layer) {
+			layer = layerx.L228
+		}
+		body, ok := encoded[layer]
+		if !ok {
+			var b bin.Buffer
+			if err := layerx.Put(&b, layer, obj); err != nil {
+				d.log.Debug("gateway: encode push", "layer", layer, "err", err)
+				continue
+			}
+			body = b.Buf
+			encoded[layer] = body
 		}
 		salt := sess.LastSalt()
 		if salt == 0 {
@@ -585,8 +610,10 @@ func (d *v1Dispatch) syncConnUser(c *Conn, userID int64) {
 		}
 	}
 	d.connUser[c.ID()] = userID
+	first := false
 	if userID != 0 {
 		set := d.userConns[userID]
+		first = len(set) == 0
 		if set == nil {
 			set = make(map[uint64]*Conn)
 			d.userConns[userID] = set
@@ -595,6 +622,9 @@ func (d *v1Dispatch) syncConnUser(c *Conn, userID int64) {
 	}
 	d.ownerMu.Unlock()
 	c.indexedUser.Store(userID)
+	if first && d.onUserOnline != nil {
+		d.onUserOnline(userID)
+	}
 }
 
 // OnClose drops per-connection state, session itself survives.
@@ -603,16 +633,21 @@ func (d *v1Dispatch) OnClose(c *Conn) {
 	if c.ownerKey != (sessionKey{}) && d.owners[c.ownerKey] == c {
 		delete(d.owners, c.ownerKey)
 	}
+	var gone int64
 	if uid := d.connUser[c.ID()]; uid != 0 {
 		if set := d.userConns[uid]; set != nil {
 			delete(set, c.ID())
 			if len(set) == 0 {
 				delete(d.userConns, uid)
+				gone = uid
 			}
 		}
 		delete(d.connUser, c.ID())
 	}
 	d.ownerMu.Unlock()
+	if gone != 0 && d.onUserOffline != nil {
+		go d.onUserOffline(gone)
+	}
 	c.indexedUser.Store(0)
 	d.binding.Unbind(c.ID())
 	d.handshake.End(c.ID())

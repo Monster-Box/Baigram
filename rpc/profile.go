@@ -46,7 +46,7 @@ func registerProfileHandler(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		return profileUser(u), nil
+		return d.userTLFor(ctx, st, u, userID), nil
 	}); err != nil {
 		d.log.Warn("rpc: register updateProfile", "err", err)
 	}
@@ -80,9 +80,17 @@ func parseBioUpdate(req *tg.AccountUpdateProfileRequest) (*string, error) {
 	return nil, nil
 }
 
-func profileUser(u *database.User) *tg.User { return userTL(u, true) }
+func (d *Dispatcher) userTLFor(ctx context.Context, st *database.Store, u *database.User, viewerID int64) *tg.User {
+	user := userTLVisible(u, viewerID == u.ID, true)
+	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
+	return user
+}
 
-func userTL(u *database.User, self bool) *tg.User { return userTLVisible(u, self, true) }
+func (d *Dispatcher) userTLVisibleFor(ctx context.Context, st *database.Store, u *database.User, viewerID int64, showPhoto bool) *tg.User {
+	user := userTLVisible(u, viewerID == u.ID, showPhoto)
+	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
+	return user
+}
 
 func userTLVisible(u *database.User, self, showPhoto bool) *tg.User {
 	user := &tg.User{ID: u.ID}

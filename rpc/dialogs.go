@@ -73,14 +73,14 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 		seen := make(map[int64]bool, len(msgs)*2)
 		for i := range msgs {
 			msg := &msgs[i]
-			newMessages = append(newMessages, messageTL(msg, viewerID))
+			newMessages = append(newMessages, d.messageTL(ctx, st, msg, viewerID))
 			seen[msg.FromID] = true
 			seen[msg.ToID] = true
 		}
 		users := make([]tg.UserClass, 0, len(seen))
 		for id := range seen {
 			if u, err := st.GetUserByID(ctx, id); err == nil {
-				users = append(users, userTL(u, id == viewerID))
+				users = append(users, d.userTLFor(ctx, st, u, viewerID))
 			}
 		}
 		statePts := pts

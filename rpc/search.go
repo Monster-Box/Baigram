@@ -27,6 +27,16 @@ func (v userVector) EncodeVector(b *bin.Buffer) error {
 	return nil
 }
 
+func (v userVector) EncodeVectorAt(b *bin.Buffer, layer layerx.Layer) error {
+	b.PutVectorHeader(len(v))
+	for _, u := range v {
+		if err := layerx.Put(b, layer, u); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 const (
 	defaultSearchLimit = 20
 	maxSearchLimit     = 50
@@ -73,7 +83,7 @@ func registerSearchHandlers(d *Dispatcher) {
 				return nil, err
 			}
 			found.Results = append(found.Results, &tg.PeerUser{UserID: u.ID})
-			found.Users = append(found.Users, userTLVisible(u, u.ID == viewerID, showPhoto))
+			found.Users = append(found.Users, d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto))
 		}
 		return found, nil
 	}); err != nil {
@@ -111,7 +121,7 @@ func registerSearchHandlers(d *Dispatcher) {
 		return &tg.ContactsResolvedPeer{
 			Peer:  &tg.PeerUser{UserID: u.ID},
 			Chats: []tg.ChatClass{},
-			Users: []tg.UserClass{userTLVisible(u, u.ID == viewerID, showPhoto)},
+			Users: []tg.UserClass{d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto)},
 		}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register contacts.resolveUsername", "err", err)
@@ -140,7 +150,7 @@ func registerSearchHandlers(d *Dispatcher) {
 			if err != nil {
 				return nil, err
 			}
-			vec = append(vec, userTLVisible(u, u.ID == viewerID, showPhoto))
+			vec = append(vec, d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto))
 		}
 		return vec, nil
 	}); err != nil {

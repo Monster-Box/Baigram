@@ -20,7 +20,7 @@ import (
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
-//default layer when client did not declare one
+// default layer when client did not declare one
 const defaultLayer = layerx.L228
 
 const (
@@ -28,7 +28,7 @@ const (
 	maxConcurrentRPCs = 1024
 )
 
-//layerMaxBody bounds gzip-expanded request bodies
+// layerMaxBody bounds gzip-expanded request bodies
 const layerMaxBody = 1 << 20
 
 type Dispatcher struct {
@@ -44,15 +44,19 @@ type Dispatcher struct {
 	userPhotos *userPhotoCache
 	history    *historyCache
 	dialogs    *dialogsCache
-	media *media.Store
+	pins       *pinCache
+	media      *media.Store
 	//sessions resolves perm auth keys for auth.bindTempAuthKey
 	sessions *mtp.SessionManager
 	//fix: temp auth_key hex -> perm auth_key hex (PFS binding)
 	tempMu          sync.Mutex
 	tempKeyBindings map[string]tempKeyBinding
 	rpcSlots        chan struct{}
-	push            func(userID int64, body []byte) int
+	push            func(userID int64, obj bin.Object) int
 	pushLanes       []chan func()
+	liveConn        func(userID int64) bool
+	presenceMu      sync.Mutex
+	presenceCache   map[int64]presenceEntry
 }
 
 func NewDispatcher(log *slog.Logger) *Dispatcher {
@@ -68,6 +72,8 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		userPhotos:      newUserPhotoCache(),
 		history:         newHistoryCache(),
 		dialogs:         newDialogsCache(),
+		pins:            newPinCache(),
+		presenceCache:   make(map[int64]presenceEntry),
 	}
 	registerAuthHandlers(d)
 	registerBindTempAuthKeyHandler(d)
@@ -75,6 +81,9 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerFullUserHandler(d)
 	registerSearchHandlers(d)
 	registerMessageHandlers(d)
+	registerPinHandlers(d)
+	registerSearchMessagesHandler(d)
+	registerStatusHandlers(d)
 	registerTypingHandlers(d)
 	registerPrivacyHandlers(d)
 	registerUsernameHandler(d)
@@ -96,18 +105,13 @@ func (d *Dispatcher) SetMedia(ms *media.Store) { d.media = ms }
 func (d *Dispatcher) SetSessions(m *mtp.SessionManager) { d.sessions = m }
 
 // SetPusher installs the gateway hook used to push updates to a user's sessions.
-func (d *Dispatcher) SetPusher(p func(userID int64, body []byte) int) { d.push = p }
+func (d *Dispatcher) SetPusher(p func(userID int64, obj bin.Object) int) { d.push = p }
 
 func (d *Dispatcher) pushToUser(userID int64, obj bin.Object) {
 	if d.push == nil {
 		return
 	}
-	var b bin.Buffer
-	if err := obj.Encode(&b); err != nil {
-		d.log.Debug("rpc: encode push", "err", err)
-		return
-	}
-	d.push(userID, b.Buf)
+	d.push(userID, obj)
 }
 
 type sessionContextKey struct{}
@@ -202,7 +206,13 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 	}
 
 	var b bin.Buffer
-	if vr, ok := out.(interface{ EncodeVector(*bin.Buffer) error }); ok {
+	if vr, ok := out.(interface {
+		EncodeVectorAt(*bin.Buffer, layerx.Layer) error
+	}); ok {
+		if err := vr.EncodeVectorAt(&b, layer); err != nil {
+			return nil, err
+		}
+	} else if vr, ok := out.(interface{ EncodeVector(*bin.Buffer) error }); ok {
 		if err := vr.EncodeVector(&b); err != nil {
 			return nil, err
 		}

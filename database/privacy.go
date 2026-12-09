@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	PrivacyKeyProfilePhoto = "profile_photo"
-	PrivacyKeyAbout        = "about"
+	PrivacyKeyProfilePhoto    = "profile_photo"
+	PrivacyKeyAbout           = "about"
+	PrivacyKeyStatusTimestamp = "status_timestamp"
 )
 
 const (

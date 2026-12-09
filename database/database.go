@@ -151,6 +151,13 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			KEY idx_from (from_id, id),
 			KEY idx_to (to_id, id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS message_pins (
+			owner_id BIGINT NOT NULL,
+			peer_id BIGINT NOT NULL,
+			msg_id BIGINT NOT NULL,
+			PRIMARY KEY (owner_id, msg_id),
+			KEY idx_owner_peer (owner_id, peer_id, msg_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS user_state (
 			user_id BIGINT PRIMARY KEY,
 			pts INT NOT NULL DEFAULT 0,
@@ -216,6 +223,8 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE users ADD COLUMN profile_photo_thumb MEDIUMBLOB DEFAULT NULL`,
 		`ALTER TABLE users ADD COLUMN access_hash BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD UNIQUE KEY uk_username (username)`,
+		`ALTER TABLE messages ADD COLUMN service_action INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN reply_to_id BIGINT NOT NULL DEFAULT 0`,
 	}
 	for _, ddl := range columns {
 		if err := s.addColumn(ctx, ddl); err != nil {

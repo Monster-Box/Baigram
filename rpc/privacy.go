@@ -52,7 +52,7 @@ func registerPrivacyHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		return privacyRulesResponse(ctx, st, userID, rules)
+		return d.privacyRulesResponse(ctx, st, userID, rules)
 	}); err != nil {
 		d.log.Warn("rpc: register getPrivacy", "err", err)
 	}
@@ -84,7 +84,7 @@ func registerPrivacyHandlers(d *Dispatcher) {
 		if err := st.SetPrivacyRules(ctx, userID, key, rules); err != nil {
 			return nil, err
 		}
-		return privacyRulesResponse(ctx, st, userID, rules)
+		return d.privacyRulesResponse(ctx, st, userID, rules)
 	}); err != nil {
 		d.log.Warn("rpc: register setPrivacy", "err", err)
 	}
@@ -93,7 +93,7 @@ func registerPrivacyHandlers(d *Dispatcher) {
 func privacyKeyName(k tg.InputPrivacyKeyClass) (string, bool) {
 	switch k.(type) {
 	case *tg.InputPrivacyKeyStatusTimestamp:
-		return "status_timestamp", true
+		return database.PrivacyKeyStatusTimestamp, true
 	case *tg.InputPrivacyKeyChatInvite:
 		return "chat_invite", true
 	case *tg.InputPrivacyKeyPhoneCall:
@@ -165,7 +165,7 @@ func resolveInputUserIDs(ctx context.Context, st *database.Store, self int64, us
 	return out, nil
 }
 
-func privacyRulesResponse(ctx context.Context, st *database.Store, viewerID int64, rules []database.PrivacyRule) (*tg.AccountPrivacyRules, error) {
+func (d *Dispatcher) privacyRulesResponse(ctx context.Context, st *database.Store, viewerID int64, rules []database.PrivacyRule) (*tg.AccountPrivacyRules, error) {
 	outRules, ids := domainRulesToOutput(rules)
 	users := make([]tg.UserClass, 0, len(ids))
 	seen := make(map[int64]bool, len(ids))
@@ -181,7 +181,7 @@ func privacyRulesResponse(ctx context.Context, st *database.Store, viewerID int6
 		if err != nil {
 			return nil, err
 		}
-		users = append(users, userTLVisible(u, id == viewerID, true))
+		users = append(users, d.userTLVisibleFor(ctx, st, u, viewerID, true))
 	}
 	return &tg.AccountPrivacyRules{Rules: outRules, Chats: []tg.ChatClass{}, Users: users}, nil
 }

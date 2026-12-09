@@ -94,7 +94,7 @@ func TestPhotoCrossUserDenied(t *testing.T) {
 	}
 
 	got, err := servePhotoRPC(t, d, sessB, &tg.UploadGetFileRequest{
-		Location: &tg.InputPeerPhotoFileLocation{Peer: &tg.InputPeerUser{UserID: a.ID}, PhotoID: ph.ID},
+		Location: &tg.InputPeerPhotoFileLocation{Peer: &tg.InputPeerUser{UserID: a.ID, AccessHash: a.AccessHash}, PhotoID: ph.ID},
 		Limit:    1 << 20,
 	})
 	if err != nil {
