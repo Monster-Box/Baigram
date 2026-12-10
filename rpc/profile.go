@@ -81,18 +81,30 @@ func parseBioUpdate(req *tg.AccountUpdateProfileRequest) (*string, error) {
 }
 
 func (d *Dispatcher) userTLFor(ctx context.Context, st *database.Store, u *database.User, viewerID int64) *tg.User {
-	user := userTLVisible(u, viewerID == u.ID, true)
+	var vc *viewerContacts
+	if u.ID != viewerID {
+		vc = d.viewerContactsFor(ctx, st, viewerID)
+	}
+	showPhoto, err := d.canViewProfilePhoto(ctx, st, u.ID, viewerID)
+	if err != nil {
+		showPhoto = false
+	}
+	user := userTLVisible(u, viewerID == u.ID, showPhoto, vc)
 	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
 	return user
 }
 
 func (d *Dispatcher) userTLVisibleFor(ctx context.Context, st *database.Store, u *database.User, viewerID int64, showPhoto bool) *tg.User {
-	user := userTLVisible(u, viewerID == u.ID, showPhoto)
+	var vc *viewerContacts
+	if u.ID != viewerID {
+		vc = d.viewerContactsFor(ctx, st, viewerID)
+	}
+	user := userTLVisible(u, viewerID == u.ID, showPhoto, vc)
 	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
 	return user
 }
 
-func userTLVisible(u *database.User, self, showPhoto bool) *tg.User {
+func userTLVisible(u *database.User, self, showPhoto bool, vc *viewerContacts) *tg.User {
 	user := &tg.User{ID: u.ID}
 	if u.AccessHash != 0 {
 		user.SetAccessHash(u.AccessHash)
@@ -107,6 +119,14 @@ func userTLVisible(u *database.User, self, showPhoto bool) *tg.User {
 	}
 	if self {
 		user.SetPhone(u.Phone)
+	}
+	if !self {
+		if vc.isContact(u.ID) {
+			user.SetContact(true)
+		}
+		if vc.isMutual(u.ID) {
+			user.SetMutualContact(true)
+		}
 	}
 	if showPhoto && u.ProfilePhotoID != 0 {
 		dc := u.ProfilePhotoDC

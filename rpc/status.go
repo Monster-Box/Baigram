@@ -86,9 +86,8 @@ func (d *Dispatcher) statusFor(ctx context.Context, st *database.Store, ownerID,
 		return userStatusClass(true, lastActive, false)
 	}
 	hidden := false
-	rules, err := st.GetPrivacyRules(ctx, ownerID, database.PrivacyKeyStatusTimestamp)
-	if err == nil {
-		hidden = !database.EvaluatePrivacy(rules, ownerID, viewerID, false)
+	if allowed, err := d.canViewPrivacy(ctx, st, ownerID, viewerID, database.PrivacyKeyStatusTimestamp); err == nil {
+		hidden = !allowed
 	}
 	return userStatusClass(online, lastActive, hidden)
 }

@@ -97,6 +97,17 @@ func registerMessageHandlers(d *Dispatcher) {
 		if len(tops) > limit {
 			tops = tops[:limit]
 		}
+		warmIDs := make([]int64, 0, len(tops)+1)
+		warmIDs = append(warmIDs, viewerID)
+		for i := range tops {
+			msg := &tops[i]
+			peerID := msg.FromID
+			if viewerID == msg.FromID {
+				peerID = msg.ToID
+			}
+			warmIDs = append(warmIDs, peerID)
+		}
+		d.privacyWarm(ctx, st, warmIDs...)
 		dialogs := make([]tg.DialogClass, 0, len(tops))
 		messages := make([]tg.MessageClass, 0, len(tops))
 		users := make([]tg.UserClass, 0, len(tops)+1)

@@ -4,30 +4,171 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
+	"sync"
+	"time"
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/Monster-Box/Baigram/database"
 )
 
-func canViewProfilePhoto(ctx context.Context, st *database.Store, ownerID, viewerID int64) (bool, error) {
-	return canViewPrivacy(ctx, st, ownerID, viewerID, database.PrivacyKeyProfilePhoto)
+const (
+	privacyCacheTTL     = 60 * time.Second
+	privacyCacheEntries = 8192
+)
+
+type privacyCacheEntry struct {
+	rules   map[string][]database.PrivacyRule
+	expires time.Time
 }
 
-func canViewAbout(ctx context.Context, st *database.Store, ownerID, viewerID int64) (bool, error) {
-	return canViewPrivacy(ctx, st, ownerID, viewerID, database.PrivacyKeyAbout)
+type privacyRulesCache struct {
+	mu    sync.Mutex
+	items map[int64]privacyCacheEntry
+	sf    singleflight.Group
 }
 
-func canViewPrivacy(ctx context.Context, st *database.Store, ownerID, viewerID int64, key string) (bool, error) {
+func newPrivacyRulesCache() *privacyRulesCache {
+	return &privacyRulesCache{items: make(map[int64]privacyCacheEntry)}
+}
+
+func (c *privacyRulesCache) store(ownerID int64, rules map[string][]database.PrivacyRule) {
+	c.mu.Lock()
+	if len(c.items) >= privacyCacheEntries {
+		c.pruneLocked()
+	}
+	c.items[ownerID] = privacyCacheEntry{rules: rules, expires: time.Now().Add(privacyCacheTTL)}
+	c.mu.Unlock()
+}
+
+func (c *privacyRulesCache) get(ctx context.Context, st *database.Store, ownerID int64) (map[string][]database.PrivacyRule, error) {
+	c.mu.Lock()
+	if e, ok := c.items[ownerID]; ok && time.Now().Before(e.expires) {
+		rules := e.rules
+		c.mu.Unlock()
+		return rules, nil
+	}
+	c.mu.Unlock()
+
+	v, err, _ := c.sf.Do("p"+strconv.FormatInt(ownerID, 10), func() (any, error) {
+		c.mu.Lock()
+		if e, ok := c.items[ownerID]; ok && time.Now().Before(e.expires) {
+			c.mu.Unlock()
+			return e.rules, nil
+		}
+		c.mu.Unlock()
+		rules, err := st.PrivacyRulesForOwner(ctx, ownerID)
+		if err != nil {
+			return nil, err
+		}
+		c.store(ownerID, rules)
+		return rules, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(map[string][]database.PrivacyRule), nil
+}
+
+func (c *privacyRulesCache) warm(ctx context.Context, st *database.Store, ownerIDs []int64) {
+	var misses []int64
+	now := time.Now()
+	c.mu.Lock()
+	for _, id := range ownerIDs {
+		if id == 0 {
+			continue
+		}
+		if e, ok := c.items[id]; ok && now.Before(e.expires) {
+			continue
+		}
+		misses = append(misses, id)
+	}
+	c.mu.Unlock()
+	if len(misses) == 0 {
+		return
+	}
+	loaded, err := st.PrivacyRulesByOwners(ctx, misses)
+	if err != nil {
+		return
+	}
+	for _, id := range misses {
+		rules := loaded[id]
+		if rules == nil {
+			rules = map[string][]database.PrivacyRule{}
+		}
+		c.store(id, rules)
+	}
+}
+
+func (c *privacyRulesCache) invalidate(ownerID int64) {
+	c.mu.Lock()
+	delete(c.items, ownerID)
+	c.mu.Unlock()
+}
+
+func (c *privacyRulesCache) pruneLocked() {
+	now := time.Now()
+	for k, e := range c.items {
+		if now.After(e.expires) {
+			delete(c.items, k)
+		}
+	}
+	for k := range c.items {
+		if len(c.items) < privacyCacheEntries {
+			break
+		}
+		delete(c.items, k)
+	}
+}
+
+func (d *Dispatcher) privacyWarm(ctx context.Context, st *database.Store, ownerIDs ...int64) {
+	if d.privacy == nil || st == nil || len(ownerIDs) == 0 {
+		return
+	}
+	d.privacy.warm(ctx, st, ownerIDs)
+}
+
+func (d *Dispatcher) invalidatePrivacy(ownerID int64) {
+	if d.privacy == nil {
+		return
+	}
+	d.privacy.invalidate(ownerID)
+}
+
+func (d *Dispatcher) canViewProfilePhoto(ctx context.Context, st *database.Store, ownerID, viewerID int64) (bool, error) {
+	return d.canViewPrivacy(ctx, st, ownerID, viewerID, database.PrivacyKeyProfilePhoto)
+}
+
+func (d *Dispatcher) canViewAbout(ctx context.Context, st *database.Store, ownerID, viewerID int64) (bool, error) {
+	return d.canViewPrivacy(ctx, st, ownerID, viewerID, database.PrivacyKeyAbout)
+}
+
+func (d *Dispatcher) canViewPrivacy(ctx context.Context, st *database.Store, ownerID, viewerID int64, key string) (bool, error) {
 	if ownerID == viewerID {
 		return true, nil
 	}
-	rules, err := st.GetPrivacyRules(ctx, ownerID, key)
-	if err != nil {
-		return false, err
+	var rules []database.PrivacyRule
+	if d.privacy != nil {
+		all, err := d.privacy.get(ctx, st, ownerID)
+		if err != nil {
+			return false, err
+		}
+		rules = all[key]
+		if len(rules) == 0 {
+			rules = database.DefaultPrivacyRules(key)
+		}
+	} else {
+		var err error
+		rules, err = st.GetPrivacyRules(ctx, ownerID, key)
+		if err != nil {
+			return false, err
+		}
 	}
-	return database.EvaluatePrivacy(rules, ownerID, viewerID, false), nil
+	vc := d.viewerContactsFor(ctx, st, viewerID)
+	return database.EvaluatePrivacy(rules, ownerID, viewerID, vc.isSavedBy(ownerID)), nil
 }
 
 func registerPrivacyHandlers(d *Dispatcher) {
@@ -84,6 +225,7 @@ func registerPrivacyHandlers(d *Dispatcher) {
 		if err := st.SetPrivacyRules(ctx, userID, key, rules); err != nil {
 			return nil, err
 		}
+		d.invalidatePrivacy(userID)
 		return d.privacyRulesResponse(ctx, st, userID, rules)
 	}); err != nil {
 		d.log.Warn("rpc: register setPrivacy", "err", err)
@@ -181,7 +323,11 @@ func (d *Dispatcher) privacyRulesResponse(ctx context.Context, st *database.Stor
 		if err != nil {
 			return nil, err
 		}
-		users = append(users, d.userTLVisibleFor(ctx, st, u, viewerID, true))
+		showPhoto, err := d.canViewProfilePhoto(ctx, st, u.ID, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		users = append(users, d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto))
 	}
 	return &tg.AccountPrivacyRules{Rules: outRules, Chats: []tg.ChatClass{}, Users: users}, nil
 }

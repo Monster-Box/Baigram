@@ -203,6 +203,30 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			KEY idx_file (file_id),
 			KEY idx_deleted (deleted_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS admin_accounts (
+			id BIGINT PRIMARY KEY AUTO_INCREMENT,
+			username VARCHAR(64) NOT NULL,
+			password_hash VARCHAR(255) NOT NULL,
+			totp_secret VARCHAR(64) NOT NULL DEFAULT '',
+			totp_enabled TINYINT(1) NOT NULL DEFAULT 0,
+			role VARCHAR(16) NOT NULL DEFAULT 'admin',
+			disabled TINYINT(1) NOT NULL DEFAULT 0,
+			permissions TEXT,
+			created_at BIGINT NOT NULL DEFAULT 0,
+			UNIQUE KEY uk_admin_username (username)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS user_contacts (
+			owner_id BIGINT NOT NULL,
+			contact_id BIGINT NOT NULL,
+			first_name VARCHAR(128) NOT NULL DEFAULT '',
+			last_name VARCHAR(128) NOT NULL DEFAULT '',
+			note VARCHAR(512) NOT NULL DEFAULT '',
+			date INT NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			PRIMARY KEY (owner_id, contact_id),
+			KEY idx_contact (contact_id, owner_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range schema {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {

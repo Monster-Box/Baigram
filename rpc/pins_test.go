@@ -43,6 +43,7 @@ func newTestUser(t *testing.T, st *database.Store, tag string) *database.User {
 	t.Cleanup(func() {
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM messages WHERE from_id=? OR to_id=?`, u.ID, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM message_pins WHERE owner_id=? OR peer_id=?`, u.ID, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_contacts WHERE owner_id=? OR contact_id=?`, u.ID, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_state WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_privacy WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM users WHERE id=?`, u.ID)

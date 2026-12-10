@@ -140,7 +140,7 @@ func registerUploadHandlers(d *Dispatcher) {
 			if sizeType == "" {
 				sizeType = "c"
 			}
-			showPhoto, err := canViewProfilePhoto(ctx, st, p.OwnerID, caller)
+			showPhoto, err := d.canViewProfilePhoto(ctx, st, p.OwnerID, caller)
 			if err != nil {
 				return nil, err
 			}
@@ -152,7 +152,7 @@ func registerUploadHandlers(d *Dispatcher) {
 			if err != nil {
 				return nil, err
 			}
-			showPhoto, err := canViewProfilePhoto(ctx, st, peer.ID, caller)
+			showPhoto, err := d.canViewProfilePhoto(ctx, st, peer.ID, caller)
 			if err != nil {
 				return nil, err
 			}

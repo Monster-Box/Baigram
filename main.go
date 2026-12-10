@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Monster-Box/Baigram/admin/go"
 	"github.com/Monster-Box/Baigram/database"//数据库
 	"github.com/Monster-Box/Baigram/gateway"
 	"github.com/Monster-Box/Baigram/media"
@@ -257,6 +259,43 @@ func main() {
 	//打印日志
 	slog.Info("baigram listening", "tcp", cfg.TCPAddr, "wss", cfg.WSSAddr, "test", testMode)
 
+	var adminHTTP *http.Server
+	if adminAddr := get("ADMIN_ADDR", ""); adminAddr != "" {
+		adminUser := get("ADMIN_USERNAME", "")
+		adminPass := get("ADMIN_PASSWORD", "")
+		if adminUser == "" || adminPass == "" {
+			slog.Warn("admin server disabled: ADMIN_USERNAME/ADMIN_PASSWORD missing")
+		} else {
+			adminSrv, err := admin.New(admin.Config{
+				Addr:     adminAddr,
+				Username: adminUser,
+				Password: adminPass,
+				WebDir:   get("ADMIN_WEB_DIR", "admin/vue/dist"),
+				DB:       store.DB,
+			})
+			if err != nil {
+				slog.Error("admin server", "err", err)
+				os.Exit(1)
+			}
+			bootCtx, bootCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := adminSrv.Bootstrap(bootCtx); err != nil {
+				slog.Warn("admin bootstrap", "err", err)
+			}
+			bootCancel()
+			adminHTTP = &http.Server{
+				Addr:              adminAddr,
+				Handler:           adminSrv.Handler(),
+				ReadHeaderTimeout: 5 * time.Second,
+			}
+			go func() {
+				slog.Info("admin listening", "addr", adminAddr, "url", "http://"+adminAddr+"/admin/")
+				if err := adminHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					slog.Error("admin serve", "err", err)
+				}
+			}()
+		}
+	}
+
 	janitorCtx, janitorCancel := context.WithCancel(context.Background())
 	defer janitorCancel()
 	go func() {
@@ -305,6 +344,11 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)//timeout
 	defer cancel()
+	if adminHTTP != nil {
+		if err := adminHTTP.Shutdown(ctx); err != nil {
+			slog.Warn("admin shutdown", "err", err)
+		}
+	}
 	if err := s.Shutdown(ctx); err != nil {
 		slog.Error("bye", "err", err)//关闭打印日志
 	}

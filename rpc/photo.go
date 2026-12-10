@@ -250,7 +250,7 @@ func registerPhotoHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		target := u.ID
-		showPhoto, err := canViewProfilePhoto(ctx, st, target, caller)
+		showPhoto, err := d.canViewProfilePhoto(ctx, st, target, caller)
 		if err != nil {
 			return nil, err
 		}

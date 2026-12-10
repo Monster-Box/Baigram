@@ -27,11 +27,11 @@ func registerFullUserHandler(d *Dispatcher) {
 			return nil, err
 		}
 		self := u.ID == viewerID
-		showPhoto, err := canViewProfilePhoto(ctx, st, u.ID, viewerID)
+		showPhoto, err := d.canViewProfilePhoto(ctx, st, u.ID, viewerID)
 		if err != nil {
 			return nil, err
 		}
-		showAbout, err := canViewAbout(ctx, st, u.ID, viewerID)
+		showAbout, err := d.canViewAbout(ctx, st, u.ID, viewerID)
 		if err != nil {
 			return nil, err
 		}
@@ -61,9 +61,11 @@ func registerFullUserHandler(d *Dispatcher) {
 			full.SetBirthday(b)//todo:临时处理只给自己带生日
 		}
 
+		user := d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto)
+		d.setVisiblePhone(ctx, st, user, u, viewerID)
 		return &tg.UsersUserFull{
 			FullUser: *full,
-			Users:    []tg.UserClass{d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto)},
+			Users:    []tg.UserClass{user},
 		}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getFullUser", "err", err)

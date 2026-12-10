@@ -1,0 +1,28 @@
+// 中文只放登录页这批用标识符做 key 的词条。
+// 其它页面的 key 本身就是中文原文，不需要在这里重复一遍。
+export default {
+  title: 'BaiGram 管理后台',
+  username: '账号',
+  usernamePlaceholder: '请输入管理员账号',
+  usernameRequired: '请输入管理员账号',
+  password: '密码',
+  passwordPlaceholder: '请输入登录密码',
+  passwordRequired: '请输入密码',
+  captcha: '验证码',
+  captchaPlaceholder: '请输入验证码',
+  captchaRequired: '请输入验证码',
+  captchaLoading: '加载中',
+  captchaFailed: '验证码加载失败，请检查后端是否已启动',
+  login: '登录',
+  loginSuccess: '登录成功',
+  welcome: '欢迎，{name}',
+  loginFailed: '登录失败',
+  twoFA: '两步验证',
+  twoFACode: '动态验证码',
+  twoFACodePlaceholder: '请输入 6 位数字',
+  twoFAInvalid: '请输入 6 位动态验证码',
+  twoFAError: '验证码错误',
+  verify: '验证并登录',
+  switchTheme: '切换主题',
+  copyright: 'Copyright © 2026 BaiGram All Rights Reserved.',
+}

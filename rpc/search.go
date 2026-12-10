@@ -78,7 +78,7 @@ func registerSearchHandlers(d *Dispatcher) {
 		}
 		for i := range users {
 			u := &users[i]
-			showPhoto, err := canViewProfilePhoto(ctx, st, u.ID, viewerID)
+			showPhoto, err := d.canViewProfilePhoto(ctx, st, u.ID, viewerID)
 			if err != nil {
 				return nil, err
 			}
@@ -114,7 +114,7 @@ func registerSearchHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		showPhoto, err := canViewProfilePhoto(ctx, st, u.ID, viewerID)
+		showPhoto, err := d.canViewProfilePhoto(ctx, st, u.ID, viewerID)
 		if err != nil {
 			return nil, err
 		}
@@ -146,11 +146,13 @@ func registerSearchHandlers(d *Dispatcher) {
 			if err != nil {
 				continue
 			}
-			showPhoto, err := canViewProfilePhoto(ctx, st, u.ID, viewerID)
+			showPhoto, err := d.canViewProfilePhoto(ctx, st, u.ID, viewerID)
 			if err != nil {
 				return nil, err
 			}
-			vec = append(vec, d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto))
+			user := d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto)
+			d.setVisiblePhone(ctx, st, user, u, viewerID)
+			vec = append(vec, user)
 		}
 		return vec, nil
 	}); err != nil {

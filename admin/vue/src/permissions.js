@@ -1,0 +1,47 @@
+import { ref } from 'vue'
+import { authApi, getToken } from './api'
+
+export const account = ref(null)
+
+export const navigation = [
+  { path: '/home', title: '首页', icon: 'House' },
+  {
+    path: '/admins',
+    title: '后台账号',
+    icon: 'Setting',
+    permission: 'admins',
+  },
+]
+
+export function can(module, write = false) {
+  if (!account.value) {
+    return false
+  }
+  if (account.value.role === 'super') {
+    return true
+  }
+  if (module === 'admins') {
+    return false
+  }
+  const grant = account.value.permissions[module]
+  return Boolean(grant?.read && (!write || grant.write))
+}
+
+export function canVisit(path) {
+  const item = navigation.find((entry) => entry.path === path)
+  return Boolean(item && (!item.permission || can(item.permission)))
+}
+
+export async function loadAccount() {
+  if (!getToken()) {
+    account.value = null
+    return null
+  }
+  const { data } = await authApi.me()
+  const permissions =
+    typeof data.permissions === 'string'
+      ? JSON.parse(data.permissions || '{}')
+      : data.permissions || {}
+  account.value = { ...data, permissions: permissions || {} }
+  return account.value
+}

@@ -1,0 +1,62 @@
+import { createRouter, createWebHashHistory } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { clearToken, getToken } from '../api'
+import { account, can, loadAccount } from '../permissions'
+import Login from '../views/Login.vue'
+import Home from '../views/Home.vue'
+import Admins from '../views/Admins.vue'
+
+const routes = [
+  { path: '/', redirect: '/home' },
+  {
+    path: '/login',
+    name: 'login',
+    component: Login,
+    meta: { public: true },
+  },
+  {
+    path: '/home',
+    name: 'home',
+    component: Home,
+    meta: { title: '首页' },
+  },
+  {
+    path: '/admins',
+    name: 'admins',
+    component: Admins,
+    meta: { title: '后台账号', permission: 'admins' },
+  },
+  { path: '/:pathMatch(.*)*', redirect: '/home' },
+]
+
+const router = createRouter({
+  history: createWebHashHistory(),
+  routes,
+})
+
+router.beforeEach(async (to) => {
+  if (to.meta.public) {
+    account.value = null
+    return true
+  }
+  if (!getToken()) {
+    return '/login'
+  }
+  try {
+    await loadAccount()
+  } catch (error) {
+    if (error.response?.status === 401) {
+      clearToken()
+      return '/login'
+    }
+    ElMessage.error('无法加载账号权限，请稍后重试')
+    return false
+  }
+  if (to.meta.permission && !can(to.meta.permission)) {
+    ElMessage.warning('没有该页面的访问权限')
+    return '/home'
+  }
+  return true
+})
+
+export default router

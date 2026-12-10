@@ -78,6 +78,12 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 			seen[msg.ToID] = true
 		}
 		users := make([]tg.UserClass, 0, len(seen))
+		seenIDs := make([]int64, 0, len(seen)+1)
+		seenIDs = append(seenIDs, viewerID)
+		for id := range seen {
+			seenIDs = append(seenIDs, id)
+		}
+		d.privacyWarm(ctx, st, seenIDs...)
 		for id := range seen {
 			if u, err := st.GetUserByID(ctx, id); err == nil {
 				users = append(users, d.userTLFor(ctx, st, u, viewerID))

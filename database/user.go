@@ -209,3 +209,124 @@ func (s *Store) FindOrCreateUser(ctx context.Context, phone string) (*User, erro
 	}
 	return s.CreateUser(ctx, phone, "User", strconv.FormatInt(time.Now().UnixNano()%10000, 10))
 }
+
+const userSelectColumns = `id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at`
+
+func scanUserRow(rows *sql.Rows, u *User) error {
+	return rows.Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.CreatedAt)
+}
+
+func digitsOf(p string) string {
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		if p[i] >= '0' && p[i] <= '9' {
+			b.WriteByte(p[i])
+		}
+	}
+	return b.String()
+}
+
+func (s *Store) GetUsersByIDs(ctx context.Context, ids []int64) ([]User, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	uniq := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniq = append(uniq, id)
+	}
+	var out []User
+	const chunk = 500
+	for start := 0; start < len(uniq); start += chunk {
+		end := start + chunk
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		part := uniq[start:end]
+		args := make([]any, len(part))
+		ph := make([]string, len(part))
+		for i, id := range part {
+			ph[i] = "?"
+			args[i] = id
+		}
+		rows, err := s.DB.QueryContext(ctx,
+			`SELECT `+userSelectColumns+` FROM users WHERE id IN (`+strings.Join(ph, ",")+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var u User
+			if err := scanUserRow(rows, &u); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, u)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+func (s *Store) UsersByPhoneDigits(ctx context.Context, digits []string) (map[string]*User, error) {
+	out := make(map[string]*User)
+	if len(digits) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(digits))
+	uniq := make([]string, 0, len(digits))
+	for _, d := range digits {
+		if d == "" {
+			continue
+		}
+		if _, ok := seen[d]; ok {
+			continue
+		}
+		seen[d] = struct{}{}
+		uniq = append(uniq, d)
+	}
+	const chunk = 500
+	for start := 0; start < len(uniq); start += chunk {
+		end := start + chunk
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		part := uniq[start:end]
+		args := make([]any, len(part))
+		ph := make([]string, len(part))
+		for i, d := range part {
+			ph[i] = "?"
+			args[i] = d
+		}
+		rows, err := s.DB.QueryContext(ctx,
+			`SELECT `+userSelectColumns+` FROM users WHERE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone,' ',''),'-',''),'(',''),')',''),'+','') IN (`+strings.Join(ph, ",")+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var u User
+			if err := scanUserRow(rows, &u); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			key := digitsOf(u.Phone)
+			if _, ok := out[key]; !ok {
+				uCopy := u
+				out[key] = &uCopy
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}

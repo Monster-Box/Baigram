@@ -45,6 +45,8 @@ type Dispatcher struct {
 	history    *historyCache
 	dialogs    *dialogsCache
 	pins       *pinCache
+	contacts   *contactsCache
+	privacy    *privacyRulesCache
 	media      *media.Store
 	//sessions resolves perm auth keys for auth.bindTempAuthKey
 	sessions *mtp.SessionManager
@@ -73,6 +75,8 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		history:         newHistoryCache(),
 		dialogs:         newDialogsCache(),
 		pins:            newPinCache(),
+		contacts:        newContactsCache(),
+		privacy:         newPrivacyRulesCache(),
 		presenceCache:   make(map[int64]presenceEntry),
 	}
 	registerAuthHandlers(d)
@@ -80,6 +84,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerProfileHandler(d)
 	registerFullUserHandler(d)
 	registerSearchHandlers(d)
+	registerContactsHandlers(d)
 	registerMessageHandlers(d)
 	registerPinHandlers(d)
 	registerSearchMessagesHandler(d)

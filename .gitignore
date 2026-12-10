@@ -23,3 +23,7 @@ baigram.out.log
 #media
 /data/media
 /data/uploads
+
+#vue产物
+/admin/vue/node_modules
+/admin/vue/dist
