@@ -24,3 +24,13 @@ BaiGram 是一个独立项目，与 Telegram 没有任何关联，也未得到 T
 ## License
 
 BaiGram is open source. The project license is MIT.
+
+# 支持的功能
+
+## 管理员面板
+
+登录，管理其他管理账号，Google2FA验证
+
+## 用户端
+
+发送验证码，搜索用户名，设置用户名，名字，头像，简介，生日，给别人发送消息，私聊置顶，添加联系人，查看联系人列表
