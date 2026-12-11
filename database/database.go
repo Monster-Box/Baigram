@@ -49,8 +49,9 @@ func Open(cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open mysql: %w", err)
 	}
-	db.SetMaxOpenConns(16)
-	db.SetMaxIdleConns(4)
+	//以下按照实际需求修改
+	db.SetMaxOpenConns(32)//32可能更符合生产
+	db.SetMaxIdleConns(12)//给12条，符合并发需求
 	db.SetConnMaxLifetime(30 * time.Minute)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
