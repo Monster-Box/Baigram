@@ -161,7 +161,8 @@ func (l *limiter) Touch(ip, token string) {
 }
 
 //current admitted connections
-func (l *limiter) Total() int {	l.mu.Lock()
+func (l *limiter) Total() int {
+	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.total
 }

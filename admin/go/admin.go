@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/Monster-Box/Baigram/database"
 )
 
 const (
@@ -36,11 +38,13 @@ type Config struct {
 	WebDir   string
 	DB       *sql.DB
 	Store    Store
+	Data     *database.Store
 }
 
 type Server struct {
 	cfg       Config
 	store     Store
+	data      *database.Store
 	dummyHash []byte
 	mux       *http.ServeMux
 	mu        sync.Mutex
@@ -91,6 +95,7 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		cfg:       cfg,
 		store:     cfg.Store,
+		data:      cfg.Data,
 		dummyHash: dummy,
 		mux:       http.NewServeMux(),
 		captchas:  make(map[string]captchaEntry),
@@ -103,7 +108,12 @@ func New(cfg Config) (*Server, error) {
 }
 
 func (s *Server) Handler() http.Handler {
-	return securityHeaders(s.mux)
+	return securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
+		s.mux.ServeHTTP(w, r)
+	}))
 }
 
 func (s *Server) Bootstrap(ctx context.Context) error {
@@ -122,6 +132,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/admin/api/v1/auth/totp/disable", s.auth(s.handleTOTPDisable))
 	s.mux.HandleFunc("/admin/api/v1/admins", s.guard("admins", s.handleAdmins))
 	s.mux.HandleFunc("/admin/api/v1/admins/", s.guard("admins", s.handleAdminByID))
+	s.mux.HandleFunc("/admin/api/v1/apps", s.guard("apps", s.handleApps))
+	s.mux.HandleFunc("/admin/api/v1/apps/", s.guard("apps", s.handleAppByID))
 	s.mux.HandleFunc("/admin/api/v1/permissions", s.guard("admins", s.handlePermissionModules))
 	s.mux.HandleFunc("/admin/api/", func(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusNotFound, "not found")
@@ -239,7 +251,12 @@ func (s *Server) handleTwoFA(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	adminID, ok := s.takeTicket(req.Ticket)
+	ip := clientIP(r)
+	if s.blocked(ip) {//ip层限流
+		respondErr(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+		return
+	}
+	adminID, ok := s.peekTicket(req.Ticket)
 	if !ok {
 		respondErr(w, http.StatusUnauthorized, "登录已过期，请重新登录")
 		return
@@ -250,9 +267,15 @@ func (s *Server) handleTwoFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !verifyTOTP(acct.TOTPSecret, req.Code, time.Now()) {
+		s.recordFail(ip)
 		respondErr(w, http.StatusUnauthorized, "动态验证码错误")
 		return
 	}
+	if _, ok := s.takeTicket(req.Ticket); !ok {//检查登录状态是否过期
+		respondErr(w, http.StatusUnauthorized, "登录已过期，请重新登录")//返回错误
+		return
+	}
+	s.clearFail(ip)
 	tok := s.newSession(acct.ID)
 	respond(w, M{"token": tok, "username": acct.Username, "role": acct.Role})
 }
@@ -544,6 +567,18 @@ func (s *Server) newTicket(adminID int64) string {
 	}
 	s.tickets[tok] = ticketEntry{adminID: adminID, expiry: now.Add(ticketTTL)}
 	return tok
+}
+
+func (s *Server) peekTicket(tok string) (int64, bool) {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.tickets[tok]
+	if !ok || now.After(v.expiry) {
+		delete(s.tickets, tok)
+		return 0, false
+	}
+	return v.adminID, true
 }
 
 func (s *Server) takeTicket(tok string) (int64, bool) {

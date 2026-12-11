@@ -17,7 +17,9 @@ type permissionModule struct {
 	Label string `json:"label"`
 }
 
-var permissionModules = []permissionModule{}
+var permissionModules = []permissionModule{
+	{Key: "apps", Label: "应用凭据"},
+}
 
 var adminUsernamePattern = regexp.MustCompile(`^[A-Za-z0-9_.@-]{3,64}$`)
 

@@ -278,7 +278,8 @@ func (d *Dispatcher) contactUpdates(ctx context.Context, st *database.Store, vie
 
 func registerContactsHandlers(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymContactsGetContacts, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		if _, ok := m.Obj().(*tg.ContactsGetContactsRequest); !ok {
+		req, ok := m.Obj().(*tg.ContactsGetContactsRequest)
+		if !ok {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
 		viewerID, err := requireUser(ctx)
@@ -292,6 +293,9 @@ func registerContactsHandlers(d *Dispatcher) {
 		entries, err := st.ContactEntries(ctx, viewerID)
 		if err != nil {
 			return nil, err
+		}
+		if req.Hash != 0 && contactsHash(entries) == req.Hash {
+			return &tg.ContactsContactsNotModified{}, nil
 		}
 		ids := make([]int64, 0, len(entries))
 		for _, e := range entries {
@@ -320,7 +324,8 @@ func registerContactsHandlers(d *Dispatcher) {
 				display.FirstName = e.FirstName
 				display.LastName = e.LastName
 			}
-			out.Users = append(out.Users, d.contactUserTL(ctx, st, &display, viewerID))		}
+			out.Users = append(out.Users, d.contactUserTL(ctx, st, &display, viewerID))
+		}
 		out.SavedCount = len(out.Contacts)
 		return out, nil
 	}); err != nil {
@@ -437,8 +442,16 @@ func registerContactsHandlers(d *Dispatcher) {
 			if !ok {
 				continue
 			}
+			if utf16Len(ctc.FirstName) > maxContactNameChars || utf16Len(ctc.LastName) > maxContactNameChars ||
+				hasControlChars(ctc.FirstName) || hasControlChars(ctc.LastName) {
+				continue
+			}
 			u := found[strings.TrimPrefix(p, "+")]
 			if u == nil || u.ID == viewerID {
+				continue
+			}
+			allowed, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, database.PrivacyKeyAddedByPhone)
+			if err != nil || !allowed {
 				continue
 			}
 			note := ""

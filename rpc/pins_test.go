@@ -47,6 +47,9 @@ func newTestUser(t *testing.T, st *database.Store, tag string) *database.User {
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_contacts WHERE owner_id=? OR contact_id=?`, u.ID, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_state WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_privacy WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_updates WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM dialog_read WHERE owner_id=? OR peer_id=?`, u.ID, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM message_hidden WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM users WHERE id=?`, u.ID)
 	})
 	return u
@@ -342,8 +345,11 @@ func TestPinMessageCrossUserDenied(t *testing.T) {
 	if !ok {
 		t.Fatalf("getMessages returned %T", out)
 	}
-	if len(fetched.Messages) != 0 {
-		t.Fatalf("cross-user getMessages leaked %d messages", len(fetched.Messages))
+	if len(fetched.Messages) != 1 {
+		t.Fatalf("cross-user getMessages returned %d messages", len(fetched.Messages))
+	}
+	if _, ok := fetched.Messages[0].(*tg.MessageEmpty); !ok {
+		t.Fatalf("cross-user getMessages leaked real message: %T", fetched.Messages[0])
 	}
 }
 

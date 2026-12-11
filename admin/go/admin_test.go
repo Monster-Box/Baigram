@@ -334,14 +334,6 @@ func TestTwoFAFlow(t *testing.T) {
 		t.Fatalf("2fa wrong code status = %d body = %s", rec.Code, rec.Body.String())
 	}
 
-	id = fetchCaptcha(t, s)
-	rec = postJSON(t, s, "/admin/api/v1/auth/login", map[string]string{
-		"username": "admin", "password": "secret-pass",
-		"captcha_id": id, "captcha": captchaAnswer(s, id),
-	}, "")
-	if err := json.Unmarshal(rec.Body.Bytes(), &challenge); err != nil || challenge.Ticket == "" {
-		t.Fatalf("2fa challenge body = %s", rec.Body.String())
-	}
 	rec = postJSON(t, s, "/admin/api/v1/auth/2fa", map[string]string{
 		"ticket": challenge.Ticket, "code": totpCode(begin.Secret, time.Now()),
 	}, "")
@@ -386,8 +378,20 @@ func TestSubAdminRBAC(t *testing.T) {
 		t.Fatalf("mod permissions status = %d body = %s", rec.Code, rec.Body.String())
 	}
 	rec = getJSON(t, s, "/admin/api/v1/permissions", super)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"items":[]`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"key":"apps"`) {
 		t.Fatalf("permissions status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	rec = getJSON(t, s, "/admin/api/v1/apps", mod)//appid hash管理路径
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("mod list apps status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	rec = postJSON(t, s, "/admin/api/v1/apps", map[string]any{"api_id": 12345, "api_hash": "deadbeef"}, mod)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("mod save app status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	rec = requestJSON(t, s, http.MethodDelete, "/admin/api/v1/apps/17349", nil, mod)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("mod delete app status = %d body = %s", rec.Code, rec.Body.String())
 	}
 	rec = postJSON(t, s, "/admin/api/v1/admins", map[string]any{
 		"username": "evil", "password": "evil-pass-1", "role": "super",

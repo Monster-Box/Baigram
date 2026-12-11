@@ -247,15 +247,15 @@ func privacyKeyName(k tg.InputPrivacyKeyClass) (string, bool) {
 	case *tg.InputPrivacyKeyProfilePhoto:
 		return database.PrivacyKeyProfilePhoto, true
 	case *tg.InputPrivacyKeyPhoneNumber:
-		return "phone_number", true
+		return database.PrivacyKeyPhoneNumber, true
 	case *tg.InputPrivacyKeyAddedByPhone:
-		return "added_by_phone", true
+		return database.PrivacyKeyAddedByPhone, true
 	case *tg.InputPrivacyKeyVoiceMessages:
-		return "voice_messages", true
+		return database.PrivacyKeyVoiceMessages, true
 	case *tg.InputPrivacyKeyAbout:
 		return database.PrivacyKeyAbout, true
 	case *tg.InputPrivacyKeyBirthday:
-		return "birthday", true
+		return database.PrivacyKeyBirthday, true
 	case *tg.InputPrivacyKeyStarGiftsAutoSave:
 		return "star_gifts_auto_save", true
 	case *tg.InputPrivacyKeyNoPaidMessages:

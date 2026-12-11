@@ -94,7 +94,7 @@ func registerSendCodeHandler(d *Dispatcher) {
 		if !ok {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
-		if !d.apiAllowed(req.APIID, req.APIHash) {
+		if !d.apiAllowed(ctx, req.APIID, req.APIHash) {
 			return nil, authErr(400, "API_ID_INVALID")
 		}
 		phone := strings.TrimSpace(req.PhoneNumber)

@@ -38,16 +38,20 @@ type Dispatcher struct {
 	apiValid func(int32, string) bool
 	//knownApp checks api_id only, set by main before Start
 	knownApp func(int32) bool
+	//apiStore validates api credentials against the database app list
+	apiStore *database.Store
 	//store backs auth handlers
-	store      *database.Store
-	photos     *photoCache
-	userPhotos *userPhotoCache
-	history    *historyCache
-	dialogs    *dialogsCache
-	pins       *pinCache
-	contacts   *contactsCache
-	privacy    *privacyRulesCache
-	media      *media.Store
+	store         *database.Store
+	photos        *photoCache
+	userPhotos    *userPhotoCache
+	history       *historyCache
+	dialogs       *dialogsCache
+	pins          *pinCache
+	contacts      *contactsCache
+	privacy       *privacyRulesCache
+	media         *media.Store
+	thumbnailer   media.Thumbnailer
+	gifTranscoder media.GIFTranscoder
 	//sessions resolves perm auth keys for auth.bindTempAuthKey
 	sessions *mtp.SessionManager
 	//fix: temp auth_key hex -> perm auth_key hex (PFS binding)
@@ -82,14 +86,17 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		presenceCache:   make(map[int64]presenceEntry),
 	}
 	registerAuthHandlers(d)
+	registerAuthSessionHandlers(d)
 	registerBindTempAuthKeyHandler(d)
 	registerProfileHandler(d)
 	registerFullUserHandler(d)
 	registerSearchHandlers(d)
 	registerContactsHandlers(d)
 	registerMessageHandlers(d)
+	registerSendMediaHandlers(d)
 	registerScheduledHandlers(d)
 	registerPinHandlers(d)
+	registerDeleteMessagesHandler(d)
 	registerSearchMessagesHandler(d)
 	registerStatusHandlers(d)
 	registerTypingHandlers(d)
@@ -107,7 +114,14 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 // SetStore injects the MySQL/Redis store used by auth handlers.
 func (d *Dispatcher) SetStore(st *database.Store) { d.store = st }
 
+// SetAPIAppStore enables database-backed api_id/api_hash validation.
+func (d *Dispatcher) SetAPIAppStore(st *database.Store) { d.apiStore = st }
+
 func (d *Dispatcher) SetMedia(ms *media.Store) { d.media = ms }
+
+func (d *Dispatcher) SetThumbnailer(t media.Thumbnailer) { d.thumbnailer = t }
+
+func (d *Dispatcher) SetGIFTranscoder(t media.GIFTranscoder) { d.gifTranscoder = t }
 
 // SetSessions injects the shared session manager used to resolve perm keys.
 func (d *Dispatcher) SetSessions(m *mtp.SessionManager) { d.sessions = m }
@@ -115,11 +129,11 @@ func (d *Dispatcher) SetSessions(m *mtp.SessionManager) { d.sessions = m }
 // SetPusher installs the gateway hook used to push updates to a user's sessions.
 func (d *Dispatcher) SetPusher(p func(userID int64, obj bin.Object) int) { d.push = p }
 
-func (d *Dispatcher) pushToUser(userID int64, obj bin.Object) {
+func (d *Dispatcher) pushToUser(userID int64, obj bin.Object) int {
 	if d.push == nil {
-		return
+		return 0
 	}
-	d.push(userID, obj)
+	return d.push(userID, obj)
 }
 
 type sessionContextKey struct{}
@@ -143,10 +157,13 @@ func sessionLayer(sess *mtp.Session) layerx.Layer {
 		return defaultLayer
 	}
 	l := layerx.Layer(sess.Layer())
-	if !layerx.Known(l) {
-		return defaultLayer
+	if layerx.Known(l) {
+		return l
 	}
-	return l
+	if l > layerx.Canon {
+		return layerx.Canon
+	}
+	return defaultLayer
 }
 
 func unzipLimited(data []byte) ([]byte, error) {

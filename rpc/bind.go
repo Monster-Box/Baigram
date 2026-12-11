@@ -98,7 +98,8 @@ func (d *Dispatcher) verifyTempAuthKeyBinding(permID, nonce int64, expiresAt int
 }
 
 // firstContainerBody returns the body of the first message in a msg_container.
-func firstContainerBody(body []byte) []byte {	r := mtp.NewTLReader(body)
+func firstContainerBody(body []byte) []byte {
+	r := mtp.NewTLReader(body)
 	if _, err := r.ReadUint32(); err != nil {
 		return nil
 	}

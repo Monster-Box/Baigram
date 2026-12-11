@@ -621,17 +621,24 @@ func Unwrap(body []byte) (uint32, []byte, error) {
 
 //maxgzip
 func UnwrapWithBudget(body []byte, budget *int64) (uint32, []byte, error) {
+	ctor, _, rest, err := UnwrapWithBudgetLayer(body, budget)
+	return ctor, rest, err
+}
+
+//also reports the declared invokeWithLayer layer
+func UnwrapWithBudgetLayer(body []byte, budget *int64) (uint32, int32, []byte, error) {
 	if budget == nil {
 		local := int64(maxGzipExpandedTotal)
 		budget = &local
 	}
+	declared := int32(0)
 	const maxWrapperDepth = 8
 	for depth := 0; ; depth++ {
 		if depth >= maxWrapperDepth {
-			return 0, nil, fmt.Errorf("wrapper nesting too deep (>%d)", maxWrapperDepth)
+			return 0, 0, nil, fmt.Errorf("wrapper nesting too deep (>%d)", maxWrapperDepth)
 		}
 		if len(body) < 4 {
-			return 0, nil, ErrShortBuffer
+			return 0, 0, nil, ErrShortBuffer
 		}
 		ctor := binary.LittleEndian.Uint32(body)
 
@@ -642,23 +649,29 @@ func UnwrapWithBudget(body []byte, budget *int64) (uint32, []byte, error) {
 			r := NewTLReader(body[4:])
 			packed, err := r.ReadBytes()
 			if err != nil {
-				return 0, nil, err
+				return 0, 0, nil, err
 			}
 			unpacked, err := gunzipLimited(packed, *budget)
 			if err != nil {
-				return 0, nil, err
+				return 0, 0, nil, err
 			}
 			*budget -= int64(len(unpacked))
 			body = unpacked
 		case CtorInvokeWithLayer:
-			_, _, next := UnwrapLayer(body)
+			ok, layer, next := UnwrapLayer(body)
+			if !ok {
+				return 0, 0, nil, ErrShortBuffer
+			}
+			if layer > 0 {
+				declared = layer
+			}
 			body = next
 		case CtorInitConnection:
 			body = StripInit(body)
 		case CtorInvokeWithoutUpdates:
 			//invokeWithoutUpdates 内层紧跟 ctor
 			if len(body) < 8 {
-				return 0, nil, ErrShortBuffer
+				return 0, 0, nil, ErrShortBuffer
 			}
 			body = body[4:]
 		case CtorInvokeAfterMsg:
@@ -669,27 +682,27 @@ func UnwrapWithBudget(body []byte, budget *int64) (uint32, []byte, error) {
 		case CtorInvokeWithTakeout:
 			//invokeWithTakeout 跳过 takeout_id
 			if len(body) < 12 {
-				return 0, nil, ErrShortBuffer
+				return 0, 0, nil, ErrShortBuffer
 			}
 			body = body[12:]
 		case CtorInvokeWithMessagesRange:
 			//invokeWithMessagesRange MessageRange 固定 16 字节
 			if len(body) < 16 {
-				return 0, nil, ErrShortBuffer
+				return 0, 0, nil, ErrShortBuffer
 			}
 			body = body[16:]
 		case CtorInvokeWithBusinessConnection:
 			//invokeWithBusinessConnection 跳过 connection_id
 			if len(body) < 8 {
-				return 0, nil, ErrShortBuffer
+				return 0, 0, nil, ErrShortBuffer
 			}
 			r := NewTLReader(body[4:])
 			if _, err := r.ReadString(); err != nil {
-				return 0, nil, err
+				return 0, 0, nil, err
 			}
 			body = r.Bytes()[r.Offset():]
 		default:
-			return ctor, body, nil
+			return ctor, declared, body, nil
 		}
 	}
 }

@@ -51,7 +51,8 @@ func registerTypingHandlers(d *Dispatcher) {
 	}
 
 	if err := d.table.Add(layerx.SymMessagesReadHistory, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		if _, ok := m.Obj().(*tg.MessagesReadHistoryRequest); !ok {
+		req, ok := m.Obj().(*tg.MessagesReadHistoryRequest)
+		if !ok {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
 		viewerID, err := requireUser(ctx)
@@ -62,11 +63,66 @@ func registerTypingHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		pts, _, _, err := st.GetUserState(ctx, viewerID)
+		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
 		if err != nil {
 			return nil, err
 		}
-		return &tg.MessagesAffectedMessages{Pts: pts, PtsCount: 0}, nil
+		maxID := int64(req.MaxID)
+		if maxID == 0 {
+			maxID, err = st.MaxVisibleMessageID(ctx, viewerID, peer.ID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if maxID <= 0 {
+			pts, _, _, _ := st.GetUserState(ctx, viewerID)
+			return &tg.MessagesAffectedMessages{Pts: pts, PtsCount: 0}, nil
+		}
+		now := int(time.Now().Unix())
+		ownerPts, peerPts, err := st.MarkReadTx(ctx, viewerID, peer.ID, maxID, now)
+		if err != nil {
+			return nil, err
+		}
+		unread, err := st.UnreadCount(ctx, viewerID, peer.ID, maxID)
+		if err != nil {
+			return nil, err
+		}
+		d.pushToUser(viewerID, &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateReadHistoryInbox{
+					Peer:             &tg.PeerUser{UserID: peer.ID},
+					MaxID:            int(maxID),
+					StillUnreadCount: unread,
+					Pts:              ownerPts,
+					PtsCount:         1,
+				},
+			},
+			Users: []tg.UserClass{},
+			Chats: []tg.ChatClass{},
+			Date:  now,
+			Seq:   0,
+		})
+		if peer.ID != viewerID {
+			d.pushToUser(peer.ID, &tg.Updates{
+				Updates: []tg.UpdateClass{
+					&tg.UpdateReadHistoryOutbox{
+						Peer:     &tg.PeerUser{UserID: viewerID},
+						MaxID:    int(maxID),
+						Pts:      peerPts,
+						PtsCount: 1,
+					},
+				},
+				Users: []tg.UserClass{},
+				Chats: []tg.ChatClass{},
+				Date:  now,
+				Seq:   0,
+			})
+		}
+		d.history.invalidate(viewerID, peer.ID)
+		d.history.invalidate(peer.ID, viewerID)
+		d.dialogs.invalidate(viewerID)
+		d.dialogs.invalidate(peer.ID)
+		return &tg.MessagesAffectedMessages{Pts: ownerPts, PtsCount: 1}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register readHistory", "err", err)
 	}

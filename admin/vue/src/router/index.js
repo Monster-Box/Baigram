@@ -5,6 +5,7 @@ import { account, can, loadAccount } from '../permissions'
 import Login from '../views/Login.vue'
 import Home from '../views/Home.vue'
 import Admins from '../views/Admins.vue'
+import Applications from '../views/Applications.vue'
 
 const routes = [
   { path: '/', redirect: '/home' },
@@ -25,6 +26,12 @@ const routes = [
     name: 'admins',
     component: Admins,
     meta: { title: '后台账号', permission: 'admins' },
+  },
+  {
+    path: '/apps',
+    name: 'apps',
+    component: Applications,
+    meta: { title: '应用凭据', permission: 'apps' },
   },
   { path: '/:pathMatch(.*)*', redirect: '/home' },
 ]

@@ -618,3 +618,23 @@ func TestRegisterStoredAuthKey(t *testing.T) {
 		t.Fatal("mismatched auth_key_id must be rejected")
 	}
 }
+
+func TestUnwrapReportsDeclaredLayer(t *testing.T) {
+	query := []byte{0x01, 0x02, 0x03, 0x04}
+	body := make([]byte, 12)
+	binary.LittleEndian.PutUint32(body[0:], CtorInvokeWithLayer)
+	binary.LittleEndian.PutUint32(body[4:], 233)
+	copy(body[8:], query)
+
+	ctor, layer, out, err := UnwrapWithBudgetLayer(body, nil)
+	if err != nil {
+		t.Fatalf("unwrap: %v", err)
+	}
+	if ctor != 0x04030201 || layer != 233 || !bytes.Equal(out, query) {
+		t.Fatalf("ctor=%#x layer=%d out=%x", ctor, layer, out)
+	}
+
+	if _, layer, _, err := UnwrapWithBudgetLayer(query, nil); err != nil || layer != 0 {
+		t.Fatalf("plain body layer=%d err=%v", layer, err)
+	}
+}

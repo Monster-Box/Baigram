@@ -3,6 +3,7 @@ package rpc
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/gotd/td/tg"
 
 	"github.com/Monster-Box/Baigram/database"
+	"github.com/Monster-Box/Baigram/media"
 )
 
 const maxPartBytes = 1 << 20
@@ -38,6 +40,12 @@ func registerUploadHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.checkUploadInflight(ctx, st, userID, req.FileID, req.FilePart, len(req.Bytes)); err != nil {
+			return nil, err
+		}
+		if err := d.checkUploadFileSize(ctx, st, userID, req.FileID, len(req.Bytes)); err != nil {
+			return nil, err
+		}
 		if err := st.SaveUploadPart(ctx, userID, req.FileID, 0); err != nil {
 			if errors.Is(err, database.ErrUploadDone) {
 				return nil, authErr(400, "FILE_ID_INVALID")
@@ -49,8 +57,16 @@ func registerUploadHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		if err := ms.SavePart(userID, req.FileID, req.FilePart, req.Bytes); err != nil {
+			if errors.Is(err, media.ErrStorageFull) {
+				return nil, authErr(500, "INTERNAL")
+			}
 			return nil, err
 		}
+		sum := sha256.Sum256(req.Bytes)
+		if err := st.SaveUploadPartIndex(ctx, userID, req.FileID, req.FilePart, len(req.Bytes), sum[:]); err != nil {
+			return nil, err
+		}
+		mediaStats.uploadBytes.Add(int64(len(req.Bytes)))
 		return &tg.BoolTrue{}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register saveFilePart", "err", err)
@@ -81,6 +97,12 @@ func registerUploadHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.checkUploadInflight(ctx, st, userID, req.FileID, req.FilePart, len(req.Bytes)); err != nil {
+			return nil, err
+		}
+		if err := d.checkUploadFileSize(ctx, st, userID, req.FileID, len(req.Bytes)); err != nil {
+			return nil, err
+		}
 		if err := st.SaveUploadPart(ctx, userID, req.FileID, req.FileTotalParts); err != nil {
 			if errors.Is(err, database.ErrUploadDone) {
 				return nil, authErr(400, "FILE_ID_INVALID")
@@ -92,8 +114,16 @@ func registerUploadHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		if err := ms.SavePart(userID, req.FileID, req.FilePart, req.Bytes); err != nil {
+			if errors.Is(err, media.ErrStorageFull) {
+				return nil, authErr(500, "INTERNAL")
+			}
 			return nil, err
 		}
+		sum := sha256.Sum256(req.Bytes)
+		if err := st.SaveUploadPartIndex(ctx, userID, req.FileID, req.FilePart, len(req.Bytes), sum[:]); err != nil {
+			return nil, err
+		}
+		mediaStats.uploadBytes.Add(int64(len(req.Bytes)))
 		return &tg.BoolTrue{}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register saveBigFilePart", "err", err)
@@ -118,9 +148,15 @@ func registerUploadHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		limit := req.Limit
+		if limit > maxPartBytes {
+			limit = maxPartBytes
+		}
 		var photo *database.Photo
 		var sizeType string
 		switch loc := req.Location.(type) {
+		case *tg.InputDocumentFileLocation:
+			return d.serveDocumentFile(ctx, st, caller, loc, req.Offset, limit)
 		case *tg.InputPhotoFileLocation:
 			p, err := d.photos.get(ctx, st, loc.ID)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -132,19 +168,20 @@ func registerUploadHandlers(d *Dispatcher) {
 			if p.AccessHash != loc.AccessHash {
 				return nil, authErr(400, "FILE_ID_INVALID")
 			}
-			if len(loc.FileReference) > 0 && !bytes.Equal(loc.FileReference, p.FileReference) {
-				return nil, authErr(400, "FILE_REFERENCE_INVALID")
+			if err := checkFileReference(p.FileReference, loc.FileReference); err != nil {
+				return nil, err
 			}
 			photo = p
 			sizeType = loc.ThumbSize
 			if sizeType == "" {
 				sizeType = "c"
 			}
-			showPhoto, err := d.canViewProfilePhoto(ctx, st, p.OwnerID, caller)
+			showPhoto, err := d.canViewPhoto(ctx, st, caller, p)
 			if err != nil {
 				return nil, err
 			}
 			if !showPhoto {
+				mediaStats.downloadsDenied.Add(1)
 				return nil, authErr(400, "FILE_ID_INVALID")
 			}
 		case *tg.InputPeerPhotoFileLocation:
@@ -157,6 +194,7 @@ func registerUploadHandlers(d *Dispatcher) {
 				return nil, err
 			}
 			if !showPhoto {
+				mediaStats.downloadsDenied.Add(1)
 				return nil, authErr(400, "FILE_ID_INVALID")
 			}
 			current, err := d.userPhotos.get(ctx, st, peer.ID)
@@ -183,10 +221,6 @@ func registerUploadHandlers(d *Dispatcher) {
 			}
 		default:
 			return nil, authErr(400, "LOCATION_INVALID")
-		}
-		limit := req.Limit
-		if limit > maxPartBytes {
-			limit = maxPartBytes
 		}
 		ms, err := d.mediaStore()
 		if err != nil {
@@ -226,21 +260,21 @@ func resolvePeerUser(ctx context.Context, st *database.Store, v tg.InputPeerClas
 		id = self
 	case *tg.InputPeerUser:
 		if p.UserID <= 0 {
-			return nil, authErr(400, "LOCATION_INVALID")
+			return nil, authErr(400, "PEER_ID_INVALID")//改rpc错误
 		}
 		id, access = p.UserID, p.AccessHash
 	default:
-		return nil, authErr(400, "LOCATION_INVALID")
+		return nil, authErr(400, "PEER_ID_INVALID")//改rpc错误
 	}
 	u, err := st.GetUserByID(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, authErr(400, "LOCATION_INVALID")
+		return nil, authErr(400, "PEER_ID_INVALID")//改rpc错误
 	}
 	if err != nil {
 		return nil, err
 	}
 	if id != self && (access == 0 || u.AccessHash == 0 || u.AccessHash != access) {
-		return nil, authErr(400, "LOCATION_INVALID")
+		return nil, authErr(400, "PEER_ID_INVALID")//改rpc错误
 	}
 	return u, nil
 }

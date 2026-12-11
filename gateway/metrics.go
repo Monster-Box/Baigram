@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"sync/atomic"
 )
@@ -27,6 +28,7 @@ type Metrics struct {
 	DecodeErrors      atomic.Uint64
 	HTTPRequests      atomic.Uint64
 	HTTPErrors        atomic.Uint64
+	Extra             func(io.Writer)
 }
 
 func NewMetrics() *Metrics { return &Metrics{} }
@@ -60,5 +62,8 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, line := range lines {
 		_, _ = fmt.Fprintf(w, "%s %d\n", line.name, line.value)
+	}
+	if m.Extra != nil {
+		m.Extra(w)
 	}
 }

@@ -191,7 +191,7 @@ func (stubCodec) Encode(p []byte) ([]byte, error)              { return p, nil }
 func (stubCodec) Protocol() string                             { return "stub" }
 
 func TestOutboundQueueFull(t *testing.T) {
-	c := createConnectionState(context.Background(),1, stubWire{}, 1)
+	c := createConnectionState(context.Background(), 1, stubWire{}, 1)
 	c.setCodec(stubCodec{})
 	defer c.Close()
 

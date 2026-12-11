@@ -50,14 +50,14 @@ func testModeEnabled() bool { //test mode deal
 // tg.Config from scratch
 func buildConfig() *tg.Config {
 	configMu.RLock()
-	ip, port, testMode, mePrefix := configDCIP, configDCPort, configTestMode, configMePrefix
+	ip, port, mePrefix := configDCIP, configDCPort, configMePrefix
 	configMu.RUnlock()
 
 	now := time.Now()
 	c := &tg.Config{
 		Date:      int(now.Unix()),
 		Expires:   int(now.Add(24 * time.Hour).Unix()),
-		TestMode:  testMode,
+		TestMode:  false,
 		ThisDC:    serverDC,
 		DCOptions: []tg.DCOption{{ID: serverDC, IPAddress: ip, Port: port, Static: true}},
 		//DCTxtDomainName left empty
@@ -93,6 +93,7 @@ func buildConfig() *tg.Config {
 	c.SetGifSearchUsername("gif")
 	c.SetVenueSearchUsername("foursquare")
 	c.SetImgSearchUsername("bing")
+	c.SetReactionsDefault(&tg.ReactionEmoji{Emoticon: "👍"})
 	return c
 }
 

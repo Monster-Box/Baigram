@@ -268,21 +268,29 @@ func registerPinHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		messages := make([]tg.MessageClass, 0, len(msgs))
+		byID := make(map[int64]*database.Message, len(msgs))
+		for i := range msgs {
+			byID[msgs[i].ID] = &msgs[i]
+		}
+		messages := make([]tg.MessageClass, 0, len(ids))
 		seen := map[int64]bool{viewerID: true}
 		users := make([]tg.UserClass, 0, 2)
 		if me, err := st.GetUserByID(ctx, viewerID); err == nil {
 			users = append(users, d.userTLFor(ctx, st, me, viewerID))
 		}
-		for i := range msgs {
-			msg := &msgs[i]
+		for _, id := range ids {
+			msg := byID[id]
+			if msg == nil {
+				messages = append(messages, &tg.MessageEmpty{ID: int(id)})
+				continue
+			}
 			messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
-			for _, id := range []int64{msg.FromID, msg.ToID} {
-				if seen[id] {
+			for _, uid := range []int64{msg.FromID, msg.ToID} {
+				if seen[uid] {
 					continue
 				}
-				seen[id] = true
-				if u, err := st.GetUserByID(ctx, id); err == nil {
+				seen[uid] = true
+				if u, err := st.GetUserByID(ctx, uid); err == nil {
 					users = append(users, d.userTLFor(ctx, st, u, viewerID))
 				}
 			}

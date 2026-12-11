@@ -32,9 +32,15 @@ func (d *Dispatcher) bindTempKey(ctx context.Context, tmpHex, permHex string, ex
 	if len(d.tempKeyBindings) >= maxTempBindings {
 		d.pruneTempBindingsLocked(now)
 		if len(d.tempKeyBindings) >= maxTempBindings {
-			for k := range d.tempKeyBindings {
-				delete(d.tempKeyBindings, k)
-				break
+			var oldestKey string
+			var oldestExpiry time.Time
+			for k, b := range d.tempKeyBindings {
+				if oldestKey == "" || b.expires.Before(oldestExpiry) {
+					oldestKey, oldestExpiry = k, b.expires
+				}
+			}
+			if oldestKey != "" {
+				delete(d.tempKeyBindings, oldestKey)
 			}
 		}
 	}
@@ -68,6 +74,14 @@ func (d *Dispatcher) pruneTempBindingsLocked(now time.Time) {
 			delete(d.tempKeyBindings, k)
 		}
 	}
+}
+
+func (d *Dispatcher) forgetTempBindings(hexes ...string) {
+	d.tempMu.Lock()
+	for _, h := range hexes {
+		delete(d.tempKeyBindings, h)
+	}
+	d.tempMu.Unlock()
 }
 
 func (d *Dispatcher) LoadTempBindings(ctx context.Context) {

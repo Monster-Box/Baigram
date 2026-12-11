@@ -308,11 +308,11 @@ func (s *Store) DeletePhotos(ctx context.Context, ownerID int64, refs []PhotoRef
 func (s *Store) ListPhotos(ctx context.Context, ownerID int64, offset int, maxID int64, limit int) ([]Photo, int, error) {
 	var total int
 	if err := s.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM photos WHERE owner_id=? AND deleted_at IS NULL`, ownerID).Scan(&total); err != nil {
+		`SELECT COUNT(*) FROM photos WHERE owner_id=? AND deleted_at IS NULL AND file_id <> 0`, ownerID).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	q := `SELECT id, owner_id, file_id, access_hash, file_reference, date, dc_id, width, height, size, sizes, thumb
-		FROM photos WHERE owner_id=? AND deleted_at IS NULL`
+		FROM photos WHERE owner_id=? AND deleted_at IS NULL AND file_id <> 0`
 	args := []any{ownerID}
 	if maxID > 0 {
 		q += ` AND id < ?`

@@ -1,0 +1,82 @@
+package rpc
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
+)
+
+func (d *Dispatcher) editRegularMessage(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, req *tg.MessagesEditMessageRequest, text string, setText bool, now int) (layerx.Out, error) {
+	existing, err := st.GetMessageInConv(ctx, viewerID, peer.ID, int64(req.ID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, authErr(400, "MESSAGE_ID_INVALID")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if existing.FromID != viewerID {
+		return nil, authErr(403, "MESSAGE_AUTHOR_REQUIRED")
+	}
+	entities, err := encodeMessageEntities(req.Entities)
+	if err != nil {
+		return nil, authErr(400, "BAD_REQUEST")
+	}
+	msg, editorPts, peerPts, err := st.EditMessage(ctx, int64(req.ID), viewerID, text, setText, req.InvertMedia, entities, now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, authErr(400, "MESSAGE_ID_INVALID")
+	}
+	if errors.Is(err, database.ErrMessageNotOwned) {
+		return nil, authErr(403, "MESSAGE_AUTHOR_REQUIRED")
+	}
+	if err != nil {
+		return nil, err
+	}
+	d.history.invalidate(viewerID, peer.ID)
+	d.history.invalidate(peer.ID, viewerID)
+	d.dialogs.invalidate(viewerID)
+	d.dialogs.invalidate(peer.ID)
+
+	me, err := st.GetUserByID(ctx, viewerID)
+	if err != nil {
+		return nil, err
+	}
+	aliases := d.contactAliasMap(ctx, st, viewerID)
+	users := []tg.UserClass{
+		d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
+		d.userTLFor(ctx, st, me, viewerID),
+	}
+	editorUpdates := &tg.Updates{
+		Updates: []tg.UpdateClass{&tg.UpdateEditMessage{
+			Message:  d.messageTL(ctx, st, msg, viewerID),
+			Pts:      editorPts,
+			PtsCount: 0,
+		}},
+		Users: users,
+		Chats: []tg.ChatClass{},
+		Date:  now,
+	}
+	if peer.ID != viewerID && peerPts > 0 {
+		peerAliases := d.contactAliasMap(ctx, st, peer.ID)
+		peerUpdates := &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateEditMessage{
+				Message:  d.messageTL(ctx, st, msg, peer.ID),
+				Pts:      peerPts,
+				PtsCount: 0,
+			}},
+			Users: []tg.UserClass{
+				d.userTLFor(ctx, st, contactDisplay(me, peerAliases), peer.ID),
+				d.userTLFor(ctx, st, peer, peer.ID),
+			},
+			Chats: []tg.ChatClass{},
+			Date:  now,
+		}
+		d.pushToUser(peer.ID, peerUpdates)
+	}
+	d.pushToUser(viewerID, editorUpdates)
+	return editorUpdates, nil
+}

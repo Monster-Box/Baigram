@@ -3,7 +3,9 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -97,4 +99,160 @@ func (s *Store) LoadAuthKeys(ctx context.Context) (map[string][]byte, error) {
 		out[id] = key
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) DeleteAuthKey(ctx context.Context, authKeyIDHex string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM temp_key_bindings WHERE temp_auth_key_id=? OR perm_auth_key_id=?`,
+		authKeyIDHex, authKeyIDHex); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_keys WHERE auth_key_id=?`, authKeyIDHex); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) DeleteUserAuthKeys(ctx context.Context, userID int64) (int64, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM temp_key_bindings WHERE perm_auth_key_id IN (SELECT auth_key_id FROM auth_keys WHERE user_id=?)`,
+		userID); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM auth_keys WHERE user_id=?`, userID)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return affected, nil
+}
+
+// LookupTempBinding resolves a temp key to its perm key from the durable table.
+func (s *Store) LookupTempBinding(ctx context.Context, tempHex string) (string, bool, error) {
+	var perm string
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT perm_auth_key_id FROM temp_key_bindings WHERE temp_auth_key_id=?`, tempHex).Scan(&perm)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return perm, true, nil
+}
+
+//removes perm key
+func (s *Store) DeleteAuthKeyTree(ctx context.Context, permHex string) ([]string, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx,
+		`SELECT temp_auth_key_id FROM temp_key_bindings WHERE perm_auth_key_id=?`, permHex)
+	if err != nil {
+		return nil, err
+	}
+	var temps []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		temps = append(temps, t)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	ids := append([]string{permHex}, temps...)
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM auth_keys WHERE auth_key_id IN (`+placeholders(len(ids))+`)`, args...); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM temp_key_bindings WHERE perm_auth_key_id=?`, permHex); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return temps, nil
+}
+
+//terminates every key of a user except the ones to keep
+func (s *Store) DeleteUserAuthKeysExcept(ctx context.Context, userID int64, keep []string) ([]string, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT auth_key_id FROM auth_keys WHERE user_id=?`, userID)
+	if err != nil {
+		return nil, err
+	}
+	keepSet := make(map[string]struct{}, len(keep))
+	for _, k := range keep {
+		keepSet[strings.ToLower(k)] = struct{}{}
+	}
+	var del []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if _, ok := keepSet[strings.ToLower(id)]; !ok {
+			del = append(del, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(del) == 0 {
+		return nil, tx.Commit()
+	}
+	args := make([]any, len(del))
+	for i, id := range del {
+		args[i] = id
+	}
+	ph := placeholders(len(del))
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM temp_key_bindings WHERE perm_auth_key_id IN (`+ph+`) OR temp_auth_key_id IN (`+ph+`)`,
+		append(append([]any{}, args...), args...)...); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM auth_keys WHERE auth_key_id IN (`+ph+`)`, args...); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return del, nil
 }

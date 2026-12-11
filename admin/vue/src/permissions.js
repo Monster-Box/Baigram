@@ -11,6 +11,12 @@ export const navigation = [
     icon: 'Setting',
     permission: 'admins',
   },
+  {
+    path: '/apps',
+    title: '应用凭据',
+    icon: 'Key',
+    permission: 'apps',
+  },
 ]
 
 export function can(module, write = false) {

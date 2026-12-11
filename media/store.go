@@ -37,6 +37,8 @@ type Config struct {
 type Store struct {
 	partsDir string
 	blobs    Storage
+	backendName string
+	guard       SpaceGuard
 	sem      chan struct{}
 }
 
@@ -83,12 +85,15 @@ func New(cfg Config) (*Store, error) {
 	if workers > 16 {
 		workers = 16
 	}
-	return &Store{partsDir: cfg.UploadDir, blobs: backend, sem: make(chan struct{}, workers)}, nil
+	return &Store{partsDir: cfg.UploadDir, blobs: backend, backendName: cfg.Driver, sem: make(chan struct{}, workers)}, nil
 }
 
 func (s *Store) SavePart(ownerID, clientID int64, part int, data []byte) error {
 	if part < 0 || part >= maxParts {
 		return ErrParts
+	}
+	if err := s.checkSpace(int64(len(data))); err != nil {
+		return err
 	}
 	dir := s.partDir(ownerID, clientID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -149,6 +154,9 @@ func PhotoKey(photoID int64, sizeType string) string {
 func (s *Store) WritePhoto(ctx context.Context, photoID int64, data []byte) ([]Size, []byte, error) {
 	if photoID == 0 || len(data) == 0 {
 		return nil, nil, ErrPhoto
+	}
+	if err := s.checkSpace(int64(len(data))); err != nil {
+		return nil, nil, err
 	}
 	if err := s.acquire(ctx); err != nil {
 		return nil, nil, err

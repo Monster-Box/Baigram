@@ -23,6 +23,7 @@ const (
 	maxMessageNestingDepth     = 4
 	maxPqRequestsPerHandshake  = 8
 	maxDhRequestsPerHandshake  = 4
+	maxHandshakesPerConnection = 5
 	maxHandshakeDuration       = 30 * time.Second
 	maxMessageStateIdentifiers = 1024
 
@@ -44,6 +45,7 @@ const (
 var (
 	errHandshakeExpired      = errors.New("gateway: handshake too slow")
 	errHandshakeExceeded     = errors.New("gateway: handshake request flood")
+	errPlaintextAfterSession = errors.New("gateway: plaintext frame after handshake")
 	errMessageNestingTooDeep = errors.New("gateway: dispatch nesting too deep")
 	errMessageBudgetExceeded = errors.New("gateway: frame message budget exceeded")
 	errAuthKeyNotFound       = errors.New("gateway: auth key not found")
@@ -141,6 +143,9 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 	if len(body) < 4 {
 		return errors.New("gateway: plaintext body too short")
 	}
+	if d.binding != nil && d.binding.Session(c.ID()) != nil {
+		return errPlaintextAfterSession
+	}
 	ctor := binary.LittleEndian.Uint32(body)
 	if err := handshakeAlive(c); err != nil {
 		return err
@@ -150,6 +155,9 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 
 	switch ctor {
 	case mt.ReqPqMultiRequestTypeID, mt.ReqPqRequestTypeID:
+		if c.hsDone.Load() >= maxHandshakesPerConnection {
+			return errHandshakeExceeded
+		}
 		if c.hsPQ.Add(1) > maxPqRequestsPerHandshake {
 			return errHandshakeExceeded
 		}
@@ -241,6 +249,7 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		}
 		d.binding.Bind(c.ID(), sess)
 		d.handshake.End(c.ID())
+		c.hsDone.Add(1)
 		c.hsStart.Store(0)
 		c.hsPQ.Store(0)
 		c.hsDH.Store(0)
@@ -345,9 +354,12 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 	// strip gzip / invokeWithLayer / initConnection for every frame, not just gzip
 	// one shared budget for the whole frame, including every container inner
 	budget := int64(maxDecompressedBytesPerFrame)
-	ctor, body, err := mtp.UnwrapWithBudget(env.Body, &budget)
+	ctor, declaredLayer, body, err := mtp.UnwrapWithBudgetLayer(env.Body, &budget)
 	if err != nil {
 		return err
+	}
+	if declaredLayer > 0 && sess != nil {
+		sess.SetLayer(declaredLayer)
 	}
 	if code := checkIncomingMessageShape(time.Now(), env.MsgID, env.SeqNo, ctor); code != 0 {
 		return d.queueBadMessageNotice(c, sess, env, code)
@@ -563,7 +575,11 @@ func (d *v1Dispatch) pushToUser(userID int64, obj bin.Object) int {
 		}
 		layer := layerx.Layer(sess.Layer())
 		if !layerx.Known(layer) {
-			layer = layerx.L228
+			if layer > layerx.Canon {
+				layer = layerx.Canon
+			} else {
+				layer = layerx.L228
+			}
 		}
 		body, ok := encoded[layer]
 		if !ok {

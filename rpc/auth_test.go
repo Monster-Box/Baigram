@@ -61,6 +61,7 @@ func TestAuthCodeFlow(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&logs, nil))
 	d := NewDispatcher(log)
 	d.SetStore(st)
+	d.SetAPIValidator(nil, func(int32, string) bool { return true })
 	SetConfigOverride("127.0.0.1", 9442, true)
 
 	phone := fmt.Sprintf("+86139%08d", time.Now().UnixNano()%100000000)
@@ -123,7 +124,7 @@ func TestAuthCodeFlow(t *testing.T) {
 	}
 }
 
-//fix: desktop sends a normalized phone on signIn/signUp, hash must stay the identity
+// fix: desktop sends a normalized phone on signIn/signUp, hash must stay the identity
 func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 	st, err := database.Open(database.Config{
 		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
@@ -138,6 +139,7 @@ func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 	var logs bytes.Buffer
 	d := NewDispatcher(slog.New(slog.NewTextHandler(&logs, nil)))
 	d.SetStore(st)
+	d.SetAPIValidator(nil, func(int32, string) bool { return true })
 	SetConfigOverride("127.0.0.1", 9442, true)
 	ctx := context.Background()
 

@@ -93,8 +93,12 @@ func (s *Store) SearchUsers(ctx context.Context, q string, excludeID int64, limi
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, created_at
 		 FROM users
-		 WHERE id<>? AND (username LIKE ? OR first_name LIKE ? OR last_name LIKE ?)
-		 ORDER BY id LIMIT ?`, excludeID, like, like, like, limit)
+		 WHERE id<>? AND (
+		   username = ?
+		   OR (id IN (SELECT contact_id FROM user_contacts WHERE owner_id=?)
+		       AND (first_name LIKE ? OR last_name LIKE ?))
+		 )
+		 ORDER BY id LIMIT ?`, excludeID, q, excludeID, like, like, limit)
 	if err != nil {
 		return nil, err
 	}

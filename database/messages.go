@@ -1,6 +1,7 @@
 package database
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -21,6 +22,12 @@ type Message struct {
 	RandomID      int64
 	ServiceAction int
 	ReplyToID     int64
+	MediaKind     string
+	MediaID       int64
+	MediaFlags    int
+	GroupedID     int64
+	Entities      []byte
+	EditDate      int
 }
 
 type SendMessageRequest struct {
@@ -31,6 +38,11 @@ type SendMessageRequest struct {
 	Silent    bool
 	ReplyToID int64
 	RandomID  int64
+	MediaKind  string
+	MediaID    int64
+	MediaFlags int
+	GroupedID  int64
+	Entities   []byte
 }
 
 func (s *Store) SendMessage(ctx context.Context, fromID, toID int64, text string, date int) (*Message, error) {
@@ -39,21 +51,26 @@ func (s *Store) SendMessage(ctx context.Context, fromID, toID int64, text string
 }
 
 func (s *Store) SendMessageEx(ctx context.Context, req SendMessageRequest) (*Message, bool, error) {
+	msg, dup, _, _, err := s.SendMessageExPts(ctx, req)
+	return msg, dup, err
+}
+
+func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*Message, bool, int, int, error) {
 	if req.RandomID != 0 {
 		existing, ok, err := s.messageByRandomID(ctx, req.FromID, req.RandomID)
 		if err != nil {
-			return nil, false, err
+			return nil, false, 0, 0, err//pts may be must 0
 		}
 		if ok {
 			if !sameSendRequest(existing, req) {
-				return nil, false, ErrRandomIDDuplicate
+				return nil, false, 0, 0, ErrRandomIDDuplicate
 			}
-			return existing, true, nil
+			return existing, true, 0, 0, nil
 		}
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, 0, err
 	}
 	defer tx.Rollback()
 
@@ -62,61 +79,73 @@ func (s *Store) SendMessageEx(ctx context.Context, req SendMessageRequest) (*Mes
 		randomArg = req.RandomID
 	}
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO messages (from_id, to_id, text, date, silent, reply_to_id, random_id) VALUES (?,?,?,?,?,?,?)`,
-		req.FromID, req.ToID, req.Text, req.Date, req.Silent, req.ReplyToID, randomArg)
+		`INSERT INTO messages (from_id, to_id, text, date, silent, reply_to_id, random_id, media_kind, media_id, media_flags, grouped_id, entities)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		req.FromID, req.ToID, req.Text, req.Date, req.Silent, req.ReplyToID, randomArg,
+		req.MediaKind, req.MediaID, req.MediaFlags, req.GroupedID, req.Entities)
 	if err != nil {
 		_ = tx.Rollback()
 		var me *mysql.MySQLError
 		if errors.As(err, &me) && me.Number == 1062 && req.RandomID != 0 {
 			existing, ok, qerr := s.messageByRandomID(ctx, req.FromID, req.RandomID)
 			if qerr != nil {
-				return nil, false, qerr
+				return nil, false, 0, 0, qerr
 			}
 			if ok {
 				if !sameSendRequest(existing, req) {
-					return nil, false, ErrRandomIDDuplicate
+					return nil, false, 0, 0, ErrRandomIDDuplicate
 				}
-				return existing, true, nil
+				return existing, true, 0, 0, nil
 			}
 		}
-		return nil, false, err
+		return nil, false, 0, 0, err
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, 0, err
 	}
-	users := []int64{req.FromID}
+	senderPts, err := nextPtsTx(ctx, tx, req.FromID, req.Date)
+	if err != nil {
+		return nil, false, 0, 0, err
+	}
+	if err := appendUpdateTx(ctx, tx, req.FromID, senderPts, req.Date, UpdateKindNewMessage, id, req.ToID); err != nil {
+		return nil, false, 0, 0, err
+	}
+	peerPts := 0
 	if req.ToID != req.FromID {
-		users = append(users, req.ToID)
-	}
-	for _, uid := range users {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO user_state (user_id, pts, seq, date) VALUES (?,?,1,?)
-			 ON DUPLICATE KEY UPDATE pts=GREATEST(pts,VALUES(pts)), seq=seq+1, date=VALUES(date)`,
-			uid, id, req.Date); err != nil {
-			return nil, false, err
+		peerPts, err = nextPtsTx(ctx, tx, req.ToID, req.Date)
+		if err != nil {
+			return nil, false, 0, 0, err
+		}
+		if err := appendUpdateTx(ctx, tx, req.ToID, peerPts, req.Date, UpdateKindNewMessage, id, req.FromID); err != nil {
+			return nil, false, 0, 0, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, false, err
+		return nil, false, 0, 0, err
 	}
 	return &Message{
 		ID: id, FromID: req.FromID, ToID: req.ToID, Text: req.Text,
 		Date: req.Date, Silent: req.Silent, RandomID: req.RandomID, ReplyToID: req.ReplyToID,
-	}, false, nil
+		MediaKind: req.MediaKind, MediaID: req.MediaID, MediaFlags: req.MediaFlags, GroupedID: req.GroupedID,
+		Entities: req.Entities,
+	}, false, senderPts, peerPts, nil
 }
 
 func sameSendRequest(m *Message, req SendMessageRequest) bool {
-	return m.ToID == req.ToID && m.Text == req.Text && m.Silent == req.Silent && m.ReplyToID == req.ReplyToID
+	return m.ToID == req.ToID && m.Text == req.Text && m.Silent == req.Silent &&
+		m.ReplyToID == req.ReplyToID && m.MediaKind == req.MediaKind &&
+		m.MediaID == req.MediaID && m.MediaFlags == req.MediaFlags && m.GroupedID == req.GroupedID &&
+		bytes.Equal(m.Entities, req.Entities)
 }
 
 func (s *Store) messageByRandomID(ctx context.Context, fromID, randomID int64) (*Message, bool, error) {
 	row := s.DB.QueryRowContext(ctx,
-		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id
+		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id, media_kind, media_id, media_flags, grouped_id, entities, edit_date
 		 FROM messages WHERE from_id=? AND random_id=? LIMIT 1`, fromID, randomID)
 	var m Message
 	var rid sql.NullInt64
-	if err := row.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid); err != nil {
+	if err := row.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid, &m.MediaKind, &m.MediaID, &m.MediaFlags, &m.GroupedID, &m.Entities, &m.EditDate); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, false, nil
 		}
@@ -140,7 +169,7 @@ func (s *Store) GetUserState(ctx context.Context, userID int64) (pts, seq, date 
 
 func (s *Store) MessagesSince(ctx context.Context, userID, pts int64, limit int) ([]Message, error) {
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
+		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id, media_kind, media_id, media_flags, grouped_id, entities, edit_date FROM messages
 		 WHERE (from_id=? OR to_id=?) AND id > ? ORDER BY id LIMIT ?`,
 		userID, userID, pts, limit)
 	if err != nil {
@@ -151,20 +180,7 @@ func (s *Store) MessagesSince(ctx context.Context, userID, pts int64, limit int)
 }
 
 func (s *Store) GetDialogs(ctx context.Context, userID int64, limit int) ([]Message, error) {
-	rows, err := s.DB.QueryContext(ctx,
-		`SELECT m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.reply_to_id, m.silent, m.random_id
-		 FROM messages m
-		 JOIN (
-		   SELECT CASE WHEN from_id=? THEN to_id ELSE from_id END AS peer, MAX(id) AS mid
-		   FROM messages WHERE from_id=? OR to_id=? GROUP BY peer
-		 ) t ON m.id=t.mid
-		 ORDER BY m.id DESC LIMIT ?`,
-		userID, userID, userID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanMessages(rows)
+	return s.GetDialogsPage(ctx, userID, 0, 0, limit)
 }
 
 func (s *Store) GetHistoryPage(ctx context.Context, userID, peerID int64, offsetID, addOffset, maxID, limit int) ([]Message, error) {
@@ -210,14 +226,14 @@ func (s *Store) historyBackward(ctx context.Context, userID, peerID int64, offse
 	if maxID > 0 && (upper == 0 || maxID < upper) {
 		upper = maxID
 	}
-	q := `SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
-		WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))`
-	args := []any{userID, peerID, peerID, userID}
+	q := `SELECT ` + messageCols + ` FROM messages m
+		WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter
+	args := []any{userID, peerID, peerID, userID, userID}
 	if upper > 0 {
-		q += ` AND id < ?`
+		q += ` AND m.id < ?`
 		args = append(args, upper)
 	}
-	q += ` ORDER BY id DESC LIMIT ? OFFSET ?`
+	q += ` ORDER BY m.id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, skip)
 	rows, err := s.DB.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -228,18 +244,18 @@ func (s *Store) historyBackward(ctx context.Context, userID, peerID int64, offse
 }
 
 func (s *Store) historyForward(ctx context.Context, userID, peerID int64, offsetID, count int, inclusive bool) ([]Message, error) {
-	q := `SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
-		WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))`
-	args := []any{userID, peerID, peerID, userID}
+	q := `SELECT ` + messageCols + ` FROM messages m
+		WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter
+	args := []any{userID, peerID, peerID, userID, userID}
 	if offsetID > 0 {
 		if inclusive {
-			q += ` AND id >= ?`
+			q += ` AND m.id >= ?`
 		} else {
-			q += ` AND id > ?`
+			q += ` AND m.id > ?`
 		}
 		args = append(args, offsetID)
 	}
-	q += ` ORDER BY id ASC LIMIT ?`
+	q += ` ORDER BY m.id ASC LIMIT ?`
 	args = append(args, count)
 	rows, err := s.DB.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -254,7 +270,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	for rows.Next() {
 		var m Message
 		var rid sql.NullInt64
-		if err := rows.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid); err != nil {
+		if err := rows.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid, &m.MediaKind, &m.MediaID, &m.MediaFlags, &m.GroupedID, &m.Entities, &m.EditDate); err != nil {
 			return nil, err
 		}
 		m.RandomID = rid.Int64
@@ -289,8 +305,8 @@ func (s *Store) AddServiceMessage(ctx context.Context, fromID, toID int64, actio
 	}
 	for _, uid := range users {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO user_state (user_id, pts, seq, date) VALUES (?,?,1,?)
-			 ON DUPLICATE KEY UPDATE pts=GREATEST(pts,VALUES(pts)), seq=seq+1, date=VALUES(date)`,
+			`INSERT INTO user_state (user_id, pts, seq, date) VALUES (?,?,0,?)
+			 ON DUPLICATE KEY UPDATE pts=GREATEST(pts,VALUES(pts)), date=VALUES(date)`,
 			uid, id, date); err != nil {
 			return nil, err
 		}
@@ -303,12 +319,12 @@ func (s *Store) AddServiceMessage(ctx context.Context, fromID, toID int64, actio
 
 func (s *Store) GetMessageInConv(ctx context.Context, userID, peerID, msgID int64) (*Message, error) {
 	row := s.DB.QueryRowContext(ctx,
-		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
-		 WHERE id=? AND ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))`,
-		msgID, userID, peerID, peerID, userID)
+		`SELECT `+messageCols+` FROM messages m
+		 WHERE m.id=? AND ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`+hiddenFilter,
+		msgID, userID, peerID, peerID, userID, userID)
 	var m Message
 	var rid sql.NullInt64
-	if err := row.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid); err != nil {
+	if err := row.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid, &m.MediaKind, &m.MediaID, &m.MediaFlags, &m.GroupedID, &m.Entities, &m.EditDate); err != nil {
 		return nil, err
 	}
 	m.RandomID = rid.Int64
@@ -325,9 +341,9 @@ func (s *Store) GetMessagesInConv(ctx context.Context, userID int64, ids []int64
 		ph[i] = "?"
 		args = append(args, id)
 	}
-	args = append(args, userID, userID)
-	q := `SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
-		WHERE id IN (` + strings.Join(ph, ",") + `) AND (from_id=? OR to_id=?) ORDER BY id`
+	args = append(args, userID, userID, userID)
+	q := `SELECT ` + messageCols + ` FROM messages m
+		WHERE m.id IN (` + strings.Join(ph, ",") + `) AND (m.from_id=? OR m.to_id=?)` + hiddenFilter + ` ORDER BY m.id`
 	rows, err := s.DB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -343,8 +359,8 @@ func (s *Store) SearchMessages(ctx context.Context, userID, peerID int64, query 
 		base += ` JOIN message_pins p ON p.msg_id=m.id AND p.owner_id=? AND p.peer_id=?`
 		args = append(args, userID, peerID)
 	}
-	base += ` WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`
-	args = append(args, userID, peerID, peerID, userID)
+	base += ` WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter
+	args = append(args, userID, peerID, peerID, userID, userID)
 	if query != "" {
 		base += ` AND m.text LIKE ?`
 		args = append(args, "%"+escapeLike(query)+"%")
@@ -368,7 +384,7 @@ func (s *Store) SearchMessages(ctx context.Context, userID, peerID int64, query 
 	}
 
 	pageArgs := append(append([]any{}, args...), limit)
-	q := `SELECT m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.reply_to_id, m.silent, m.random_id` + base + ` ORDER BY m.id DESC LIMIT ?`
+	q := `SELECT m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.reply_to_id, m.silent, m.random_id, m.media_kind, m.media_id, m.media_flags, m.grouped_id, m.entities, m.edit_date` + base + ` ORDER BY m.id DESC LIMIT ?`
 	if addOffset > 0 {
 		q += ` OFFSET ?`
 		pageArgs = append(pageArgs, addOffset)

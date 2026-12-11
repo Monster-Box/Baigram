@@ -119,6 +119,8 @@ func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, i
 	msg, _, _, err := d.sendPrivateMessage(ctx, st, item.OwnerID, peer, privateSend{
 		text: item.Text, silent: item.Silent, replyToID: item.ReplyToID,
 		randomID: item.RandomID, date: now,
+		mediaKind: item.MediaKind, mediaID: item.MediaID, mediaFlags: item.MediaFlags,
+		groupedID: item.GroupedID, entities: item.Entities,
 	})
 	if err != nil {
 		_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, err.Error(), now)

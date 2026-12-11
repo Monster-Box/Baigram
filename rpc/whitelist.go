@@ -1,13 +1,29 @@
 package rpc
 
 import (
+	"context"
+	"crypto/subtle"
+	"strings"
+
 	"github.com/gotd/td/layerx"
 )
 
 // apiAllowed reports whether this client app may request auth codes.
-func (d *Dispatcher) apiAllowed(id int, hash string) bool {
+func (d *Dispatcher) apiAllowed(ctx context.Context, id int, hash string) bool {
+	if d.apiStore != nil {
+		if id <= 0 || hash == "" {
+			return false
+		}
+		app, found, err := d.apiStore.GetDeveloperApp(ctx, int32(id))
+		if err != nil || !found {
+			return false
+		}
+		got := []byte(strings.ToLower(strings.TrimSpace(hash)))
+		want := []byte(strings.ToLower(app.APIHash))
+		return subtle.ConstantTimeCompare(got, want) == 1
+	}
 	if d.apiValid == nil {
-		return true //fix: no validator configured, keep legacy clients working
+		return false//改为false
 	}
 	if d.knownApp != nil && !d.knownApp(int32(id)) {
 		return false
@@ -15,7 +31,7 @@ func (d *Dispatcher) apiAllowed(id int, hash string) bool {
 	return d.apiValid(int32(id), hash)
 }
 
-//SetAPIValidator injects api_id/api_hash validation from store layer.
+// SetAPIValidator injects api_id/api_hash validation from store layer.
 func (d *Dispatcher) SetAPIValidator(known func(int32) bool, valid func(int32, string) bool) {
 	d.knownApp = known
 	d.apiValid = valid

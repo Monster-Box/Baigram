@@ -30,7 +30,7 @@ const (
 	defaultOutboundQueue             = 256
 	defaultMaxConnsPerIP             = 16    //降低
 	defaultMaxTotalConns             = 16384 //提高
-	defaultHandshakeConcurrencyLimit = 256
+	defaultHandshakeConcurrencyLimit = 64
 	limitRenewInterval               = 10 * time.Minute
 	maxRetainedConnBuffer            = 2 << 20
 )
@@ -162,6 +162,9 @@ func (s *Server) RegisterStoredAuthKey(k mtp.StoredAuthKey) (*mtp.Session, error
 
 // SessionManager exposes the shared session manager for rpc handlers.
 func (s *Server) SessionManager() *mtp.SessionManager { return s.sessions }
+
+//exposes the server metrics registry for extra collectors.
+func (s *Server) Metrics() *Metrics { return s.metrics }
 
 func (s *Server) HasUserConn(userID int64) bool {
 	if s.v1 == nil {
@@ -510,6 +513,7 @@ func (s *Server) serveConnection(c *Conn) {
 			case s.handshakes <- struct{}{}:
 			default:
 				s.log.Warn("gateway: handshake gate full", "conn", connID)
+				_ = c.SendTerminal(mtp.ProtoError(429))
 				return
 			}
 		}

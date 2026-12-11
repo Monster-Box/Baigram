@@ -271,7 +271,7 @@ func TestHandshakeFloodLimit(t *testing.T) {
 	}
 	hs := mtp.NewHandshake(kr)
 	d := newV1Dispatch(hs, mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
-	c := createConnectionState(context.Background(),1, stubWire{}, 64)
+	c := createConnectionState(context.Background(), 1, stubWire{}, 64)
 	c.setCodec(stubCodec{})
 
 	body := encodeTL(t, &mt.ReqPqMultiRequest{Nonce: bin.Int128{9}})
@@ -284,11 +284,41 @@ func TestHandshakeFloodLimit(t *testing.T) {
 		t.Fatalf("req_pq overflow err = %v, want errHandshakeExceeded", err)
 	}
 
-	c2 := createConnectionState(context.Background(),2, stubWire{}, 4)
+	c2 := createConnectionState(context.Background(), 2, stubWire{}, 4)
 	c2.setCodec(stubCodec{})
 	c2.hsStart.Store(time.Now().Add(-maxHandshakeDuration - time.Second).UnixNano())
 	if err := d.OnUnencrypted(c2, 1, body); !errors.Is(err, errHandshakeExpired) {
 		t.Fatalf("slow handshake err = %v, want errHandshakeExpired", err)
+	}
+
+	c3 := createConnectionState(context.Background(), 3, stubWire{}, 4)
+	c3.setCodec(stubCodec{})
+	c3.hsDone.Store(maxHandshakesPerConnection)
+	if err := d.OnUnencrypted(c3, 1, body); !errors.Is(err, errHandshakeExceeded) {
+		t.Fatalf("handshake count limit err = %v, want errHandshakeExceeded", err)
+	}
+}
+
+// TestPlaintextAfterHandshakeRejected rejects plaintext once a session owns the conn.
+func TestPlaintextAfterHandshakeRejected(t *testing.T) {
+	kr, err := mtp.GenKeyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := mtp.NewHandshake(kr)
+	mgr := mtp.NewSessionManager()
+	binding := mtp.NewConnectionBinding()
+	d := newV1Dispatch(hs, mgr, binding, nil, context.Background(), nil)
+	c := createConnectionState(context.Background(), 7, stubWire{}, 64)
+	c.setCodec(stubCodec{})
+	sess := mtp.NewSession(&mtp.AuthKeyInfo{
+		AuthKeyID: 7, AuthKey: make([]byte, 256), AuthKeyType: mtp.AuthKeyTypePerm,
+	})
+	binding.Bind(7, sess)
+
+	body := encodeTL(t, &mt.ReqPqMultiRequest{Nonce: bin.Int128{3}})
+	if err := d.OnUnencrypted(c, 1, body); !errors.Is(err, errPlaintextAfterSession) {
+		t.Fatalf("err = %v, want errPlaintextAfterSession", err)
 	}
 }
 
@@ -336,7 +366,7 @@ func TestGzipExpansionBudgetShared(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := newV1Dispatch(mtp.NewHandshake(kr), mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
-	c := createConnectionState(context.Background(),4, stubWire{}, 64)
+	c := createConnectionState(context.Background(), 4, stubWire{}, 64)
 	c.setCodec(stubCodec{})
 
 	key := make([]byte, 256)
@@ -497,8 +527,19 @@ func TestHandshakeGateRejects(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = nc.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, err := nc.Read(make([]byte, 1)); err == nil {
-		t.Fatal("connection should be dropped when handshake gate is full")
+	var got []byte
+	tmp := make([]byte, 64)
+	for {
+		n, err := nc.Read(tmp)
+		if n > 0 {
+			got = append(got, tmp[:n]...)
+		}
+		if err != nil {
+			break
+		}
+	}
+	if !bytes.HasSuffix(got, mtp.ProtoError(429)) {
+		t.Fatalf("reply = %x, want transport 429 suffix", got)
 	}
 }
 
@@ -509,7 +550,7 @@ func TestDHFinalFloodCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := newV1Dispatch(mtp.NewHandshake(kr), mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
-	c := createConnectionState(context.Background(),7, stubWire{}, 4)
+	c := createConnectionState(context.Background(), 7, stubWire{}, 4)
 	c.setCodec(stubCodec{})
 	body := encodeTL(t, &mt.SetClientDHParamsRequest{})
 	for i := 0; i < maxDhRequestsPerHandshake; i++ {

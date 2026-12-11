@@ -294,6 +294,18 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := s.ensureMediaSchema(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureUpdatesSchema(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureDeveloperAppsSchema(ctx); err != nil {
+		return err
+	}
+	if err := s.SeedDeveloperApps(ctx); err != nil {
+		return err
+	}
 	return nil
 }
 

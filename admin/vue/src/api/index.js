@@ -58,6 +58,12 @@ export const adminsApi = {
   permissions: () => http.get('permissions'),
 }
 
+export const appsApi = {
+  list: (params) => http.get('apps', { params }),
+  save: (data) => http.post('apps', data),
+  remove: (id) => http.delete(`apps/${id}`),
+}
+
 export function apiError(e, fallback) {
   return e?.response?.data?.error || e?.message || fallback || '请求失败'
 }

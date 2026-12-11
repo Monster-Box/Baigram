@@ -13,6 +13,9 @@ const (
 	PrivacyKeyAbout           = "about"
 	PrivacyKeyStatusTimestamp = "status_timestamp"
 	PrivacyKeyPhoneNumber     = "phone_number"
+	PrivacyKeyAddedByPhone    = "added_by_phone"
+	PrivacyKeyBirthday        = "birthday"
+	PrivacyKeyVoiceMessages   = "voice_messages"
 )
 
 const (

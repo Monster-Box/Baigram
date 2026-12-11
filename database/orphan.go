@@ -1,0 +1,126 @@
+package database
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+type OrphanDocument struct {
+	ID     int64
+	Thumbs []PhotoSize
+}
+
+type OrphanPhoto struct {
+	ID    int64
+	Sizes []byte
+}
+
+func (s *Store) DeleteOrphanDocuments(ctx context.Context, before time.Time, limit int) ([]OrphanDocument, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT d.id, d.thumbs FROM documents d
+		 WHERE d.deleted_at IS NULL AND d.created_at < ?
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='document' AND m.media_id=d.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='document' AND s.media_id=d.id)
+		 ORDER BY d.created_at LIMIT ? FOR UPDATE`, before, limit)
+	if err != nil {
+		return nil, err
+	}
+	var orphans []OrphanDocument
+	ids := make([]any, 0, limit)
+	for rows.Next() {
+		var id int64
+		var thumbsJSON []byte
+		if err := rows.Scan(&id, &thumbsJSON); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		var thumbs []PhotoSize
+		if len(thumbsJSON) > 0 {
+			_ = json.Unmarshal(thumbsJSON, &thumbs)
+		}
+		orphans = append(orphans, OrphanDocument{ID: id, Thumbs: thumbs})
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(orphans) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE documents SET deleted_at=NOW() WHERE id IN (`+placeholders(len(ids))+`)`, ids...); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return orphans, nil
+}
+
+func (s *Store) DeleteOrphanPhotos(ctx context.Context, before time.Time, limit int) ([]OrphanPhoto, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT p.id, p.sizes FROM photos p
+		 WHERE p.deleted_at IS NULL AND p.file_id=0 AND p.created_at < ?
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='photo' AND m.media_id=p.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='photo' AND s.media_id=p.id)
+		   AND NOT EXISTS (SELECT 1 FROM users u WHERE u.profile_photo_id=p.id)
+		 ORDER BY p.created_at LIMIT ? FOR UPDATE`, before, limit)
+	if err != nil {
+		return nil, err
+	}
+	var orphans []OrphanPhoto
+	ids := make([]any, 0, limit)
+	for rows.Next() {
+		var id int64
+		var sizes []byte
+		if err := rows.Scan(&id, &sizes); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		orphans = append(orphans, OrphanPhoto{ID: id, Sizes: sizes})
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(orphans) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE photos SET deleted_at=NOW() WHERE id IN (`+placeholders(len(ids))+`)`, ids...); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return orphans, nil
+}

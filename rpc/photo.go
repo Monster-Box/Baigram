@@ -136,6 +136,11 @@ func registerPhotoHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if w, h, ok := media.Dimensions(data); !ok {
+			return nil, authErr(400, "PHOTO_INVALID")
+		} else if int64(w)*int64(h) > maxPhotoPixels {
+			return nil, authErr(400, "PHOTO_INVALID")
+		}
 		sum := md5.Sum(data)
 		sumHex := hex.EncodeToString(sum[:])
 		if checksum != "" && !strings.EqualFold(checksum, sumHex) {
@@ -358,7 +363,7 @@ func photoTL(p *database.Photo) *tg.Photo {
 	return &tg.Photo{
 		ID:            p.ID,
 		AccessHash:    p.AccessHash,
-		FileReference: p.FileReference,
+		FileReference: currentFileReference(p.FileReference),
 		Date:          p.Date,
 		Sizes:         list,
 		DCID:          p.DCID,

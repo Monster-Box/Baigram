@@ -5,6 +5,8 @@ import (
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
 )
 
 func registerFullUserHandler(d *Dispatcher) {
@@ -35,6 +37,22 @@ func registerFullUserHandler(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		showBirthday := self
+		if !self {
+			ok, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, database.PrivacyKeyBirthday)
+			if err != nil {
+				return nil, err
+			}
+			showBirthday = ok
+		}
+		voiceAllowed := true
+		if !self {
+			ok, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, database.PrivacyKeyVoiceMessages)
+			if err != nil {
+				return nil, err
+			}
+			voiceAllowed = ok
+		}
 
 		full := &tg.UserFull{
 			ID:             u.ID,
@@ -46,19 +64,22 @@ func registerFullUserHandler(d *Dispatcher) {
 			full.SetPinnedMsgID(int(top))
 		}
 		if showAbout && u.Bio != "" {
-			full.SetAbout(u.Bio)//bio简介
+			full.SetAbout(u.Bio) //bio简介
 		}
 		if showPhoto && u.ProfilePhotoID != 0 {
 			if p, err := d.photos.get(ctx, st, u.ProfilePhotoID); err == nil && p != nil {
-				full.SetProfilePhoto(photoTL(p))//头像
+				full.SetProfilePhoto(photoTL(p)) //头像
 			}
 		}
-		if self && u.BirthdayDay != 0 && u.BirthdayMonth != 0 {
+		if !voiceAllowed {
+			full.SetVoiceMessagesForbidden(true)
+		}
+		if showBirthday && u.BirthdayDay != 0 && u.BirthdayMonth != 0 {
 			b := tg.Birthday{Day: u.BirthdayDay, Month: u.BirthdayMonth}
 			if u.BirthdayYear != 0 {
 				b.SetYear(u.BirthdayYear)
 			}
-			full.SetBirthday(b)//todo:临时处理只给自己带生日
+			full.SetBirthday(b)
 		}
 
 		user := d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto)

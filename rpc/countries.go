@@ -11,12 +11,12 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-//country的type
+// country的type
 type Country struct {
-	ISO2         string       `json:"iso2"`
-	DefaultName  string       `json:"default_name"`
-	Name         string       `json:"name,omitempty"`
-	Hidden       bool         `json:"hidden,omitempty"`
+	ISO2         string        `json:"iso2"`
+	DefaultName  string        `json:"default_name"`
+	Name         string        `json:"name,omitempty"`
+	Hidden       bool          `json:"hidden,omitempty"`
 	CountryCodes []CountryCode `json:"country_codes"`
 }
 
@@ -38,7 +38,7 @@ var (
 	countriesLoadedAt bool
 )
 
-//加载func
+// 加载func
 func LoadCountries(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -62,14 +62,14 @@ func LoadCountries(path string) error {
 	return nil
 }
 
-//返回列表
+// 返回列表
 func CountriesSnapshot() ([]Country, int, bool) {
 	countriesMu.RLock()
 	defer countriesMu.RUnlock()
 	return countriesList, countriesHash, countriesLoadedAt
 }
 
-//help.getCountriesList.
+// help.getCountriesList.
 func registerCountriesHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymHelpGetCountriesList, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		list, hash, ok := CountriesSnapshot()
@@ -82,10 +82,10 @@ func registerCountriesHandler(d *Dispatcher) {
 		}
 		for _, c := range list {
 			row := tg.HelpCountry{
-				Hidden:      c.Hidden,
-				ISO2:        c.ISO2,
-				DefaultName: c.DefaultName,
-				Name:        c.Name,
+				Hidden:       c.Hidden,
+				ISO2:         c.ISO2,
+				DefaultName:  c.DefaultName,
+				Name:         c.Name,
 				CountryCodes: make([]tg.HelpCountryCode, 0, len(c.CountryCodes)),
 			}
 			for _, cc := range c.CountryCodes {

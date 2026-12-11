@@ -6,6 +6,8 @@ import (
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
 )
 
 // empty startup answers keep clients on the chat list page instead of 500 loops.
@@ -30,14 +32,14 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		pts, seq, date, err := st.GetUserState(ctx, viewerID)
+		pts, _, date, err := st.GetUserState(ctx, viewerID)
 		if err != nil {
 			return nil, err
 		}
 		if date == 0 {
 			date = int(time.Now().Unix())
 		}
-		return &tg.UpdatesState{Pts: pts, Seq: seq, Date: date}, nil
+		return &tg.UpdatesState{Pts: pts, Seq: 0, Date: date}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getState", "err", err)
 	}
@@ -55,7 +57,7 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		pts, seq, date, err := st.GetUserState(ctx, viewerID)
+		pts, _, date, err := st.GetUserState(ctx, viewerID)
 		if err != nil {
 			return nil, err
 		}
@@ -63,42 +65,67 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 			date = int(time.Now().Unix())
 		}
 		if req.Pts >= pts {
-			return &tg.UpdatesDifferenceEmpty{Date: date, Seq: seq}, nil
+			return &tg.UpdatesDifferenceEmpty{Date: date, Seq: 0}, nil
 		}
-		msgs, err := st.MessagesSince(ctx, viewerID, int64(req.Pts), maxPageSize)
+		if int64(pts)-int64(req.Pts) > 10000 {
+			return &tg.UpdatesDifferenceTooLong{Pts: pts}, nil
+		}
+		rows, err := st.UpdatesSince(ctx, viewerID, int64(req.Pts), maxPageSize)
 		if err != nil {
 			return nil, err
 		}
-		newMessages := make([]tg.MessageClass, 0, len(msgs))
-		seen := make(map[int64]bool, len(msgs)*2)
-		for i := range msgs {
-			msg := &msgs[i]
-			newMessages = append(newMessages, d.messageTL(ctx, st, msg, viewerID))
-			seen[msg.FromID] = true
-			seen[msg.ToID] = true
+		newMessages := make([]tg.MessageClass, 0, len(rows))
+		otherUpdates := make([]tg.UpdateClass, 0, len(rows))
+		seen := map[int64]bool{viewerID: true}
+		lastPts := pts
+		for i := range rows {
+			r := &rows[i]
+			lastPts = int(r.Pts)
+			seen[r.PeerID] = true
+			switch r.Kind {
+			case database.UpdateKindNewMessage:
+				msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
+				if gerr != nil {
+					otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
+					continue
+				}
+				newMessages = append(newMessages, d.messageTL(ctx, st, msg, viewerID))
+				seen[msg.FromID] = true
+				seen[msg.ToID] = true
+			case database.UpdateKindEdit:
+				msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
+				if gerr != nil {
+					otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
+					continue
+				}
+				otherUpdates = append(otherUpdates, &tg.UpdateEditMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: int(r.Pts), PtsCount: 1})
+				seen[msg.FromID] = true
+				seen[msg.ToID] = true
+			case database.UpdateKindDelete:
+				otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
+			case database.UpdateKindReadInbox:
+				otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), StillUnreadCount: 0, Pts: int(r.Pts), PtsCount: 1})
+			case database.UpdateKindReadOutbox:
+				otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), Pts: int(r.Pts), PtsCount: 1})
+			}
 		}
-		users := make([]tg.UserClass, 0, len(seen))
-		seenIDs := make([]int64, 0, len(seen)+1)
-		seenIDs = append(seenIDs, viewerID)
+		seenIDs := make([]int64, 0, len(seen))
 		for id := range seen {
 			seenIDs = append(seenIDs, id)
 		}
 		d.privacyWarm(ctx, st, seenIDs...)
-		for id := range seen {
+		users := make([]tg.UserClass, 0, len(seenIDs))
+		for _, id := range seenIDs {
 			if u, err := st.GetUserByID(ctx, id); err == nil {
 				users = append(users, d.userTLFor(ctx, st, u, viewerID))
 			}
 		}
-		statePts := pts
-		if len(msgs) == maxPageSize {
-			statePts = int(msgs[len(msgs)-1].ID)
-		}
 		return &tg.UpdatesDifference{
 			NewMessages:  newMessages,
-			OtherUpdates: []tg.UpdateClass{},
+			OtherUpdates: otherUpdates,
 			Chats:        []tg.ChatClass{},
 			Users:        users,
-			State:        tg.UpdatesState{Pts: statePts, Seq: seq, Date: date},
+			State:        tg.UpdatesState{Pts: lastPts, Seq: 0, Date: date},
 		}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getDifference", "err", err)
@@ -113,38 +140,38 @@ func registerStartupStubs(d *Dispatcher) {
 		sym   layerx.Sym
 		build func() layerx.Out
 	}{
-	//this rpc is not ava now...
-	//do not write but....
-	//	{layerx.SymContactsGetTopPeers, func() layerx.Out {
-	//		return &tg.ContactsTopPeers{
-	//			Categories: []tg.TopPeerCategoryPeers{},
-	//			Chats:      []tg.ChatClass{},
-	//			Users:      []tg.UserClass{},
-	//		}
-	//	}},
-	//	{layerx.SymHelpGetTimezonesList, func() layerx.Out {
-	//		return &tg.HelpTimezonesList{Timezones: []tg.Timezone{}, Hash: 0}
-	//	}},
-	//	{layerx.SymPaymentsGetSavedStarGifts, func() layerx.Out {
-	//		return &tg.PaymentsSavedStarGifts{
-	//			Count: 0,
-	//			Gifts: []tg.SavedStarGift{},
-	//			Chats: []tg.ChatClass{},
-	//			Users: []tg.UserClass{},
-	//		}
-	//	}},
-	//	{layerx.SymStoriesGetAlbums, func() layerx.Out {
-	//		return &tg.StoriesAlbums{Hash: 0, Albums: []tg.StoryAlbum{}}
-	//	}},
-	//	{layerx.SymStoriesGetPinnedStories, func() layerx.Out {
-	//		return &tg.StoriesStories{Count: 0, Stories: []tg.StoryItemClass{}}
-	//	}},
-	//	{layerx.SymStoriesGetStoriesArchive, func() layerx.Out {
-	//		return &tg.StoriesStories{Count: 0, Stories: []tg.StoryItemClass{}}
-	//	}},
-	//	{layerx.SymUsersGetSavedMusic, func() layerx.Out {
-	//		return &tg.UsersSavedMusic{Count: 0, Documents: []tg.DocumentClass{}}
-	//	}},
+		//this rpc is not ava now...
+		//do not write but....
+		//	{layerx.SymContactsGetTopPeers, func() layerx.Out {
+		//		return &tg.ContactsTopPeers{
+		//			Categories: []tg.TopPeerCategoryPeers{},
+		//			Chats:      []tg.ChatClass{},
+		//			Users:      []tg.UserClass{},
+		//		}
+		//	}},
+		//	{layerx.SymHelpGetTimezonesList, func() layerx.Out {
+		//		return &tg.HelpTimezonesList{Timezones: []tg.Timezone{}, Hash: 0}
+		//	}},
+		//	{layerx.SymPaymentsGetSavedStarGifts, func() layerx.Out {
+		//		return &tg.PaymentsSavedStarGifts{
+		//			Count: 0,
+		//			Gifts: []tg.SavedStarGift{},
+		//			Chats: []tg.ChatClass{},
+		//			Users: []tg.UserClass{},
+		//		}
+		//	}},
+		//	{layerx.SymStoriesGetAlbums, func() layerx.Out {
+		//		return &tg.StoriesAlbums{Hash: 0, Albums: []tg.StoryAlbum{}}
+		//	}},
+		//	{layerx.SymStoriesGetPinnedStories, func() layerx.Out {
+		//		return &tg.StoriesStories{Count: 0, Stories: []tg.StoryItemClass{}}
+		//	}},
+		//	{layerx.SymStoriesGetStoriesArchive, func() layerx.Out {
+		//		return &tg.StoriesStories{Count: 0, Stories: []tg.StoryItemClass{}}
+		//	}},
+		//	{layerx.SymUsersGetSavedMusic, func() layerx.Out {
+		//		return &tg.UsersSavedMusic{Count: 0, Documents: []tg.DocumentClass{}}
+		//	}},
 	}
 	for _, s := range stubs {
 		build := s.build

@@ -192,16 +192,24 @@ func registerScheduledHandlers(d *Dispatcher) {
 		now := int(time.Now().Unix())
 		scheduleDate, hasSchedule := req.GetScheduleDate()
 		sendWhenOnline := false
-		if hasSchedule {
-			if scheduleDate == scheduleUntilOnline {
-				sendWhenOnline = true
-			} else if scheduleDate <= 0 {
-				return nil, authErr(400, "SCHEDULE_DATE_INVALID")
-			}
+		if hasSchedule && scheduleDate == scheduleUntilOnline {
+			sendWhenOnline = true
+		} else if hasSchedule && scheduleDate <= 0 {
+			hasSchedule = false
+		}
+		if hasSchedule && !sendWhenOnline && scheduleDate < now {
+			return nil, authErr(400, "SCHEDULE_DATE_INVALID")
+		}
+		if !hasSchedule {
+			return d.editRegularMessage(ctx, st, viewerID, peer, req, text, setText, now)
+		}
+		entities, err := encodeMessageEntities(req.Entities)
+		if err != nil {
+			return nil, authErr(400, "BAD_REQUEST")
 		}
 		msg, err := st.EditScheduledMessage(ctx, database.EditScheduledMessageRequest{
 			OwnerID: viewerID, PeerID: peer.ID, ID: req.ID,
-			Text: text, SetText: setText,
+			Text: text, SetText: setText, Invert: req.InvertMedia, Entities: entities,
 			ScheduleDate: scheduleDate, SetScheduleDate: hasSchedule,
 			SendWhenOnline: sendWhenOnline, Date: now,
 		})
@@ -217,7 +225,7 @@ func registerScheduledHandlers(d *Dispatcher) {
 		}
 		aliases := d.contactAliasMap(ctx, st, viewerID)
 		upd := &tg.Updates{
-			Updates: []tg.UpdateClass{&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(msg, viewerID)}},
+			Updates: []tg.UpdateClass{&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(ctx, st, msg, viewerID)}},
 			Users: []tg.UserClass{
 				d.userTLFor(ctx, st, me, viewerID),
 				d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
@@ -233,17 +241,35 @@ func registerScheduledHandlers(d *Dispatcher) {
 	}
 }
 
-func (d *Dispatcher) scheduleMessage(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, req *tg.MessagesSendMessageRequest, replyToID int64, now int) (*tg.Updates, error) {
+type scheduledSend struct {
+	randomID     int64
+	text         string
+	silent       bool
+	replyToID    int64
+	mediaKind    string
+	mediaID      int64
+	mediaFlags   int
+	groupedID    int64
+	scheduleDate int
+	entities     []byte
+}
+
+func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, p scheduledSend, now int) (*tg.Updates, error) {
 	msg, _, err := st.CreateScheduledMessage(ctx, database.CreateScheduledMessageRequest{
 		OwnerID:        viewerID,
 		PeerID:         peer.ID,
-		RandomID:       req.RandomID,
-		Text:           req.Message,
-		Silent:         req.Silent,
-		ReplyToID:      replyToID,
-		ScheduleDate:   req.ScheduleDate,
-		SendWhenOnline: req.ScheduleDate == scheduleUntilOnline,
+		RandomID:       p.randomID,
+		Text:           p.text,
+		Silent:         p.silent,
+		ReplyToID:      p.replyToID,
+		ScheduleDate:   p.scheduleDate,
+		SendWhenOnline: p.scheduleDate == scheduleUntilOnline,
 		Date:           now,
+		MediaKind:      p.mediaKind,
+		MediaID:        p.mediaID,
+		MediaFlags:     p.mediaFlags,
+		GroupedID:      p.groupedID,
+		Entities:       p.entities,
 	})
 	if err != nil {
 		switch {
@@ -264,8 +290,8 @@ func (d *Dispatcher) scheduleMessage(ctx context.Context, st *database.Store, vi
 	aliases := d.contactAliasMap(ctx, st, viewerID)
 	out := &tg.Updates{
 		Updates: []tg.UpdateClass{
-			&tg.UpdateMessageID{ID: msg.ID, RandomID: req.RandomID},
-			&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(msg, viewerID)},
+			&tg.UpdateMessageID{ID: msg.ID, RandomID: p.randomID},
+			&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(ctx, st, msg, viewerID)},
 		},
 		Users: []tg.UserClass{
 			d.userTLFor(ctx, st, me, viewerID),
@@ -279,7 +305,7 @@ func (d *Dispatcher) scheduleMessage(ctx context.Context, st *database.Store, vi
 	return out, nil
 }
 
-func (d *Dispatcher) scheduledMessageTL(m database.ScheduledMessage, viewerID int64) *tg.Message {
+func (d *Dispatcher) scheduledMessageTL(ctx context.Context, st *database.Store, m database.ScheduledMessage, viewerID int64) *tg.Message {
 	msg := &tg.Message{
 		ID:      m.ID,
 		PeerID:  &tg.PeerUser{UserID: m.PeerID},
@@ -292,6 +318,23 @@ func (d *Dispatcher) scheduledMessageTL(m database.ScheduledMessage, viewerID in
 		msg.SetSilent(true)
 	}
 	msg.SetFromScheduled(true)
+	if m.MediaKind != "" {
+		if media := d.messageMediaTL(ctx, st, m.MediaKind, m.MediaID, m.MediaFlags); media != nil {
+			msg.SetMedia(media)
+		}
+	}
+	if m.GroupedID != 0 {
+		msg.SetGroupedID(m.GroupedID)
+	}
+	if m.MediaFlags&database.MediaFlagInvert != 0 {
+		msg.SetInvertMedia(true)
+	}
+	if m.MediaFlags&database.MediaFlagNoForwards != 0 {
+		msg.SetNoforwards(true)
+	}
+	if ents := decodeMessageEntities(m.Entities); len(ents) > 0 {
+		msg.SetEntities(ents)
+	}
 	if m.ReplyToID != 0 {
 		reply := &tg.MessageReplyHeader{}
 		reply.SetReplyToMsgID(int(m.ReplyToID))
@@ -313,7 +356,7 @@ func (d *Dispatcher) scheduledMessagesResult(ctx context.Context, st *database.S
 	}
 	aliases := d.contactAliasMap(ctx, st, viewerID)
 	for _, m := range msgs {
-		out.Messages = append(out.Messages, d.scheduledMessageTL(m, viewerID))
+		out.Messages = append(out.Messages, d.scheduledMessageTL(ctx, st, m, viewerID))
 		if seen[m.PeerID] {
 			continue
 		}
@@ -344,6 +387,8 @@ func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Stor
 		msg, _, upd, err := d.sendPrivateMessage(ctx, st, scheduled.OwnerID, peer, privateSend{
 			text: scheduled.Text, silent: scheduled.Silent, replyToID: scheduled.ReplyToID,
 			randomID: scheduled.RandomID, date: now,
+			mediaKind: scheduled.MediaKind, mediaID: scheduled.MediaID, mediaFlags: scheduled.MediaFlags,
+			groupedID: scheduled.GroupedID, entities: scheduled.Entities,
 		})
 		if err != nil {
 			_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
@@ -429,6 +474,14 @@ func scheduledListHash(msgs []database.ScheduledMessage) int64 {
 		binary.LittleEndian.PutUint64(buf[:], uint64(int64(m.ScheduleDate)))
 		_, _ = h.Write(buf[:])
 		binary.LittleEndian.PutUint64(buf[:], uint64(int64(m.UpdatedAt)))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write([]byte(m.MediaKind))
+		_, _ = h.Write([]byte{0})
+		binary.LittleEndian.PutUint64(buf[:], uint64(m.MediaID))
+		_, _ = h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], uint64(int64(m.MediaFlags)))
+		_, _ = h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], uint64(m.GroupedID))
 		_, _ = h.Write(buf[:])
 		_, _ = h.Write([]byte(m.Text))
 		_, _ = h.Write([]byte{0})

@@ -186,6 +186,8 @@ type Conn struct {
 	hsDH    atomic.Int32
 	//fix: set_client_DH_params also spends CPU
 	hsDHFin atomic.Int32
+	//cap successful handshakes per connection
+	hsDone atomic.Int32
 
 	sessionCreated atomic.Bool
 	ownerKey       sessionKey
@@ -385,7 +387,7 @@ func (c *Conn) writeItem(it outItem) error {
 	return err
 }
 
-//writes a bare protocol error synchronously
+// writes a bare protocol error synchronously
 func (c *Conn) SendTerminal(payload []byte) error {
 	if len(payload) == 0 {
 		return nil

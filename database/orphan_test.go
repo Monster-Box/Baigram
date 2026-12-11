@@ -1,0 +1,111 @@
+package database
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func TestOrphanMediaCleanup(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	owner := time.Now().UnixNano() & 0x3fffffffffffffff
+	docOrphan := owner
+	docUsed := owner + 1
+	photoOrphan := owner + 2
+	photoUsed := owner + 3
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM documents WHERE id IN (?,?)`, docOrphan, docUsed)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM photos WHERE id IN (?,?)`, photoOrphan, photoUsed)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM messages WHERE from_id=?`, owner)
+	})
+
+	if err := st.CreateDocument(ctx, &Document{
+		ID: docOrphan, OwnerID: owner, AccessHash: 1, FileReference: []byte("r1"),
+		Date: int(time.Now().Unix()), DCID: 2, MimeType: "application/octet-stream", Size: 4,
+	}); err != nil {
+		t.Fatalf("create orphan document: %v", err)
+	}
+	if err := st.CreateDocument(ctx, &Document{
+		ID: docUsed, OwnerID: owner, AccessHash: 2, FileReference: []byte("r2"),
+		Date: int(time.Now().Unix()), DCID: 2, MimeType: "application/octet-stream", Size: 4,
+	}); err != nil {
+		t.Fatalf("create used document: %v", err)
+	}
+	if err := st.CreateMessagePhoto(ctx, &Photo{
+		ID: photoOrphan, OwnerID: owner, AccessHash: 3, FileReference: []byte("r3"),
+		Date: int(time.Now().Unix()), DCID: 2, Size: 4, Sizes: []byte(`[]`),
+	}); err != nil {
+		t.Fatalf("create orphan photo: %v", err)
+	}
+	if err := st.CreateMessagePhoto(ctx, &Photo{
+		ID: photoUsed, OwnerID: owner, AccessHash: 4, FileReference: []byte("r4"),
+		Date: int(time.Now().Unix()), DCID: 2, Size: 4, Sizes: []byte(`[]`),
+	}); err != nil {
+		t.Fatalf("create used photo: %v", err)
+	}
+	if _, _, err := st.SendMessageEx(ctx, SendMessageRequest{
+		FromID: owner, ToID: owner, Date: int(time.Now().Unix()),
+		MediaKind: MediaKindDocument, MediaID: docUsed,
+	}); err != nil {
+		t.Fatalf("send document message: %v", err)
+	}
+	if _, _, err := st.SendMessageEx(ctx, SendMessageRequest{
+		FromID: owner, ToID: owner, Date: int(time.Now().Unix()),
+		MediaKind: MediaKindPhoto, MediaID: photoUsed,
+	}); err != nil {
+		t.Fatalf("send photo message: %v", err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE documents SET created_at=? WHERE id IN (?,?)`, old, docOrphan, docUsed); err != nil {
+		t.Fatalf("age documents: %v", err)
+	}
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE photos SET created_at=? WHERE id IN (?,?)`, old, photoOrphan, photoUsed); err != nil {
+		t.Fatalf("age photos: %v", err)
+	}
+
+	docs, err := st.DeleteOrphanDocuments(ctx, time.Now().Add(-24*time.Hour), 100)
+	if err != nil {
+		t.Fatalf("orphan documents: %v", err)
+	}
+	found := false
+	for _, doc := range docs {
+		if doc.ID == docUsed {
+			t.Fatal("referenced document must not be deleted")
+		}
+		if doc.ID == docOrphan {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("orphan document not collected")
+	}
+	if _, err := st.GetDocument(ctx, docOrphan); err == nil {
+		t.Fatal("orphan document still live")
+	}
+	if _, err := st.GetDocument(ctx, docUsed); err != nil {
+		t.Fatalf("referenced document disappeared: %v", err)
+	}
+
+	photos, err := st.DeleteOrphanPhotos(ctx, time.Now().Add(-24*time.Hour), 100)
+	if err != nil {
+		t.Fatalf("orphan photos: %v", err)
+	}
+	found = false
+	for _, photo := range photos {
+		if photo.ID == photoUsed {
+			t.Fatal("referenced photo must not be deleted")
+		}
+		if photo.ID == photoOrphan {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("orphan photo not collected")
+	}
+	if _, err := st.GetLivePhoto(ctx, photoUsed); err != nil {
+		t.Fatalf("referenced photo disappeared: %v", err)
+	}
+}

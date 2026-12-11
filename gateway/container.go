@@ -140,9 +140,12 @@ func (d *v1Dispatch) handleContainer(c *Conn, sess *mtp.Session, env *mtp.Envelo
 			break
 		}
 
-		innerCtor, innerBody, err := mtp.UnwrapWithBudget(inner, budget)
+		innerCtor, innerLayer, innerBody, err := mtp.UnwrapWithBudgetLayer(inner, budget)
 		if err != nil {
 			return err
+		}
+		if innerLayer > 0 && sess != nil {
+			sess.SetLayer(innerLayer)
 		}
 		if code := checkIncomingMessageShape(time.Now(), innerMsgID, innerSeq, innerCtor); code != 0 {
 			return d.queueBadMessageNotice(c, sess, env, code)

@@ -3,8 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
 	"errors"
+	"fmt"//add fmt
 	"log/slog"
 	"net"
 	"net/http"
@@ -167,27 +167,58 @@ func main() {
 		slog.Error("media store", "err", err)
 		os.Exit(1)
 	}
+	minFreeBytes := int64(getInt("MEDIA_MIN_FREE_MB", 512)) << 20
+	guardDir := mediaDir
+	if driver != "local" {
+		guardDir = get("UPLOAD_DIR", "data/uploads")
+	}
+	guards := make([]media.SpaceGuard, 0, 2)
+	if guard, err := media.NewLocalSpaceGuard(guardDir, minFreeBytes); err == nil {
+		guards = append(guards, guard)
+		slog.Info("media: local space guard enabled", "dir", guardDir, "min_free_mb", minFreeBytes>>20)
+	} else {
+		slog.Warn("media: local space guard disabled", "err", err)
+	}
+	if budgetBytes := int64(getInt("MEDIA_MAX_TOTAL_BYTES", 0)); budgetBytes > 0 {
+		guards = append(guards, media.NewBudgetGuard(func(ctx context.Context) (int64, error) {
+			return store.MediaUsageBytes(ctx)
+		}, budgetBytes))
+		slog.Info("media: storage budget enabled", "max_bytes", budgetBytes)
+	}
+	if len(guards) > 0 {
+		ms.SetSpaceGuard(media.NewMultiSpaceGuard(guards...))
+	}
 	slog.Info("media storage ready", "driver", driver, "dir", mediaDir, "cache_mb", cacheMB)
 
 	dispatcher := rpc.NewDispatcher(nil)
 	dispatcher.SetStore(store)
 	dispatcher.SetMedia(ms)
-	allowedAPIID, apiIDErr := strconv.Atoi(get("AUTH_API_ID", ""))
-	allowedAPIHash := get("AUTH_API_HASH", "")
-	if apiIDErr == nil && allowedAPIID > 0 && allowedAPIHash != "" {
-		dispatcher.SetAPIValidator(
-			func(id int32) bool { return int(id) == allowedAPIID },
-			func(id int32, hash string) bool {
-				return int(id) == allowedAPIID && subtle.ConstantTimeCompare([]byte(hash), []byte(allowedAPIHash)) == 1
-			},
-		)
-		slog.Info("auth api validation enabled", "api_id", allowedAPIID)
+	if thumbnailer, err := media.NewFFmpegThumbnailerFromPATH(2); err == nil {
+		dispatcher.SetThumbnailer(thumbnailer)
+		slog.Info("media: video thumbnails enabled")
+	} else {
+		slog.Info("media: video thumbnails disabled", "err", err)
 	}
+	if gifTranscoder, err := media.NewFFmpegGIFTranscoder(); err == nil {
+		dispatcher.SetGIFTranscoder(gifTranscoder)
+		slog.Info("media: gif transcode enabled")
+	} else {
+		slog.Info("media: gif transcode disabled", "err", err)
+	}
+	dispatcher.SetAPIAppStore(store)
+	slog.Info("auth api validation: database app list")
 	//load countries
 	if err := rpc.LoadCountries("data/countries.json"); err != nil {
 		slog.Warn("load countries", "err", err) //没有也不能崩溃，继续启动
 	}
 	rpc.SetMapboxToken(mapboxToken)//注入mapbox public token
+	rpc.SetUploadQuotaBytes(int64(getInt("UPLOAD_QUOTA_BYTES", 0)))//上传限流
+	rpc.SetUploadInflightLimits(
+		int64(getInt("UPLOAD_INFLIGHT_MAX_BYTES", 2<<30)),
+		getInt("UPLOAD_INFLIGHT_MAX_PARTS", 8192),
+		getInt("UPLOAD_INFLIGHT_MAX_FILES", 16),//预设数值
+	)
+	rpc.SetFileReferenceSecret([]byte(get("MEDIA_REF_SECRET", "")))
 	rpc.InitAnonAppConfig()//从生成的Go代码构建anon appconfig
 	tcpNum, _ := strconv.Atoi(tcpPort)
 	rpc.SetConfigOverride(host, tcpNum, testMode == "true" || testMode == "1")
@@ -206,9 +237,11 @@ func main() {
 		RedisLimitPrefix: get("LIMIT_KEY_PREFIX", "baigram:limit"),
 		MaxConnsPerIP:    getInt("MAX_CONNS_PER_IP", 16),
 		MaxTotalConns:    getInt("MAX_TOTAL_CONNS", 16384),
+		MaxConcurrentHandshakes: getInt("MAX_CONCURRENT_HANDSHAKES", 64),//max concu 限流
 	}
 
 	s := gateway.New(cfg, kr)
+	s.Metrics().Extra = dispatcher.WriteMediaMetrics
 	dispatcher.SetSessions(s.SessionManager())
 	dispatcher.SetPusher(s.PushToUser)
 	dispatcher.SetLiveConn(s.HasUserConn)
@@ -276,6 +309,7 @@ func main() {
 				Password: adminPass,
 				WebDir:   get("ADMIN_WEB_DIR", "admin/vue/dist"),
 				DB:       store.DB,
+				Data:     store,//data是store层
 			})
 			if err != nil {
 				slog.Error("admin server", "err", err)
@@ -330,12 +364,41 @@ func main() {
 				} else {
 					slog.Warn("media: expire uploads", "err", err)
 				}
+				if n, err := store.DeleteExpiredUploadParts(ctx, time.Now().Add(-24*time.Hour), 1000); err == nil && n > 0 {
+					slog.Debug("upload parts: deleted expired", "count", n)
+				}
 				if photos, err := store.ExpirePhotos(ctx, time.Now().Add(-30*24*time.Hour)); err == nil {
 					for _, p := range photos {
 						ms.DeletePhoto(p.ID, p.Sizes)
 					}
 				} else {
 					slog.Warn("media: expire photos", "err", err)
+				}
+				if n, err := store.DeleteExpiredAlbumReservations(ctx, time.Now().Add(-24*time.Hour), 1000); err == nil && n > 0 {
+					slog.Debug("album reservations: deleted expired", "count", n)
+				}
+				if n, err := store.DeleteOldUploadReceipts(ctx, time.Now().Add(-7*24*time.Hour), 500); err == nil && n > 0 {
+					slog.Debug("upload receipts: deleted old", "count", n)
+				}
+				if docs, err := store.DeleteOrphanDocuments(ctx, time.Now().Add(-24*time.Hour), 100); err == nil {
+					for _, doc := range docs {
+						_ = store.DeleteFileBlob(ctx, fmt.Sprintf("doc:%d", doc.ID))
+						_ = ms.DeleteBlob(ctx, fmt.Sprintf("doc:%d", doc.ID))
+						_ = ms.DeleteBlob(ctx, fmt.Sprintf("doc:%d:fast", doc.ID))
+						for _, thumb := range doc.Thumbs {
+							_ = store.DeleteFileBlob(ctx, fmt.Sprintf("doc:%d:%s", doc.ID, thumb.Type))
+							_ = ms.DeleteBlob(ctx, fmt.Sprintf("doc:%d:%s", doc.ID, thumb.Type))
+						}
+					}
+				} else {
+					slog.Warn("media: orphan documents", "err", err)
+				}
+				if photos, err := store.DeleteOrphanPhotos(ctx, time.Now().Add(-24*time.Hour), 100); err == nil {
+					for _, p := range photos {
+						ms.DeletePhoto(p.ID, p.Sizes)
+					}
+				} else {
+					slog.Warn("media: orphan photos", "err", err)
 				}
 				cancel()
 			}

@@ -1,6 +1,7 @@
 package database
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -40,6 +41,11 @@ type ScheduledMessage struct {
 	LastError      string
 	CreatedAt      int
 	UpdatedAt      int
+	MediaKind      string
+	MediaID        int64
+	MediaFlags     int
+	GroupedID      int64
+	Entities       []byte
 }
 
 type CreateScheduledMessageRequest struct {
@@ -52,6 +58,11 @@ type CreateScheduledMessageRequest struct {
 	ScheduleDate   int
 	SendWhenOnline bool
 	Date           int
+	MediaKind      string
+	MediaID        int64
+	MediaFlags     int
+	GroupedID      int64
+	Entities       []byte
 }
 
 type EditScheduledMessageRequest struct {
@@ -60,6 +71,8 @@ type EditScheduledMessageRequest struct {
 	ID              int
 	Text            string
 	SetText         bool
+	Invert          bool
+	Entities        []byte
 	ScheduleDate    int
 	SetScheduleDate bool
 	SendWhenOnline  bool
@@ -67,7 +80,8 @@ type EditScheduledMessageRequest struct {
 }
 
 const scheduledMessageColumns = `owner_id, scheduled_id, peer_id, random_id, text, silent, reply_to_id,
-	schedule_date, send_when_online, state, sent_msg_id, lease_until, last_error, created_at, updated_at`
+	schedule_date, send_when_online, state, sent_msg_id, lease_until, last_error, created_at, updated_at,
+	media_kind, media_id, media_flags, grouped_id, entities`
 
 func (s *Store) CreateScheduledMessage(ctx context.Context, req CreateScheduledMessageRequest) (ScheduledMessage, bool, error) {
 	if req.OwnerID == 0 || req.PeerID == 0 || req.Date == 0 {
@@ -115,10 +129,12 @@ func (s *Store) CreateScheduledMessage(ctx context.Context, req CreateScheduledM
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO scheduled_messages (
 			owner_id, scheduled_id, peer_id, random_id, text, silent, reply_to_id,
-			schedule_date, send_when_online, state, created_at, updated_at
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			schedule_date, send_when_online, state, created_at, updated_at,
+			media_kind, media_id, media_flags, grouped_id, entities
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		req.OwnerID, nextID, req.PeerID, req.RandomID, req.Text, req.Silent, req.ReplyToID,
-		req.ScheduleDate, req.SendWhenOnline, ScheduledStatePending, req.Date, req.Date); err != nil {
+		req.ScheduleDate, req.SendWhenOnline, ScheduledStatePending, req.Date, req.Date,
+		req.MediaKind, req.MediaID, req.MediaFlags, req.GroupedID, req.Entities); err != nil {
 		return ScheduledMessage{}, false, err
 	}
 	msg, ok, err := scheduledByIDTx(ctx, tx, req.OwnerID, nextID)
@@ -181,8 +197,10 @@ func (s *Store) EditScheduledMessage(ctx context.Context, req EditScheduledMessa
 		return ScheduledMessage{}, ErrScheduledNotFound
 	}
 	text := current.Text
+	entities := current.Entities
 	if req.SetText {
 		text = req.Text
+		entities = req.Entities
 	}
 	scheduleDate := current.ScheduleDate
 	sendWhenOnline := current.SendWhenOnline
@@ -190,10 +208,14 @@ func (s *Store) EditScheduledMessage(ctx context.Context, req EditScheduledMessa
 		scheduleDate = req.ScheduleDate
 		sendWhenOnline = req.SendWhenOnline
 	}
+	invertValue := 0
+	if req.Invert {
+		invertValue = MediaFlagInvert
+	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE scheduled_messages SET text=?, schedule_date=?, send_when_online=?, updated_at=?
+		`UPDATE scheduled_messages SET text=?, entities=?, schedule_date=?, send_when_online=?, media_flags=(media_flags & ~?) | ?, updated_at=?
 		 WHERE owner_id=? AND peer_id=? AND scheduled_id=? AND state=?`,
-		text, scheduleDate, sendWhenOnline, req.Date,
+		text, entities, scheduleDate, sendWhenOnline, MediaFlagInvert, invertValue, req.Date,
 		req.OwnerID, req.PeerID, req.ID, ScheduledStatePending); err != nil {
 		return ScheduledMessage{}, err
 	}
@@ -488,7 +510,12 @@ func sameScheduledRequest(m ScheduledMessage, req CreateScheduledMessageRequest)
 		m.Silent == req.Silent &&
 		m.ReplyToID == req.ReplyToID &&
 		m.ScheduleDate == req.ScheduleDate &&
-		m.SendWhenOnline == req.SendWhenOnline
+		m.SendWhenOnline == req.SendWhenOnline &&
+		m.MediaKind == req.MediaKind &&
+		m.MediaID == req.MediaID &&
+		m.MediaFlags == req.MediaFlags &&
+		m.GroupedID == req.GroupedID &&
+		bytes.Equal(m.Entities, req.Entities)
 }
 
 func truncateRunes(s string, n int) string {
@@ -575,7 +602,7 @@ func scanScheduledMessage(scanner interface{ Scan(...any) error }) (ScheduledMes
 	if err := scanner.Scan(
 		&msg.OwnerID, &msg.ID, &msg.PeerID, &msg.RandomID, &msg.Text, &silent, &msg.ReplyToID,
 		&msg.ScheduleDate, &sendWhenOnline, &msg.State, &msg.SentMsgID, &msg.LeaseUntil, &msg.LastError,
-		&msg.CreatedAt, &msg.UpdatedAt,
+		&msg.CreatedAt, &msg.UpdatedAt, &msg.MediaKind, &msg.MediaID, &msg.MediaFlags, &msg.GroupedID, &msg.Entities,
 	); err != nil {
 		return ScheduledMessage{}, err
 	}

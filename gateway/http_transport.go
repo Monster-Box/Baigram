@@ -202,9 +202,12 @@ func (d *v1Dispatch) httpEncrypted(body []byte) ([]byte, error) {
 	}
 
 	budget := int64(maxDecompressedBytesPerFrame)
-	ctor, payload, err := mtp.UnwrapWithBudget(env.Body, &budget)
+	ctor, declaredLayer, payload, err := mtp.UnwrapWithBudgetLayer(env.Body, &budget)
 	if err != nil {
 		return nil, err
+	}
+	if declaredLayer > 0 && sess != nil {
+		sess.SetLayer(declaredLayer)
 	}
 	if ctor != httpWaitTypeID {
 		if code := checkIncomingMessageShape(time.Now(), env.MsgID, env.SeqNo, ctor); code != 0 {
@@ -390,9 +393,12 @@ func (d *v1Dispatch) httpHandleContainer(
 		if err != nil {
 			break
 		}
-		innerCtor, innerBody, err := mtp.UnwrapWithBudget(inner, budget)
+		innerCtor, innerLayer, innerBody, err := mtp.UnwrapWithBudgetLayer(inner, budget)
 		if err != nil {
 			return err
+		}
+		if innerLayer > 0 && sess != nil {
+			sess.SetLayer(innerLayer)
 		}
 		if innerCtor != httpWaitTypeID {
 			if code := checkIncomingMessageShape(time.Now(), innerMsgID, innerSeq, innerCtor); code != 0 {
