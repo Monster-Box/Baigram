@@ -51,14 +51,16 @@ type Dispatcher struct {
 	//sessions resolves perm auth keys for auth.bindTempAuthKey
 	sessions *mtp.SessionManager
 	//fix: temp auth_key hex -> perm auth_key hex (PFS binding)
-	tempMu          sync.Mutex
-	tempKeyBindings map[string]tempKeyBinding
-	rpcSlots        chan struct{}
-	push            func(userID int64, obj bin.Object) int
-	pushLanes       []chan func()
-	liveConn        func(userID int64) bool
-	presenceMu      sync.Mutex
-	presenceCache   map[int64]presenceEntry
+	tempMu            sync.Mutex
+	tempKeyBindings   map[string]tempKeyBinding
+	rpcSlots          chan struct{}
+	push              func(userID int64, obj bin.Object) int
+	pushLanes         []chan func()
+	liveConn          func(userID int64) bool
+	presenceMu        sync.Mutex
+	presenceCache     map[int64]presenceEntry
+	onlineSweepMu     sync.Mutex
+	onlineSweepCursor int64
 }
 
 func NewDispatcher(log *slog.Logger) *Dispatcher {
@@ -86,6 +88,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerSearchHandlers(d)
 	registerContactsHandlers(d)
 	registerMessageHandlers(d)
+	registerScheduledHandlers(d)
 	registerPinHandlers(d)
 	registerSearchMessagesHandler(d)
 	registerStatusHandlers(d)

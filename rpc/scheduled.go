@@ -1,0 +1,437 @@
+package rpc
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"hash/fnv"
+	"time"
+	"unicode/utf16"
+
+	"github.com/gotd/td/layerx"
+	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
+)
+
+const (
+	maxScheduledPerPeer       = 100
+	maxScheduledIDsPerRequest = 100
+)
+
+func registerScheduledHandlers(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymMessagesGetScheduledHistory, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesGetScheduledHistoryRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		msgs, err := st.ListScheduledMessages(ctx, viewerID, peer.ID, nil, maxScheduledPerPeer)
+		if err != nil {
+			return nil, err
+		}
+		if req.Hash != 0 && req.Hash == scheduledListHash(msgs) {
+			return &tg.MessagesMessagesNotModified{Count: len(msgs)}, nil
+		}
+		return d.scheduledMessagesResult(ctx, st, viewerID, msgs), nil
+	}); err != nil {
+		d.log.Warn("rpc: register getScheduledHistory", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymMessagesGetScheduledMessages, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesGetScheduledMessagesRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		if len(req.ID) > maxScheduledIDsPerRequest {
+			return nil, authErr(400, "MSG_ID_INVALID")
+		}
+		if len(req.ID) == 0 {
+			return d.scheduledMessagesResult(ctx, st, viewerID, nil), nil
+		}
+		msgs, err := st.ListScheduledMessages(ctx, viewerID, peer.ID, req.ID, maxScheduledPerPeer)
+		if err != nil {
+			return nil, err
+		}
+		return d.scheduledMessagesResult(ctx, st, viewerID, msgs), nil
+	}); err != nil {
+		d.log.Warn("rpc: register getScheduledMessages", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymMessagesSendScheduledMessages, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesSendScheduledMessagesRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		if len(req.ID) > maxScheduledIDsPerRequest {
+			return nil, authErr(400, "MSG_ID_INVALID")
+		}
+		now := int(time.Now().Unix())
+		if len(req.ID) == 0 {
+			return emptyUpdates(now), nil
+		}
+		claimed, err := st.ClaimScheduledMessages(ctx, viewerID, peer.ID, req.ID, now, now+scheduledLeaseSeconds)
+		if err != nil {
+			return nil, err
+		}
+		return d.sendClaimedScheduled(ctx, st, viewerID, peer, claimed, now)
+	}); err != nil {
+		d.log.Warn("rpc: register sendScheduledMessages", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymMessagesDeleteScheduledMessages, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesDeleteScheduledMessagesRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		if len(req.ID) > maxScheduledIDsPerRequest {
+			return nil, authErr(400, "MSG_ID_INVALID")
+		}
+		now := int(time.Now().Unix())
+		if len(req.ID) == 0 {
+			return emptyUpdates(now), nil
+		}
+		deleted, err := st.DeleteScheduledMessages(ctx, viewerID, peer.ID, req.ID, now)
+		if err != nil {
+			return nil, err
+		}
+		if len(deleted) == 0 {
+			return emptyUpdates(now), nil
+		}
+		ids := make([]int, 0, len(deleted))
+		for _, msg := range deleted {
+			ids = append(ids, msg.ID)
+		}
+		upd := deleteScheduledUpdate(&tg.PeerUser{UserID: peer.ID}, ids, nil, now)
+		d.pushToUser(viewerID, upd)
+		return upd, nil
+	}); err != nil {
+		d.log.Warn("rpc: register deleteScheduledMessages", "err", err)
+	}
+
+	if err := d.table.Add(layerx.SymMessagesEditMessage, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesEditMessageRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		if req.Media != nil {
+			switch req.Media.(type) {
+			case *tg.InputMediaEmpty, *tg.InputMediaWebPage:
+			default:
+				return nil, authErr(400, "MEDIA_INVALID")
+			}
+		}
+		text, setText := req.GetMessage()
+		if setText {
+			if text == "" {
+				return nil, authErr(400, "MESSAGE_EMPTY")
+			}
+			if len(utf16.Encode([]rune(text))) > maxMessageChars {
+				return nil, authErr(400, "MESSAGE_TOO_LONG")
+			}
+		}
+		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		now := int(time.Now().Unix())
+		scheduleDate, hasSchedule := req.GetScheduleDate()
+		sendWhenOnline := false
+		if hasSchedule {
+			if scheduleDate == scheduleUntilOnline {
+				sendWhenOnline = true
+			} else if scheduleDate <= 0 {
+				return nil, authErr(400, "SCHEDULE_DATE_INVALID")
+			}
+		}
+		msg, err := st.EditScheduledMessage(ctx, database.EditScheduledMessageRequest{
+			OwnerID: viewerID, PeerID: peer.ID, ID: req.ID,
+			Text: text, SetText: setText,
+			ScheduleDate: scheduleDate, SetScheduleDate: hasSchedule,
+			SendWhenOnline: sendWhenOnline, Date: now,
+		})
+		if err != nil {
+			if errors.Is(err, database.ErrScheduledNotFound) {
+				return nil, authErr(400, "MESSAGE_ID_INVALID")
+			}
+			return nil, err
+		}
+		me, err := st.GetUserByID(ctx, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		aliases := d.contactAliasMap(ctx, st, viewerID)
+		upd := &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(msg, viewerID)}},
+			Users: []tg.UserClass{
+				d.userTLFor(ctx, st, me, viewerID),
+				d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
+			},
+			Chats: []tg.ChatClass{},
+			Date:  now,
+			Seq:   0,
+		}
+		d.pushToUser(viewerID, upd)
+		return upd, nil
+	}); err != nil {
+		d.log.Warn("rpc: register editMessage", "err", err)
+	}
+}
+
+func (d *Dispatcher) scheduleMessage(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, req *tg.MessagesSendMessageRequest, replyToID int64, now int) (*tg.Updates, error) {
+	msg, _, err := st.CreateScheduledMessage(ctx, database.CreateScheduledMessageRequest{
+		OwnerID:        viewerID,
+		PeerID:         peer.ID,
+		RandomID:       req.RandomID,
+		Text:           req.Message,
+		Silent:         req.Silent,
+		ReplyToID:      replyToID,
+		ScheduleDate:   req.ScheduleDate,
+		SendWhenOnline: req.ScheduleDate == scheduleUntilOnline,
+		Date:           now,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, database.ErrScheduledTooMuch):
+			return nil, authErr(400, "SCHEDULE_TOO_MUCH")
+		case errors.Is(err, database.ErrScheduledOwner):
+			return nil, authErr(400, "PEER_ID_INVALID")
+		case errors.Is(err, database.ErrRandomIDDuplicate):
+			return nil, authErr(400, "RANDOM_ID_DUPLICATE")
+		default:
+			return nil, err
+		}
+	}
+	me, err := st.GetUserByID(ctx, viewerID)
+	if err != nil {
+		return nil, err
+	}
+	aliases := d.contactAliasMap(ctx, st, viewerID)
+	out := &tg.Updates{
+		Updates: []tg.UpdateClass{
+			&tg.UpdateMessageID{ID: msg.ID, RandomID: req.RandomID},
+			&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(msg, viewerID)},
+		},
+		Users: []tg.UserClass{
+			d.userTLFor(ctx, st, me, viewerID),
+			d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
+		},
+		Chats: []tg.ChatClass{},
+		Date:  now,
+		Seq:   0,
+	}
+	d.pushToUser(viewerID, out)
+	return out, nil
+}
+
+func (d *Dispatcher) scheduledMessageTL(m database.ScheduledMessage, viewerID int64) *tg.Message {
+	msg := &tg.Message{
+		ID:      m.ID,
+		PeerID:  &tg.PeerUser{UserID: m.PeerID},
+		Date:    m.ScheduleDate,
+		Message: m.Text,
+	}
+	msg.SetOut(m.OwnerID == viewerID)
+	msg.SetFromID(&tg.PeerUser{UserID: m.OwnerID})
+	if m.Silent {
+		msg.SetSilent(true)
+	}
+	msg.SetFromScheduled(true)
+	if m.ReplyToID != 0 {
+		reply := &tg.MessageReplyHeader{}
+		reply.SetReplyToMsgID(int(m.ReplyToID))
+		msg.SetReplyTo(reply)
+	}
+	return msg
+}
+
+func (d *Dispatcher) scheduledMessagesResult(ctx context.Context, st *database.Store, viewerID int64, msgs []database.ScheduledMessage) *tg.MessagesMessages {
+	out := &tg.MessagesMessages{
+		Messages: make([]tg.MessageClass, 0, len(msgs)),
+		Chats:    []tg.ChatClass{},
+		Users:    make([]tg.UserClass, 0, 2),
+	}
+	seen := make(map[int64]bool, 2)
+	if me, err := st.GetUserByID(ctx, viewerID); err == nil && me != nil {
+		out.Users = append(out.Users, d.userTLFor(ctx, st, me, viewerID))
+		seen[viewerID] = true
+	}
+	aliases := d.contactAliasMap(ctx, st, viewerID)
+	for _, m := range msgs {
+		out.Messages = append(out.Messages, d.scheduledMessageTL(m, viewerID))
+		if seen[m.PeerID] {
+			continue
+		}
+		u, err := st.GetUserByID(ctx, m.PeerID)
+		if err != nil || u == nil {
+			continue
+		}
+		seen[m.PeerID] = true
+		out.Users = append(out.Users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
+	}
+	return out
+}
+
+func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, claimed []database.ScheduledMessage, now int) (*tg.Updates, error) {
+	if len(claimed) == 0 {
+		return emptyUpdates(now), nil
+	}
+	combined := &tg.Updates{
+		Updates: make([]tg.UpdateClass, 0, len(claimed)*3),
+		Users:   []tg.UserClass{},
+		Chats:   []tg.ChatClass{},
+		Date:    now,
+		Seq:     0,
+	}
+	deletedIDs := make([]int, 0, len(claimed))
+	sentIDs := make([]int, 0, len(claimed))
+	for _, scheduled := range claimed {
+		msg, _, upd, err := d.sendPrivateMessage(ctx, st, scheduled.OwnerID, peer, privateSend{
+			text: scheduled.Text, silent: scheduled.Silent, replyToID: scheduled.ReplyToID,
+			randomID: scheduled.RandomID, date: now,
+		})
+		if err != nil {
+			_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
+			return nil, err
+		}
+		if err := st.MarkScheduledMessageSent(ctx, scheduled.OwnerID, scheduled.ID, msg.ID, now); err != nil {
+			return nil, err
+		}
+		deletedIDs = append(deletedIDs, scheduled.ID)
+		sentIDs = append(sentIDs, int(msg.ID))
+		if upd != nil {
+			combined.Updates = append(combined.Updates, upd.Updates...)
+			combined.Users = mergeUsers(combined.Users, upd.Users)
+			combined.Chats = mergeChats(combined.Chats, upd.Chats)
+		}
+	}
+	del := deleteScheduledUpdate(&tg.PeerUser{UserID: peer.ID}, deletedIDs, sentIDs, now)
+	combined.Updates = append(combined.Updates, del.Updates...)
+	combined.Users = mergeUsers(combined.Users, del.Users)
+	combined.Chats = mergeChats(combined.Chats, del.Chats)
+	d.pushToUser(viewerID, del)
+	return combined, nil
+}
+
+func deleteScheduledUpdate(peer tg.PeerClass, ids, sentIDs []int, date int) *tg.Updates {
+	update := &tg.UpdateDeleteScheduledMessages{
+		Peer:     peer,
+		Messages: append([]int(nil), ids...),
+	}
+	if len(sentIDs) > 0 {
+		update.SetSentMessages(append([]int(nil), sentIDs...))
+	}
+	return &tg.Updates{
+		Updates: []tg.UpdateClass{update},
+		Users:   []tg.UserClass{},
+		Chats:   []tg.ChatClass{},
+		Date:    date,
+		Seq:     0,
+	}
+}
+
+func emptyUpdates(date int) *tg.Updates {
+	return &tg.Updates{
+		Updates: []tg.UpdateClass{},
+		Users:   []tg.UserClass{},
+		Chats:   []tg.ChatClass{},
+		Date:    date,
+		Seq:     0,
+	}
+}
+
+func mergeUsers(dst, src []tg.UserClass) []tg.UserClass {
+	seen := make(map[int64]bool, len(dst))
+	for _, u := range dst {
+		if user, ok := u.(*tg.User); ok {
+			seen[user.ID] = true
+		}
+	}
+	for _, u := range src {
+		if user, ok := u.(*tg.User); ok {
+			if seen[user.ID] {
+				continue
+			}
+			seen[user.ID] = true
+		}
+		dst = append(dst, u)
+	}
+	return dst
+}
+
+func mergeChats(dst, src []tg.ChatClass) []tg.ChatClass {
+	return append(dst, src...)
+}
+
+func scheduledListHash(msgs []database.ScheduledMessage) int64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	for _, m := range msgs {
+		binary.LittleEndian.PutUint64(buf[:], uint64(m.ID))
+		_, _ = h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], 0)
+		_, _ = h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], uint64(int64(m.ScheduleDate)))
+		_, _ = h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], uint64(int64(m.UpdatedAt)))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write([]byte(m.Text))
+		_, _ = h.Write([]byte{0})
+	}
+	return int64(h.Sum64() & 0x7fffffffffffffff)
+}

@@ -120,6 +120,7 @@ func (d *Dispatcher) UserConnected(userID int64) {
 	defer cancel()
 	_ = d.store.ClearOffline(ctx, userID)
 	d.invalidatePresence(userID)
+	go d.dispatchOnlineScheduledFor(userID)
 }
 
 func (d *Dispatcher) UserDisconnected(userID int64) {

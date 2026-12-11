@@ -5,7 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+
+	"github.com/go-sql-driver/mysql"
 )
+
+var ErrRandomIDDuplicate = errors.New("random id duplicate")
 
 type Message struct {
 	ID            int64
@@ -13,43 +17,113 @@ type Message struct {
 	ToID          int64
 	Text          string
 	Date          int
+	Silent        bool
+	RandomID      int64
 	ServiceAction int
 	ReplyToID     int64
 }
 
+type SendMessageRequest struct {
+	FromID    int64
+	ToID      int64
+	Text      string
+	Date      int
+	Silent    bool
+	ReplyToID int64
+	RandomID  int64
+}
+
 func (s *Store) SendMessage(ctx context.Context, fromID, toID int64, text string, date int) (*Message, error) {
+	msg, _, err := s.SendMessageEx(ctx, SendMessageRequest{FromID: fromID, ToID: toID, Text: text, Date: date})
+	return msg, err
+}
+
+func (s *Store) SendMessageEx(ctx context.Context, req SendMessageRequest) (*Message, bool, error) {
+	if req.RandomID != 0 {
+		existing, ok, err := s.messageByRandomID(ctx, req.FromID, req.RandomID)
+		if err != nil {
+			return nil, false, err
+		}
+		if ok {
+			if !sameSendRequest(existing, req) {
+				return nil, false, ErrRandomIDDuplicate
+			}
+			return existing, true, nil
+		}
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer tx.Rollback()
 
+	var randomArg any
+	if req.RandomID != 0 {
+		randomArg = req.RandomID
+	}
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO messages (from_id, to_id, text, date) VALUES (?,?,?,?)`,
-		fromID, toID, text, date)
+		`INSERT INTO messages (from_id, to_id, text, date, silent, reply_to_id, random_id) VALUES (?,?,?,?,?,?,?)`,
+		req.FromID, req.ToID, req.Text, req.Date, req.Silent, req.ReplyToID, randomArg)
 	if err != nil {
-		return nil, err
+		_ = tx.Rollback()
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1062 && req.RandomID != 0 {
+			existing, ok, qerr := s.messageByRandomID(ctx, req.FromID, req.RandomID)
+			if qerr != nil {
+				return nil, false, qerr
+			}
+			if ok {
+				if !sameSendRequest(existing, req) {
+					return nil, false, ErrRandomIDDuplicate
+				}
+				return existing, true, nil
+			}
+		}
+		return nil, false, err
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	users := []int64{fromID}
-	if toID != fromID {
-		users = append(users, toID)
+	users := []int64{req.FromID}
+	if req.ToID != req.FromID {
+		users = append(users, req.ToID)
 	}
 	for _, uid := range users {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO user_state (user_id, pts, seq, date) VALUES (?,?,1,?)
 			 ON DUPLICATE KEY UPDATE pts=GREATEST(pts,VALUES(pts)), seq=seq+1, date=VALUES(date)`,
-			uid, id, date); err != nil {
-			return nil, err
+			uid, id, req.Date); err != nil {
+			return nil, false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &Message{ID: id, FromID: fromID, ToID: toID, Text: text, Date: date}, nil
+	return &Message{
+		ID: id, FromID: req.FromID, ToID: req.ToID, Text: req.Text,
+		Date: req.Date, Silent: req.Silent, RandomID: req.RandomID, ReplyToID: req.ReplyToID,
+	}, false, nil
+}
+
+func sameSendRequest(m *Message, req SendMessageRequest) bool {
+	return m.ToID == req.ToID && m.Text == req.Text && m.Silent == req.Silent && m.ReplyToID == req.ReplyToID
+}
+
+func (s *Store) messageByRandomID(ctx context.Context, fromID, randomID int64) (*Message, bool, error) {
+	row := s.DB.QueryRowContext(ctx,
+		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id
+		 FROM messages WHERE from_id=? AND random_id=? LIMIT 1`, fromID, randomID)
+	var m Message
+	var rid sql.NullInt64
+	if err := row.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	m.RandomID = rid.Int64
+	return &m, true, nil
 }
 
 func (s *Store) GetUserState(ctx context.Context, userID int64) (pts, seq, date int, err error) {
@@ -66,7 +140,7 @@ func (s *Store) GetUserState(ctx context.Context, userID int64) (pts, seq, date 
 
 func (s *Store) MessagesSince(ctx context.Context, userID, pts int64, limit int) ([]Message, error) {
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id FROM messages
+		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
 		 WHERE (from_id=? OR to_id=?) AND id > ? ORDER BY id LIMIT ?`,
 		userID, userID, pts, limit)
 	if err != nil {
@@ -78,7 +152,7 @@ func (s *Store) MessagesSince(ctx context.Context, userID, pts int64, limit int)
 
 func (s *Store) GetDialogs(ctx context.Context, userID int64, limit int) ([]Message, error) {
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.reply_to_id
+		`SELECT m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.reply_to_id, m.silent, m.random_id
 		 FROM messages m
 		 JOIN (
 		   SELECT CASE WHEN from_id=? THEN to_id ELSE from_id END AS peer, MAX(id) AS mid
@@ -136,7 +210,7 @@ func (s *Store) historyBackward(ctx context.Context, userID, peerID int64, offse
 	if maxID > 0 && (upper == 0 || maxID < upper) {
 		upper = maxID
 	}
-	q := `SELECT id, from_id, to_id, text, date, service_action, reply_to_id FROM messages
+	q := `SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
 		WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))`
 	args := []any{userID, peerID, peerID, userID}
 	if upper > 0 {
@@ -154,7 +228,7 @@ func (s *Store) historyBackward(ctx context.Context, userID, peerID int64, offse
 }
 
 func (s *Store) historyForward(ctx context.Context, userID, peerID int64, offsetID, count int, inclusive bool) ([]Message, error) {
-	q := `SELECT id, from_id, to_id, text, date, service_action, reply_to_id FROM messages
+	q := `SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
 		WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))`
 	args := []any{userID, peerID, peerID, userID}
 	if offsetID > 0 {
@@ -179,9 +253,11 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
 		var m Message
-		if err := rows.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID); err != nil {
+		var rid sql.NullInt64
+		if err := rows.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid); err != nil {
 			return nil, err
 		}
+		m.RandomID = rid.Int64
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -227,13 +303,15 @@ func (s *Store) AddServiceMessage(ctx context.Context, fromID, toID int64, actio
 
 func (s *Store) GetMessageInConv(ctx context.Context, userID, peerID, msgID int64) (*Message, error) {
 	row := s.DB.QueryRowContext(ctx,
-		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id FROM messages
+		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
 		 WHERE id=? AND ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))`,
 		msgID, userID, peerID, peerID, userID)
 	var m Message
-	if err := row.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID); err != nil {
+	var rid sql.NullInt64
+	if err := row.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid); err != nil {
 		return nil, err
 	}
+	m.RandomID = rid.Int64
 	return &m, nil
 }
 
@@ -248,7 +326,7 @@ func (s *Store) GetMessagesInConv(ctx context.Context, userID int64, ids []int64
 		args = append(args, id)
 	}
 	args = append(args, userID, userID)
-	q := `SELECT id, from_id, to_id, text, date, service_action, reply_to_id FROM messages
+	q := `SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id FROM messages
 		WHERE id IN (` + strings.Join(ph, ",") + `) AND (from_id=? OR to_id=?) ORDER BY id`
 	rows, err := s.DB.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -290,7 +368,7 @@ func (s *Store) SearchMessages(ctx context.Context, userID, peerID int64, query 
 	}
 
 	pageArgs := append(append([]any{}, args...), limit)
-	q := `SELECT m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.reply_to_id` + base + ` ORDER BY m.id DESC LIMIT ?`
+	q := `SELECT m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.reply_to_id, m.silent, m.random_id` + base + ` ORDER BY m.id DESC LIMIT ?`
 	if addOffset > 0 {
 		q += ` OFFSET ?`
 		pageArgs = append(pageArgs, addOffset)

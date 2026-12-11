@@ -24,7 +24,8 @@ import (
 )
 
 //读.env配置文件
-func readEnv(path string) (map[string]string, error) {	f, err := os.Open(path)
+func readEnv(path string) (map[string]string, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -259,6 +260,9 @@ func main() {
 	//打印日志
 	slog.Info("baigram listening", "tcp", cfg.TCPAddr, "wss", cfg.WSSAddr, "test", testMode)
 
+	scheduledCtx, scheduledCancel := context.WithCancel(context.Background())
+	go dispatcher.RunScheduled(scheduledCtx)
+
 	var adminHTTP *http.Server
 	if adminAddr := get("ADMIN_ADDR", ""); adminAddr != "" {
 		adminUser := get("ADMIN_USERNAME", "")
@@ -338,12 +342,13 @@ func main() {
 		}
 	}()
 
-	stop := make(chan os.Signal, 1)//关闭信号
+	stop := make(chan os.Signal, 1) //关闭信号
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)//timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) //timeout
 	defer cancel()
+	scheduledCancel()
 	if adminHTTP != nil {
 		if err := adminHTTP.Shutdown(ctx); err != nil {
 			slog.Warn("admin shutdown", "err", err)

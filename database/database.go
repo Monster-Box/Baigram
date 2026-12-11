@@ -148,8 +148,32 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			to_id BIGINT NOT NULL,
 			text MEDIUMTEXT NOT NULL,
 			date INT NOT NULL,
+			silent TINYINT NOT NULL DEFAULT 0,
+			random_id BIGINT DEFAULT NULL,
 			KEY idx_from (from_id, id),
-			KEY idx_to (to_id, id)
+			KEY idx_to (to_id, id),
+			UNIQUE KEY uk_from_random (from_id, random_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS scheduled_messages (
+			owner_id BIGINT NOT NULL,
+			scheduled_id INT NOT NULL,
+			peer_id BIGINT NOT NULL,
+			random_id BIGINT NOT NULL DEFAULT 0,
+			text MEDIUMTEXT NOT NULL,
+			silent TINYINT NOT NULL DEFAULT 0,
+			reply_to_id BIGINT NOT NULL DEFAULT 0,
+			schedule_date INT NOT NULL DEFAULT 0,
+			send_when_online TINYINT NOT NULL DEFAULT 0,
+			state VARCHAR(16) NOT NULL DEFAULT 'pending',
+			sent_msg_id BIGINT NOT NULL DEFAULT 0,
+			lease_until INT NOT NULL DEFAULT 0,
+			last_error VARCHAR(255) NOT NULL DEFAULT '',
+			created_at INT NOT NULL DEFAULT 0,
+			updated_at INT NOT NULL DEFAULT 0,
+			PRIMARY KEY (owner_id, scheduled_id),
+			KEY idx_due (state, send_when_online, schedule_date),
+			KEY idx_online (send_when_online, state, peer_id),
+			KEY idx_random (owner_id, random_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS message_pins (
 			owner_id BIGINT NOT NULL,
@@ -249,6 +273,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE users ADD UNIQUE KEY uk_username (username)`,
 		`ALTER TABLE messages ADD COLUMN service_action INT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN reply_to_id BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN silent TINYINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN random_id BIGINT DEFAULT NULL`,
+		`ALTER TABLE messages ADD UNIQUE KEY uk_from_random (from_id, random_id)`,
 	}
 	for _, ddl := range columns {
 		if err := s.addColumn(ctx, ddl); err != nil {

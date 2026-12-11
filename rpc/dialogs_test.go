@@ -14,6 +14,53 @@ import (
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
+func TestGetPeerDialogsSelf(t *testing.T) {
+	st := openTestStore(t)
+	d := newContactsDispatcher(t, st)
+	alice := newTestUser(t, st, "A")
+	carol := newTestUser(t, st, "C")
+	ctx := context.Background()
+
+	if _, err := st.SendMessage(ctx, alice.ID, alice.ID, "note to self", int(time.Now().Unix())); err != nil {
+		t.Fatalf("send self message: %v", err)
+	}
+
+	out := callRPCAs(t, d, testSession(alice.ID), &tg.MessagesGetPeerDialogsRequest{
+		Peers: []tg.InputDialogPeerClass{
+			&tg.InputDialogPeer{Peer: &tg.InputPeerSelf{}},
+		},
+	})
+	pd, ok := out.(*tg.MessagesPeerDialogs)
+	if !ok {
+		t.Fatalf("getPeerDialogs returned %T", out)
+	}
+	if len(pd.Dialogs) != 1 || len(pd.Messages) != 1 {
+		t.Fatalf("dialogs=%d messages=%d", len(pd.Dialogs), len(pd.Messages))
+	}
+	dialog, ok := pd.Dialogs[0].(*tg.Dialog)
+	if !ok {
+		t.Fatalf("dialog is %T", pd.Dialogs[0])
+	}
+	peer, ok := dialog.Peer.(*tg.PeerUser)
+	if !ok || peer.UserID != alice.ID {
+		t.Fatalf("dialog peer %#v", dialog.Peer)
+	}
+	userInUsers(t, pd.Users, alice.ID)
+
+	out = callRPCAs(t, d, testSession(carol.ID), &tg.MessagesGetPeerDialogsRequest{
+		Peers: []tg.InputDialogPeerClass{
+			&tg.InputDialogPeer{Peer: &tg.InputPeerUser{UserID: alice.ID, AccessHash: alice.AccessHash}},
+		},
+	})
+	foreign, ok := out.(*tg.MessagesPeerDialogs)
+	if !ok {
+		t.Fatalf("getPeerDialogs returned %T", out)
+	}
+	if len(foreign.Dialogs) != 0 || len(foreign.Messages) != 0 {
+		t.Fatalf("carol saw alice dialog %#v", foreign)
+	}
+}
+
 func TestEmptyDialogsStartupRPCs(t *testing.T) {
 	st, err := database.Open(database.Config{
 		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
