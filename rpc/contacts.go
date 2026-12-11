@@ -229,17 +229,43 @@ func (d *Dispatcher) contactUserTL(ctx context.Context, st *database.Store, u *d
 	return user
 }
 
+func (d *Dispatcher) contactAliasMap(ctx context.Context, st *database.Store, viewerID int64) map[int64][2]string {
+	entries, err := st.ContactEntries(ctx, viewerID)
+	if err != nil {
+		return nil
+	}
+	out := make(map[int64][2]string, len(entries))
+	for _, e := range entries {
+		if e.FirstName != "" || e.LastName != "" {
+			out[e.UserID] = [2]string{e.FirstName, e.LastName}
+		}
+	}
+	return out
+}
+
+func contactDisplay(u *database.User, aliases map[int64][2]string) *database.User {
+	a, ok := aliases[u.ID]
+	if !ok {
+		return u
+	}
+	display := *u
+	display.FirstName = a[0]
+	display.LastName = a[1]
+	return &display
+}
+
 func (d *Dispatcher) contactUpdates(ctx context.Context, st *database.Store, viewerID int64, peerIDs ...int64) *tg.Updates {
 	users := make([]tg.UserClass, 0, len(peerIDs)+1)
 	if me, err := st.GetUserByID(ctx, viewerID); err == nil && me != nil {
 		users = append(users, d.userTLFor(ctx, st, me, viewerID))
 	}
+	aliases := d.contactAliasMap(ctx, st, viewerID)
 	for _, id := range peerIDs {
 		u, err := st.GetUserByID(ctx, id)
 		if err != nil || u == nil {
 			continue
 		}
-		users = append(users, d.contactUserTL(ctx, st, u, viewerID))
+		users = append(users, d.contactUserTL(ctx, st, contactDisplay(u, aliases), viewerID))
 	}
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{},
@@ -440,13 +466,14 @@ func registerContactsHandlers(d *Dispatcher) {
 			ids = append(ids, id)
 		}
 		d.invalidateContacts(append([]int64{viewerID}, ids...)...)
+		aliases := d.contactAliasMap(ctx, st, viewerID)
 		users := make([]tg.UserClass, 0, len(ids))
 		for _, id := range ids {
 			u, err := st.GetUserByID(ctx, id)
 			if err != nil || u == nil {
 				continue
 			}
-			users = append(users, d.contactUserTL(ctx, st, u, viewerID))
+			users = append(users, d.contactUserTL(ctx, st, contactDisplay(u, aliases), viewerID))
 		}
 		return &tg.ContactsImportedContacts{
 			Imported:       imported,

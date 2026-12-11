@@ -104,6 +104,9 @@ func TestContactsAddContactAndFlags(t *testing.T) {
 	if !peer.Contact || peer.MutualContact {
 		t.Fatalf("peer flags contact=%v mutual=%v", peer.Contact, peer.MutualContact)
 	}
+	if peer.FirstName != "Bobby" {
+		t.Fatalf("addContact response name %q", peer.FirstName)
+	}
 	if peer.Phone != "" {
 		t.Fatalf("peer phone leaked before reciprocal contact: %q", peer.Phone)
 	}
@@ -246,6 +249,9 @@ func TestContactsImportContacts(t *testing.T) {
 	peer := userInUsers(t, imported.Users, bob.ID)
 	if !peer.Contact {
 		t.Fatalf("imported peer lacks contact flag")
+	}
+	if peer.FirstName != "Bee" {
+		t.Fatalf("importContacts response name %q", peer.FirstName)
 	}
 
 	list := contactsOf(t, d, alice)
