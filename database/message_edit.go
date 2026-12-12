@@ -46,31 +46,35 @@ func (s *Store) EditMessage(ctx context.Context, messageID, editorID int64, text
 	}
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id,
-		        media_kind, media_id, media_flags, grouped_id, entities, edit_date
-		 FROM messages WHERE id=?`, messageID)
-	var msg Message
-	var randomID sql.NullInt64
-	if err := row.Scan(&msg.ID, &msg.FromID, &msg.ToID, &msg.Text, &msg.Date, &msg.ServiceAction,
-		&msg.ReplyToID, &msg.Silent, &randomID, &msg.MediaKind, &msg.MediaID, &msg.MediaFlags,
-		&msg.GroupedID, &msg.Entities, &msg.EditDate); err != nil {
-		return nil, 0, 0, err
-	}
-	msg.RandomID = randomID.Int64
-
-	editorPts, err := nextPtsTx(ctx, tx, editorID, date)
+		`SELECT `+messageCols+` FROM messages WHERE id=?`, messageID)
+	msg, err := scanMessage(row)
 	if err != nil {
 		return nil, 0, 0, err
+	}
+
+	firstID, secondID := editorID, toID
+	if secondID != firstID && secondID < firstID {
+		firstID, secondID = secondID, firstID
+	}
+	firstPts, err := nextPtsTx(ctx, tx, firstID, date)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	secondPts := 0
+	if secondID != firstID {
+		secondPts, err = nextPtsTx(ctx, tx, secondID, date)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	editorPts, peerPts := firstPts, secondPts
+	if editorID != firstID {
+		editorPts, peerPts = secondPts, firstPts
 	}
 	if err := appendUpdateTx(ctx, tx, editorID, editorPts, date, UpdateKindEdit, messageID, toID); err != nil {
 		return nil, 0, 0, err
 	}
-	peerPts := 0
 	if toID != editorID {
-		peerPts, err = nextPtsTx(ctx, tx, toID, date)
-		if err != nil {
-			return nil, 0, 0, err
-		}
 		if err := appendUpdateTx(ctx, tx, toID, peerPts, date, UpdateKindEdit, messageID, fromID); err != nil {
 			return nil, 0, 0, err
 		}
@@ -78,5 +82,5 @@ func (s *Store) EditMessage(ctx context.Context, messageID, editorID int64, text
 	if err := tx.Commit(); err != nil {
 		return nil, 0, 0, err
 	}
-	return &msg, editorPts, peerPts, nil
+	return msg, editorPts, peerPts, nil
 }

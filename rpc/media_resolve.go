@@ -138,7 +138,7 @@ func (d *Dispatcher) resolvePhotoReference(ctx context.Context, st *database.Sto
 	if err := checkFileReference(photo.FileReference, ref.FileReference); err != nil {
 		return nil, err
 	}
-	allowed, err := d.canViewPhoto(ctx, st, userID, photo)
+	allowed, err := d.canReusePhoto(ctx, st, userID, photo)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +166,7 @@ func (d *Dispatcher) resolveDocumentReference(ctx context.Context, st *database.
 	if err := checkFileReference(doc.FileReference, ref.FileReference); err != nil {
 		return nil, err
 	}
-	allowed, err := d.canViewDocument(ctx, st, userID, doc)
+	allowed, err := d.canReuseDocument(ctx, st, userID, doc)
 	if err != nil {
 		return nil, err
 	}

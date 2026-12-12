@@ -475,3 +475,87 @@ func TestSearchPinnedFilter(t *testing.T) {
 		t.Fatalf("carol pinned search leaked %d messages", len(got))
 	}
 }
+
+func TestPinServiceMessagePts(t *testing.T) {
+	st := openTestStore(t)
+	d := NewDispatcher(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.SetStore(st)
+	ctx := context.Background()
+
+	alice := newTestUser(t, st, "A")
+	bob := newTestUser(t, st, "B")
+	msg, err := st.SendMessage(ctx, alice.ID, bob.ID, "target", int(time.Now().Unix()))
+	if err != nil {
+		t.Fatalf("send message: %v", err)
+	}
+
+	pushedPts := map[int64]int{}
+	pushedSvc := map[int64]*tg.MessageService{}
+	d.SetPusher(func(userID int64, obj bin.Object) int {
+		u, ok := obj.(*tg.Updates)
+		if !ok {
+			return 1
+		}
+		for _, x := range u.Updates {
+			nm, ok := x.(*tg.UpdateNewMessage)
+			if !ok {
+				continue
+			}
+			if svc, ok := nm.Message.(*tg.MessageService); ok {
+				pushedPts[userID] = nm.Pts
+				pushedSvc[userID] = svc
+			}
+		}
+		return 1
+	})
+
+	out := callRPCAs(t, d, testSession(alice.ID), &tg.MessagesUpdatePinnedMessageRequest{
+		Peer: &tg.InputPeerUser{UserID: bob.ID, AccessHash: bob.AccessHash},
+		ID:   int(msg.ID),
+	})
+	updates, ok := out.(*tg.Updates)
+	if !ok {
+		t.Fatalf("updatePinnedMessage returned %T", out)
+	}
+	alicePts, _, _, err := st.GetUserState(ctx, alice.ID)
+	if err != nil {
+		t.Fatalf("alice state: %v", err)
+	}
+	bobPts, _, _, err := st.GetUserState(ctx, bob.ID)
+	if err != nil {
+		t.Fatalf("bob state: %v", err)
+	}
+
+	var respPts int
+	for _, x := range updates.Updates {
+		if nm, ok := x.(*tg.UpdateNewMessage); ok {
+			respPts = nm.Pts
+		}
+	}
+	if respPts != alicePts {
+		t.Fatalf("pinner service pts=%d, user_state pts=%d", respPts, alicePts)
+	}
+	if pushedPts[alice.ID] != alicePts {
+		t.Fatalf("pinner push pts=%d, user_state pts=%d", pushedPts[alice.ID], alicePts)
+	}
+	if pushedPts[bob.ID] != bobPts {
+		t.Fatalf("peer push pts=%d, user_state pts=%d", pushedPts[bob.ID], bobPts)
+	}
+	if pushedSvc[bob.ID] == nil || pushedSvc[bob.ID].Out {
+		t.Fatalf("peer push service message missing or outgoing: %+v", pushedSvc[bob.ID])
+	}
+
+	diffOut := callRPCAs(t, d, testSession(bob.ID), &tg.UpdatesGetDifferenceRequest{
+		Pts: bobPts - 1, Date: 0, Qts: 0,
+	})
+	diff, ok := diffOut.(*tg.UpdatesDifference)
+	if !ok {
+		t.Fatalf("getDifference returned %T", diffOut)
+	}
+	if len(diff.NewMessages) != 1 {
+		t.Fatalf("difference new messages=%d, want 1", len(diff.NewMessages))
+	}
+	if _, ok := diff.NewMessages[0].(*tg.MessageService); !ok {
+		t.Fatalf("difference returned %T, want MessageService", diff.NewMessages[0])
+	}
+}

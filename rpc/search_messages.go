@@ -59,6 +59,7 @@ func registerSearchMessagesHandler(d *Dispatcher) {
 		for i := range msgs {
 			messages = append(messages, d.messageTL(ctx, st, &msgs[i], viewerID))
 		}
+		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(msgs)...)
 		if len(messages) < total {
 			return &tg.MessagesMessagesSlice{
 				Count:    total,

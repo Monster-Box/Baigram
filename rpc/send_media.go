@@ -47,7 +47,35 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		now := int(time.Now().Unix())
-		replyToID, err := d.replyToID(ctx, st, viewerID, peer.ID, req.ReplyTo)
+		entities, err := encodeMessageEntities(req.Entities)
+		if err != nil {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		flags := 0
+		if req.Noforwards {
+			flags |= database.MediaFlagNoForwards
+		}
+		scheduled := req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow)
+		fingerprint := withMediaFingerprint(sendFingerprint{
+			viewerID: viewerID, convPeerID: peer.ID, reply: req.ReplyTo,
+			peerID: peer.ID, text: req.Message, silent: req.Silent, entities: entities,
+			groupedIDKnown: true,
+		}, req.Media, req.InvertMedia, req.Noforwards)
+		if req.ScheduleDate != 0 {
+			if upd, replayed, err := d.replayScheduled(ctx, st, viewerID, req.RandomID, req.ScheduleDate, fingerprint); err != nil {
+				return nil, err
+			} else if replayed {
+				return upd, nil
+			}
+		}
+		if !scheduled {
+			if upd, replayed, err := d.replaySentMessage(ctx, st, viewerID, req.RandomID, fingerprint); err != nil {
+				return nil, err
+			} else if replayed {
+				return upd, nil
+			}
+		}
+		reply, err := d.parseReplyTo(ctx, st, viewerID, peer.ID, req.ReplyTo)
 		if err != nil {
 			return nil, err
 		}
@@ -58,14 +86,6 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if media == nil && req.Message == "" {
 			return nil, authErr(400, "MESSAGE_EMPTY")
 		}
-		entities, err := encodeMessageEntities(req.Entities)
-		if err != nil {
-			return nil, authErr(400, "BAD_REQUEST")
-		}
-		flags := 0
-		if req.Noforwards {
-			flags |= database.MediaFlagNoForwards
-		}
 		if media != nil {
 			media.flags |= flags
 			if req.InvertMedia {
@@ -75,10 +95,10 @@ func registerSendMediaHandlers(d *Dispatcher) {
 				return nil, err
 			}
 		}
-		if req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow) {
+		if scheduled {
 			p := scheduledSend{
 				randomID: req.RandomID, text: req.Message, silent: req.Silent,
-				replyToID: replyToID, scheduleDate: req.ScheduleDate,
+				reply: reply, scheduleDate: req.ScheduleDate,
 				mediaFlags: flags, entities: entities,
 			}
 			if media != nil {
@@ -87,7 +107,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			return d.scheduleOutgoing(ctx, st, viewerID, peer, p, now)
 		}
 		p := privateSend{
-			text: req.Message, silent: req.Silent, replyToID: replyToID,
+			text: req.Message, silent: req.Silent, reply: reply,
 			randomID: req.RandomID, date: now, entities: entities,
 		}
 		if media != nil {
@@ -125,12 +145,11 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		now := int(time.Now().Unix())
-		replyToID, err := d.replyToID(ctx, st, viewerID, peer.ID, req.ReplyTo)
-		if err != nil {
-			return nil, err
-		}
 		seen := make(map[int64]struct{}, len(req.MultiMedia))
-		for _, item := range req.MultiMedia {
+		randomIDs := make([]int64, len(req.MultiMedia))
+		entities := make([][]byte, len(req.MultiMedia))
+		items := make([]sendFingerprint, len(req.MultiMedia))
+		for i, item := range req.MultiMedia {
 			if item.RandomID == 0 {
 				return nil, authErr(400, "RANDOM_ID_EMPTY")
 			}
@@ -144,12 +163,37 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			if item.Media == nil {
 				return nil, authErr(400, "MEDIA_INVALID")
 			}
+			encoded, err := encodeMessageEntities(item.Entities)
+			if err != nil {
+				return nil, authErr(400, "BAD_REQUEST")
+			}
+			randomIDs[i] = item.RandomID
+			entities[i] = encoded
+			items[i] = withMediaFingerprint(sendFingerprint{
+				viewerID: viewerID, convPeerID: peer.ID, reply: req.ReplyTo,
+				peerID: peer.ID, text: item.Message, silent: req.Silent, entities: encoded,
+			}, item.Media, req.InvertMedia, req.Noforwards)
 		}
-		type preparedItem struct {
-			media    *resolvedMedia
-			entities []byte
+		scheduled := req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow)
+		if req.ScheduleDate != 0 {
+			if upd, replayed, err := d.replayAlbumScheduled(ctx, st, viewerID, randomIDs, items, req.ScheduleDate, now); err != nil {
+				return nil, err
+			} else if replayed {
+				return upd, nil
+			}
 		}
-		prepared := make([]preparedItem, len(req.MultiMedia))
+		if !scheduled {
+			if upd, replayed, err := d.replayAlbumMessages(ctx, st, viewerID, randomIDs, items); err != nil {
+				return nil, err
+			} else if replayed {
+				return upd, nil
+			}
+		}
+		reply, err := d.parseReplyTo(ctx, st, viewerID, peer.ID, req.ReplyTo)
+		if err != nil {
+			return nil, err
+		}
+		prepared := make([]*resolvedMedia, len(req.MultiMedia))
 		for i, item := range req.MultiMedia {
 			media, err := d.resolveInputMedia(ctx, st, viewerID, item.Media)
 			if err != nil {
@@ -158,11 +202,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			if media == nil {
 				return nil, authErr(400, "MEDIA_INVALID")
 			}
-			entities, err := encodeMessageEntities(item.Entities)
-			if err != nil {
-				return nil, authErr(400, "BAD_REQUEST")
-			}
-			prepared[i] = preparedItem{media: media, entities: entities}
+			prepared[i] = media
 		}
 		reservationItems := make([]database.AlbumReservationItem, 0, len(req.MultiMedia))
 		for _, item := range req.MultiMedia {
@@ -177,7 +217,6 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			}
 			return nil, err
 		}
-		scheduled := req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow)
 		combined := &tg.Updates{
 			Updates: []tg.UpdateClass{},
 			Users:   []tg.UserClass{},
@@ -189,8 +228,8 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			flags |= database.MediaFlagNoForwards
 		}
 		for i, item := range req.MultiMedia {
-			media := prepared[i].media
-			entities := prepared[i].entities
+			media := prepared[i]
+			itemEntities := entities[i]
 			media.flags |= flags
 			if req.InvertMedia {
 				media.flags |= database.MediaFlagInvert
@@ -201,9 +240,9 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			if scheduled {
 				upd, err := d.scheduleOutgoing(ctx, st, viewerID, peer, scheduledSend{
 					randomID: item.RandomID, text: item.Message, silent: req.Silent,
-					replyToID: replyToID, scheduleDate: req.ScheduleDate, groupedID: groupedID,
+					reply: reply, scheduleDate: req.ScheduleDate, groupedID: groupedID,
 					mediaKind: media.kind, mediaID: media.mediaID(), mediaFlags: media.flags,
-					entities: entities,
+					entities: itemEntities,
 				}, now)
 				if err != nil {
 					return nil, err
@@ -214,10 +253,10 @@ func registerSendMediaHandlers(d *Dispatcher) {
 				continue
 			}
 			_, _, upd, err := d.sendPrivateMessage(ctx, st, viewerID, peer, privateSend{
-				text: item.Message, silent: req.Silent, replyToID: replyToID,
+				text: item.Message, silent: req.Silent, reply: reply,
 				randomID: item.RandomID, date: now, groupedID: groupedID,
 				mediaKind: media.kind, mediaID: media.mediaID(), mediaFlags: media.flags,
-				entities: entities,
+				entities: itemEntities,
 			})
 			if err != nil {
 				return nil, err

@@ -16,6 +16,7 @@ const (
 	PrivacyKeyAddedByPhone    = "added_by_phone"
 	PrivacyKeyBirthday        = "birthday"
 	PrivacyKeyVoiceMessages   = "voice_messages"
+	PrivacyKeyForwards        = "forwards"
 )
 
 const (

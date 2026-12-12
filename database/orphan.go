@@ -30,7 +30,9 @@ func (s *Store) DeleteOrphanDocuments(ctx context.Context, before time.Time, lim
 		`SELECT d.id, d.thumbs FROM documents d
 		 WHERE d.deleted_at IS NULL AND d.created_at < ?
 		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='document' AND m.media_id=d.id)
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='document' AND m.reply_media_id=d.id)
 		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='document' AND s.media_id=d.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='document' AND s.reply_media_id=d.id)
 		 ORDER BY d.created_at LIMIT ? FOR UPDATE`, before, limit)
 	if err != nil {
 		return nil, err
@@ -86,7 +88,9 @@ func (s *Store) DeleteOrphanPhotos(ctx context.Context, before time.Time, limit 
 		`SELECT p.id, p.sizes FROM photos p
 		 WHERE p.deleted_at IS NULL AND p.file_id=0 AND p.created_at < ?
 		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='photo' AND m.media_id=p.id)
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='photo' AND m.reply_media_id=p.id)
 		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='photo' AND s.media_id=p.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='photo' AND s.reply_media_id=p.id)
 		   AND NOT EXISTS (SELECT 1 FROM users u WHERE u.profile_photo_id=p.id)
 		 ORDER BY p.created_at LIMIT ? FOR UPDATE`, before, limit)
 	if err != nil {

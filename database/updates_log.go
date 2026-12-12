@@ -24,7 +24,8 @@ type UpdateRow struct {
 
 func nextPtsTx(ctx context.Context, tx *sql.Tx, userID int64, date int) (int, error) {
 	if _, err := tx.ExecContext(ctx,
-		`INSERT IGNORE INTO user_state (user_id, pts, seq, date) VALUES (?,0,0,0)`, userID); err != nil {
+		`INSERT INTO user_state (user_id, pts, seq, date) VALUES (?,0,0,0)
+		 ON DUPLICATE KEY UPDATE user_id=VALUES(user_id)`, userID); err != nil {
 		return 0, err
 	}
 	var pts int

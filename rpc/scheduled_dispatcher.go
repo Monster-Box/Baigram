@@ -116,8 +116,12 @@ func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, i
 		_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, "peer unavailable", now)
 		return
 	}
+	reply := item.Reply
+	if !d.replyStillAllowed(ctx, st, item.OwnerID, reply) {
+		reply = database.ReplyInfo{}
+	}
 	msg, _, _, err := d.sendPrivateMessage(ctx, st, item.OwnerID, peer, privateSend{
-		text: item.Text, silent: item.Silent, replyToID: item.ReplyToID,
+		text: item.Text, silent: item.Silent, reply: reply,
 		randomID: item.RandomID, date: now,
 		mediaKind: item.MediaKind, mediaID: item.MediaID, mediaFlags: item.MediaFlags,
 		groupedID: item.GroupedID, entities: item.Entities,

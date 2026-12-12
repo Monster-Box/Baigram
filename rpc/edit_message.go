@@ -46,10 +46,10 @@ func (d *Dispatcher) editRegularMessage(ctx context.Context, st *database.Store,
 		return nil, err
 	}
 	aliases := d.contactAliasMap(ctx, st, viewerID)
-	users := []tg.UserClass{
+	users := d.appendReplyUsers(ctx, st, []tg.UserClass{
 		d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
 		d.userTLFor(ctx, st, me, viewerID),
-	}
+	}, viewerID, msg.Reply)
 	editorUpdates := &tg.Updates{
 		Updates: []tg.UpdateClass{&tg.UpdateEditMessage{
 			Message:  d.messageTL(ctx, st, msg, viewerID),
@@ -68,10 +68,10 @@ func (d *Dispatcher) editRegularMessage(ctx context.Context, st *database.Store,
 				Pts:      peerPts,
 				PtsCount: 0,
 			}},
-			Users: []tg.UserClass{
+			Users: d.appendReplyUsers(ctx, st, []tg.UserClass{
 				d.userTLFor(ctx, st, contactDisplay(me, peerAliases), peer.ID),
 				d.userTLFor(ctx, st, peer, peer.ID),
-			},
+			}, peer.ID, msg.Reply),
 			Chats: []tg.ChatClass{},
 			Date:  now,
 		}

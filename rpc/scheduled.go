@@ -226,10 +226,10 @@ func registerScheduledHandlers(d *Dispatcher) {
 		aliases := d.contactAliasMap(ctx, st, viewerID)
 		upd := &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(ctx, st, msg, viewerID)}},
-			Users: []tg.UserClass{
+			Users: d.appendReplyUsers(ctx, st, []tg.UserClass{
 				d.userTLFor(ctx, st, me, viewerID),
 				d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
-			},
+			}, viewerID, msg.Reply),
 			Chats: []tg.ChatClass{},
 			Date:  now,
 			Seq:   0,
@@ -245,7 +245,7 @@ type scheduledSend struct {
 	randomID     int64
 	text         string
 	silent       bool
-	replyToID    int64
+	reply        database.ReplyInfo
 	mediaKind    string
 	mediaID      int64
 	mediaFlags   int
@@ -261,7 +261,7 @@ func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, v
 		RandomID:       p.randomID,
 		Text:           p.text,
 		Silent:         p.silent,
-		ReplyToID:      p.replyToID,
+		Reply:          p.reply,
 		ScheduleDate:   p.scheduleDate,
 		SendWhenOnline: p.scheduleDate == scheduleUntilOnline,
 		Date:           now,
@@ -283,23 +283,9 @@ func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, v
 			return nil, err
 		}
 	}
-	me, err := st.GetUserByID(ctx, viewerID)
+	out, err := d.scheduledMessageUpdates(ctx, st, viewerID, msg, p.randomID, now)
 	if err != nil {
 		return nil, err
-	}
-	aliases := d.contactAliasMap(ctx, st, viewerID)
-	out := &tg.Updates{
-		Updates: []tg.UpdateClass{
-			&tg.UpdateMessageID{ID: msg.ID, RandomID: p.randomID},
-			&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(ctx, st, msg, viewerID)},
-		},
-		Users: []tg.UserClass{
-			d.userTLFor(ctx, st, me, viewerID),
-			d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
-		},
-		Chats: []tg.ChatClass{},
-		Date:  now,
-		Seq:   0,
 	}
 	d.pushToUser(viewerID, out)
 	return out, nil
@@ -335,10 +321,8 @@ func (d *Dispatcher) scheduledMessageTL(ctx context.Context, st *database.Store,
 	if ents := decodeMessageEntities(m.Entities); len(ents) > 0 {
 		msg.SetEntities(ents)
 	}
-	if m.ReplyToID != 0 {
-		reply := &tg.MessageReplyHeader{}
-		reply.SetReplyToMsgID(int(m.ReplyToID))
-		msg.SetReplyTo(reply)
+	if header := d.replyHeaderTL(ctx, st, m.OwnerID, m.PeerID, m.Reply, viewerID); header != nil {
+		msg.SetReplyTo(header)
 	}
 	return msg
 }
@@ -367,6 +351,13 @@ func (d *Dispatcher) scheduledMessagesResult(ctx context.Context, st *database.S
 		seen[m.PeerID] = true
 		out.Users = append(out.Users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
 	}
+	replies := make([]database.ReplyInfo, 0, len(msgs))
+	for i := range msgs {
+		if !msgs[i].Reply.Empty() {
+			replies = append(replies, msgs[i].Reply)
+		}
+	}
+	out.Users = d.appendReplyUsers(ctx, st, out.Users, viewerID, replies...)
 	return out
 }
 
@@ -384,8 +375,12 @@ func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Stor
 	deletedIDs := make([]int, 0, len(claimed))
 	sentIDs := make([]int, 0, len(claimed))
 	for _, scheduled := range claimed {
+		reply := scheduled.Reply
+		if !d.replyStillAllowed(ctx, st, scheduled.OwnerID, reply) {
+			reply = database.ReplyInfo{}
+		}
 		msg, _, upd, err := d.sendPrivateMessage(ctx, st, scheduled.OwnerID, peer, privateSend{
-			text: scheduled.Text, silent: scheduled.Silent, replyToID: scheduled.ReplyToID,
+			text: scheduled.Text, silent: scheduled.Silent, reply: reply,
 			randomID: scheduled.RandomID, date: now,
 			mediaKind: scheduled.MediaKind, mediaID: scheduled.MediaID, mediaFlags: scheduled.MediaFlags,
 			groupedID: scheduled.GroupedID, entities: scheduled.Entities,

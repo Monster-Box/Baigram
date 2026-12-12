@@ -92,6 +92,9 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 				newMessages = append(newMessages, d.messageTL(ctx, st, msg, viewerID))
 				seen[msg.FromID] = true
 				seen[msg.ToID] = true
+				for _, id := range replyUserIDs(msg.Reply) {
+					seen[id] = true
+				}
 			case database.UpdateKindEdit:
 				msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
 				if gerr != nil {
@@ -101,6 +104,9 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 				otherUpdates = append(otherUpdates, &tg.UpdateEditMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: int(r.Pts), PtsCount: 1})
 				seen[msg.FromID] = true
 				seen[msg.ToID] = true
+				for _, id := range replyUserIDs(msg.Reply) {
+					seen[id] = true
+				}
 			case database.UpdateKindDelete:
 				otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
 			case database.UpdateKindReadInbox:

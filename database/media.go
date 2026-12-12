@@ -31,8 +31,9 @@ func (s *Store) MessageReferencesMedia(ctx context.Context, userID int64, kind s
 	var found int
 	err := s.DB.QueryRowContext(ctx,
 		`SELECT 1 FROM messages
-		 WHERE media_kind=? AND media_id=? AND (from_id=? OR to_id=?) LIMIT 1`,
-		kind, mediaID, userID, userID).Scan(&found)
+		 WHERE ((media_kind=? AND media_id=?) OR (reply_media_kind=? AND reply_media_id=?))
+		   AND (from_id=? OR to_id=?) LIMIT 1`,
+		kind, mediaID, kind, mediaID, userID, userID).Scan(&found)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
@@ -48,8 +49,31 @@ func (s *Store) MediaUsedInAnyMessage(ctx context.Context, kind string, mediaID 
 	}
 	var found int
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT 1 FROM messages WHERE media_kind=? AND media_id=? LIMIT 1`,
-		kind, mediaID).Scan(&found)
+		`SELECT 1 FROM messages
+		 WHERE (media_kind=? AND media_id=?) OR (reply_media_kind=? AND reply_media_id=?) LIMIT 1`,
+		kind, mediaID, kind, mediaID).Scan(&found)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+
+func (s *Store) MediaReusableByUser(ctx context.Context, userID int64, kind string, mediaID int64) (bool, error) {
+	if userID == 0 || kind == "" || mediaID == 0 {
+		return false, nil
+	}
+	var found int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT 1 FROM messages
+		 WHERE ((media_kind=? AND media_id=? AND (media_flags & ?)=0)
+		     OR (reply_media_kind=? AND reply_media_id=? AND (reply_media_flags & ?)=0))
+		   AND (from_id=? OR to_id=?) LIMIT 1`,
+		kind, mediaID, MediaFlagNoForwards, kind, mediaID, MediaFlagNoForwards,
+		userID, userID).Scan(&found)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil

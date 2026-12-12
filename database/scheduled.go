@@ -32,7 +32,7 @@ type ScheduledMessage struct {
 	RandomID       int64
 	Text           string
 	Silent         bool
-	ReplyToID      int64
+	Reply          ReplyInfo
 	ScheduleDate   int
 	SendWhenOnline bool
 	State          string
@@ -54,7 +54,7 @@ type CreateScheduledMessageRequest struct {
 	RandomID       int64
 	Text           string
 	Silent         bool
-	ReplyToID      int64
+	Reply          ReplyInfo
 	ScheduleDate   int
 	SendWhenOnline bool
 	Date           int
@@ -80,6 +80,8 @@ type EditScheduledMessageRequest struct {
 }
 
 const scheduledMessageColumns = `owner_id, scheduled_id, peer_id, random_id, text, silent, reply_to_id,
+	reply_peer_id, reply_story_id, quote_text, quote_entities, quote_offset, reply_external,
+	reply_media_kind, reply_media_id, reply_media_flags,
 	schedule_date, send_when_online, state, sent_msg_id, lease_until, last_error, created_at, updated_at,
 	media_kind, media_id, media_flags, grouped_id, entities`
 
@@ -129,10 +131,15 @@ func (s *Store) CreateScheduledMessage(ctx context.Context, req CreateScheduledM
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO scheduled_messages (
 			owner_id, scheduled_id, peer_id, random_id, text, silent, reply_to_id,
+			reply_peer_id, reply_story_id, quote_text, quote_entities, quote_offset, reply_external,
+			reply_media_kind, reply_media_id, reply_media_flags,
 			schedule_date, send_when_online, state, created_at, updated_at,
 			media_kind, media_id, media_flags, grouped_id, entities
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		req.OwnerID, nextID, req.PeerID, req.RandomID, req.Text, req.Silent, req.ReplyToID,
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		req.OwnerID, nextID, req.PeerID, req.RandomID, req.Text, req.Silent,
+		req.Reply.MsgID, req.Reply.PeerID, req.Reply.StoryID,
+		nullableText(req.Reply.QuoteText), req.Reply.QuoteEntities, req.Reply.QuoteOffset, req.Reply.External,
+		req.Reply.MediaKind, req.Reply.MediaID, req.Reply.MediaFlags,
 		req.ScheduleDate, req.SendWhenOnline, ScheduledStatePending, req.Date, req.Date,
 		req.MediaKind, req.MediaID, req.MediaFlags, req.GroupedID, req.Entities); err != nil {
 		return ScheduledMessage{}, false, err
@@ -508,7 +515,7 @@ func sameScheduledRequest(m ScheduledMessage, req CreateScheduledMessageRequest)
 	return m.PeerID == req.PeerID &&
 		m.Text == req.Text &&
 		m.Silent == req.Silent &&
-		m.ReplyToID == req.ReplyToID &&
+		m.Reply.Equal(req.Reply) &&
 		m.ScheduleDate == req.ScheduleDate &&
 		m.SendWhenOnline == req.SendWhenOnline &&
 		m.MediaKind == req.MediaKind &&
@@ -552,6 +559,64 @@ func scheduledByRandomTx(ctx context.Context, tx *sql.Tx, ownerID, randomID int6
 		return ScheduledMessage{}, false, nil
 	}
 	return ScheduledMessage{}, false, err
+}
+
+func (s *Store) FindScheduledByRandomID(ctx context.Context, ownerID, randomID int64) (ScheduledMessage, bool, error) {
+	if ownerID == 0 || randomID == 0 {
+		return ScheduledMessage{}, false, nil
+	}
+	row := s.DB.QueryRowContext(ctx,
+		`SELECT `+scheduledMessageColumns+` FROM scheduled_messages
+		 WHERE owner_id=? AND random_id=? AND random_id<>0 AND state IN (?,?)
+		 ORDER BY scheduled_id LIMIT 1`,
+		ownerID, randomID, ScheduledStatePending, ScheduledStateDispatching)
+	msg, err := scanScheduledMessage(row)
+	if err == nil {
+		return msg, true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return ScheduledMessage{}, false, nil
+	}
+	return ScheduledMessage{}, false, err
+}
+
+func (s *Store) FindScheduledByRandomIDs(ctx context.Context, ownerID int64, randomIDs []int64) (map[int64]ScheduledMessage, error) {
+	out := make(map[int64]ScheduledMessage, len(randomIDs))
+	if ownerID == 0 || len(randomIDs) == 0 {
+		return out, nil
+	}
+	args := make([]any, 0, len(randomIDs)+3)
+	args = append(args, ownerID, ScheduledStatePending, ScheduledStateDispatching)
+	ph := make([]string, 0, len(randomIDs))
+	seen := make(map[int64]bool, len(randomIDs))
+	for _, id := range randomIDs {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ph = append(ph, "?")
+		args = append(args, id)
+	}
+	if len(ph) == 0 {
+		return out, nil
+	}
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT `+scheduledMessageColumns+` FROM scheduled_messages
+		 WHERE owner_id=? AND state IN (?,?) AND random_id<>0 AND random_id IN (`+strings.Join(ph, ",")+`)
+		 ORDER BY scheduled_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := scanScheduledMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	for i := range msgs {
+		if _, ok := out[msgs[i].RandomID]; !ok {
+			out[msgs[i].RandomID] = msgs[i]
+		}
+	}
+	return out, nil
 }
 
 func scheduledByIDTx(ctx context.Context, tx *sql.Tx, ownerID int64, id int) (ScheduledMessage, bool, error) {
@@ -599,13 +664,18 @@ func scanScheduledMessages(rows *sql.Rows) ([]ScheduledMessage, error) {
 func scanScheduledMessage(scanner interface{ Scan(...any) error }) (ScheduledMessage, error) {
 	var msg ScheduledMessage
 	var silent, sendWhenOnline int
+	var quote sql.NullString
 	if err := scanner.Scan(
-		&msg.OwnerID, &msg.ID, &msg.PeerID, &msg.RandomID, &msg.Text, &silent, &msg.ReplyToID,
+		&msg.OwnerID, &msg.ID, &msg.PeerID, &msg.RandomID, &msg.Text, &silent,
+		&msg.Reply.MsgID, &msg.Reply.PeerID, &msg.Reply.StoryID,
+		&quote, &msg.Reply.QuoteEntities, &msg.Reply.QuoteOffset, &msg.Reply.External,
+		&msg.Reply.MediaKind, &msg.Reply.MediaID, &msg.Reply.MediaFlags,
 		&msg.ScheduleDate, &sendWhenOnline, &msg.State, &msg.SentMsgID, &msg.LeaseUntil, &msg.LastError,
 		&msg.CreatedAt, &msg.UpdatedAt, &msg.MediaKind, &msg.MediaID, &msg.MediaFlags, &msg.GroupedID, &msg.Entities,
 	); err != nil {
 		return ScheduledMessage{}, err
 	}
+	msg.Reply.QuoteText = quote.String
 	msg.Silent = silent != 0
 	msg.SendWhenOnline = sendWhenOnline != 0
 	return msg, nil

@@ -243,7 +243,7 @@ func privacyKeyName(k tg.InputPrivacyKeyClass) (string, bool) {
 	case *tg.InputPrivacyKeyPhoneP2P:
 		return "phone_p2p", true
 	case *tg.InputPrivacyKeyForwards:
-		return "forwards", true
+		return database.PrivacyKeyForwards, true
 	case *tg.InputPrivacyKeyProfilePhoto:
 		return database.PrivacyKeyProfilePhoto, true
 	case *tg.InputPrivacyKeyPhoneNumber:

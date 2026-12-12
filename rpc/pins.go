@@ -185,8 +185,9 @@ func registerPinHandlers(d *Dispatcher) {
 		}
 
 		var svc *database.Message
+		ownerPts, peerPts := 0, 0
 		if !req.Unpin && shared && (ownerChanged || peerChanged) {
-			svc, err = st.AddServiceMessage(ctx, viewerID, peer.ID, pinActionPinMsg, msgID, int(time.Now().Unix()))
+			svc, ownerPts, peerPts, err = st.AddServiceMessage(ctx, viewerID, peer.ID, pinActionPinMsg, msgID, int(time.Now().Unix()))
 			if err != nil {
 				return nil, err
 			}
@@ -198,16 +199,17 @@ func registerPinHandlers(d *Dispatcher) {
 
 		if req.Unpin {
 			if peerChanged {
-				d.pushPinUpdate(ctx, st, peer.ID, viewerID, nil, false, msgID)
+				d.pushPinUpdate(ctx, st, peer.ID, viewerID, nil, 0, false, msgID)
 			}
 			if !ownerChanged {
 				return d.emptyPinUpdates(ctx, st, viewerID, peer.ID), nil
 			}
 		}
 		if svc != nil {
-			d.pushPinUpdate(ctx, st, peer.ID, viewerID, svc, true, msgID)
+			d.pushPinUpdate(ctx, st, peer.ID, viewerID, svc, peerPts, true, msgID)
+			d.pushPinUpdate(ctx, st, viewerID, peer.ID, svc, ownerPts, true, msgID)
 		}
-		return d.pinUpdates(ctx, st, viewerID, peer.ID, svc, !req.Unpin, msgID), nil
+		return d.pinUpdates(ctx, st, viewerID, peer.ID, svc, ownerPts, !req.Unpin, msgID), nil
 	}); err != nil {
 		d.log.Warn("rpc: register updatePinnedMessage", "err", err)
 	}
@@ -295,6 +297,7 @@ func registerPinHandlers(d *Dispatcher) {
 				}
 			}
 		}
+		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(msgs)...)
 		return &tg.MessagesMessages{Messages: messages, Chats: []tg.ChatClass{}, Users: users}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getMessages", "err", err)
@@ -345,12 +348,12 @@ func (d *Dispatcher) emptyPinUpdates(ctx context.Context, st *database.Store, vi
 	}
 }
 
-func (d *Dispatcher) pinUpdates(ctx context.Context, st *database.Store, viewerID, peerID int64, svc *database.Message, pinned bool, msgID int64) *tg.Updates {
+func (d *Dispatcher) pinUpdates(ctx context.Context, st *database.Store, viewerID, peerID int64, svc *database.Message, pts int, pinned bool, msgID int64) *tg.Updates {
 	updates := make([]tg.UpdateClass, 0, 2)
 	if svc != nil {
 		updates = append(updates, &tg.UpdateNewMessage{
 			Message:  d.messageTL(ctx, st, svc, viewerID),
-			Pts:      int(svc.ID),
+			Pts:      pts,
 			PtsCount: 1,
 		})
 	}
@@ -364,13 +367,13 @@ func (d *Dispatcher) pinUpdates(ctx context.Context, st *database.Store, viewerI
 	}
 }
 
-func (d *Dispatcher) pushPinUpdate(ctx context.Context, st *database.Store, targetID, fromID int64, svc *database.Message, pinned bool, msgID int64) {
+func (d *Dispatcher) pushPinUpdate(ctx context.Context, st *database.Store, targetID, fromID int64, svc *database.Message, pts int, pinned bool, msgID int64) {
 	d.asyncPush(targetID, func() {
 		updates := make([]tg.UpdateClass, 0, 2)
 		if svc != nil {
 			updates = append(updates, &tg.UpdateNewMessage{
 				Message:  d.messageTL(ctx, st, svc, targetID),
-				Pts:      int(svc.ID),
+				Pts:      pts,
 				PtsCount: 1,
 			})
 		}

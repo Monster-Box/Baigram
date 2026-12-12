@@ -2,7 +2,6 @@ package rpc
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
 	"unicode/utf8"
@@ -47,10 +46,6 @@ func registerMessageHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		now := int(time.Now().Unix())
-		replyToID, err := d.replyToID(ctx, st, viewerID, peer.ID, req.ReplyTo)
-		if err != nil {
-			return nil, err
-		}
 		entities, err := encodeMessageEntities(req.Entities)
 		if err != nil {
 			return nil, authErr(400, "BAD_REQUEST")
@@ -62,21 +57,42 @@ func registerMessageHandlers(d *Dispatcher) {
 		if req.ScheduleRepeatPeriod != 0 {
 			return nil, authErr(400, "SCHEDULE_DATE_INVALID")
 		}
-		if req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow) {
-			if req.RandomID == 0 {
-				return nil, authErr(400, "RANDOM_ID_EMPTY")
-			}
-			return d.scheduleOutgoing(ctx, st, viewerID, peer, scheduledSend{
-				randomID: req.RandomID, text: req.Message, silent: req.Silent,
-				replyToID: replyToID, scheduleDate: req.ScheduleDate,
-				mediaFlags: flags, entities: entities,
-			}, now)
-		}
 		if req.RandomID == 0 {
 			return nil, authErr(400, "RANDOM_ID_EMPTY")
 		}
+		scheduled := req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow)
+		fingerprint := withMediaFingerprint(sendFingerprint{
+			viewerID: viewerID, convPeerID: peer.ID, reply: req.ReplyTo,
+			peerID: peer.ID, text: req.Message, silent: req.Silent, entities: entities,
+			groupedIDKnown: true,
+		}, nil, false, req.Noforwards)
+		if req.ScheduleDate != 0 {
+			if upd, replayed, err := d.replayScheduled(ctx, st, viewerID, req.RandomID, req.ScheduleDate, fingerprint); err != nil {
+				return nil, err
+			} else if replayed {
+				return upd, nil
+			}
+		}
+		if !scheduled {
+			if upd, replayed, err := d.replaySentMessage(ctx, st, viewerID, req.RandomID, fingerprint); err != nil {
+				return nil, err
+			} else if replayed {
+				return upd, nil
+			}
+		}
+		reply, err := d.parseReplyTo(ctx, st, viewerID, peer.ID, req.ReplyTo)
+		if err != nil {
+			return nil, err
+		}
+		if scheduled {
+			return d.scheduleOutgoing(ctx, st, viewerID, peer, scheduledSend{
+				randomID: req.RandomID, text: req.Message, silent: req.Silent,
+				reply: reply, scheduleDate: req.ScheduleDate,
+				mediaFlags: flags, entities: entities,
+			}, now)
+		}
 		_, _, upd, err := d.sendPrivateMessage(ctx, st, viewerID, peer, privateSend{
-			text: req.Message, silent: req.Silent, replyToID: replyToID, randomID: req.RandomID, date: now,
+			text: req.Message, silent: req.Silent, reply: reply, randomID: req.RandomID, date: now,
 			mediaFlags: flags, entities: entities,
 		})
 		if err != nil {
@@ -170,6 +186,7 @@ func registerMessageHandlers(d *Dispatcher) {
 		if req.Hash != 0 && dialogHash(hashEntries) == req.Hash {
 			return &tg.MessagesDialogsNotModified{Count: total}, nil
 		}
+		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(tops)...)
 		return &tg.MessagesDialogs{
 			Dialogs:  dialogs,
 			Messages: messages,
@@ -196,6 +213,7 @@ func registerMessageHandlers(d *Dispatcher) {
 		aliases := d.contactAliasMap(ctx, st, viewerID)
 		dialogs := make([]tg.DialogClass, 0, len(req.Peers))
 		messages := make([]tg.MessageClass, 0, len(req.Peers))
+		replies := make([]database.ReplyInfo, 0, len(req.Peers))
 		users := make([]tg.UserClass, 0, len(req.Peers)+1)
 		seen := make(map[int64]bool, len(req.Peers)+1)
 		if me, err := st.GetUserByID(ctx, viewerID); err == nil && me != nil {
@@ -236,11 +254,15 @@ func registerMessageHandlers(d *Dispatcher) {
 				NotifySettings:  tg.PeerNotifySettings{},
 			})
 			messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
+			if !msg.Reply.Empty() {
+				replies = append(replies, msg.Reply)
+			}
 			if !seen[peer.ID] {
 				seen[peer.ID] = true
 				users = append(users, d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID))
 			}
 		}
+		users = d.appendReplyUsers(ctx, st, users, viewerID, replies...)
 		pts, _, date, err := st.GetUserState(ctx, viewerID)
 		if err != nil {
 			return nil, err
@@ -312,6 +334,7 @@ func registerMessageHandlers(d *Dispatcher) {
 		for i := range msgs {
 			messages = append(messages, d.messageTL(ctx, st, &msgs[i], viewerID))
 		}
+		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(msgs)...)
 		return &tg.MessagesMessagesSlice{
 			Count:    count,
 			Messages: messages,
@@ -337,9 +360,9 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 		}
 		svc.SetOut(viewerID == m.FromID)
 		svc.SetFromID(&tg.PeerUser{UserID: m.FromID})
-		if m.ReplyToID != 0 {
+		if m.Reply.MsgID != 0 {
 			reply := &tg.MessageReplyHeader{}
-			reply.SetReplyToMsgID(int(m.ReplyToID))
+			reply.SetReplyToMsgID(int(m.Reply.MsgID))
 			svc.SetReplyTo(reply)
 		}
 		return svc
@@ -372,8 +395,8 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 	if ents := decodeMessageEntities(m.Entities); len(ents) > 0 {
 		msg.SetEntities(ents)
 	}
-	if m.ReplyToID != 0 && m.ServiceAction == 0 {
-		msg.SetReplyTo(&tg.MessageReplyHeader{ReplyToMsgID: int(m.ReplyToID)})
+	if header := d.replyHeaderTL(ctx, st, m.FromID, m.ToID, m.Reply, viewerID); header != nil {
+		msg.SetReplyTo(header)
 	}
 	if m.EditDate > 0 {
 		msg.SetEditDate(m.EditDate)
@@ -387,7 +410,7 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 type privateSend struct {
 	text       string
 	silent     bool
-	replyToID  int64
+	reply      database.ReplyInfo
 	randomID   int64
 	date       int
 	mediaKind  string
@@ -400,7 +423,7 @@ type privateSend struct {
 func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, p privateSend) (*database.Message, bool, *tg.Updates, error) {
 	msg, dup, senderPts, peerPts, err := st.SendMessageExPts(ctx, database.SendMessageRequest{
 		FromID: viewerID, ToID: peer.ID, Text: p.text, Date: p.date,
-		Silent: p.silent, ReplyToID: p.replyToID, RandomID: p.randomID,
+		Silent: p.silent, Reply: p.reply, RandomID: p.randomID,
 		MediaKind: p.mediaKind, MediaID: p.mediaID, MediaFlags: p.mediaFlags, GroupedID: p.groupedID,
 		Entities: p.entities,
 	})
@@ -430,39 +453,20 @@ func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store,
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: pts, PtsCount: 1})
 	upd := &tg.Updates{
 		Updates: updates,
-		Users:   []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID), d.userTLFor(ctx, st, me, viewerID)},
+		Users:   d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID), d.userTLFor(ctx, st, me, viewerID)}, viewerID, p.reply),
 		Chats:   []tg.ChatClass{},
 		Date:    p.date,
 		Seq:     0,
 	}
 	if !dup {
-		d.pushMessageTo(ctx, st, msg, peer.ID, peerPts)
-		if peer.ID != viewerID {
+		if peer.ID == viewerID {
+			d.pushMessageTo(ctx, st, msg, peer.ID, senderPts)
+		} else {
+			d.pushMessageTo(ctx, st, msg, peer.ID, peerPts)
 			d.pushMessageTo(ctx, st, msg, viewerID, senderPts)
 		}
 	}
 	return msg, dup, upd, nil
-}
-
-func (d *Dispatcher) replyToID(ctx context.Context, st *database.Store, viewerID, peerID int64, in tg.InputReplyToClass) (int64, error) {
-	if in == nil {
-		return 0, nil
-	}
-	reply, ok := in.(*tg.InputReplyToMessage)
-	if !ok {
-		return 0, nil
-	}
-	id := int64(reply.ReplyToMsgID)
-	if id <= 0 {
-		return 0, nil
-	}
-	if _, err := st.GetMessageInConv(ctx, viewerID, peerID, id); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, authErr(400, "REPLY_MESSAGE_ID_INVALID")
-		}
-		return 0, err
-	}
-	return id, nil
 }
 
 func (d *Dispatcher) pushMessageTo(ctx context.Context, st *database.Store, msg *database.Message, targetID int64, pts int) {
@@ -487,7 +491,7 @@ func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, targetID), Pts: pts, PtsCount: 1})
 	upd := &tg.Updates{
 		Updates: updates,
-		Users:   []tg.UserClass{d.userTLFor(ctx, st, from, targetID), d.userTLFor(ctx, st, to, targetID)},
+		Users:   d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, from, targetID), d.userTLFor(ctx, st, to, targetID)}, targetID, msg.Reply),
 		Chats:   []tg.ChatClass{},
 		Date:    msg.Date,
 		Seq:     0,

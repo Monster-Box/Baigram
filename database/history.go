@@ -6,7 +6,9 @@ import (
 	"errors"
 )
 
-const messageCols = `id, from_id, to_id, text, date, service_action, reply_to_id, silent, random_id, media_kind, media_id, media_flags, grouped_id, entities, edit_date`
+const messageCols = `id, from_id, to_id, text, date, service_action, reply_to_id, reply_peer_id, reply_story_id, quote_text, quote_entities, quote_offset, reply_external, reply_media_kind, reply_media_id, reply_media_flags, silent, random_id, media_kind, media_id, media_flags, grouped_id, entities, edit_date`
+
+const messageColsM = `m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.reply_to_id, m.reply_peer_id, m.reply_story_id, m.quote_text, m.quote_entities, m.quote_offset, m.reply_external, m.reply_media_kind, m.reply_media_id, m.reply_media_flags, m.silent, m.random_id, m.media_kind, m.media_id, m.media_flags, m.grouped_id, m.entities, m.edit_date`
 
 const hiddenFilter = ` AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)`
 
@@ -90,35 +92,51 @@ func (s *Store) MarkReadTx(ctx context.Context, ownerID, peerID int64, maxID int
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO dialog_read (owner_id, peer_id, read_inbox_max_id, read_outbox_max_id)
-		 VALUES (?,?,GREATEST(0,?),0)
-		 ON DUPLICATE KEY UPDATE read_inbox_max_id=GREATEST(read_inbox_max_id,VALUES(read_inbox_max_id))`,
-		ownerID, peerID, maxID); err != nil {
-		return 0, 0, err
+	applyOwner := func() error {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO dialog_read (owner_id, peer_id, read_inbox_max_id, read_outbox_max_id)
+			 VALUES (?,?,GREATEST(0,?),0)
+			 ON DUPLICATE KEY UPDATE read_inbox_max_id=GREATEST(read_inbox_max_id,VALUES(read_inbox_max_id))`,
+			ownerID, peerID, maxID); err != nil {
+			return err
+		}
+		var ptsErr error
+		ownerPts, ptsErr = nextPtsTx(ctx, tx, ownerID, date)
+		if ptsErr != nil {
+			return ptsErr
+		}
+		return appendUpdateTx(ctx, tx, ownerID, ownerPts, date, UpdateKindReadInbox, maxID, peerID)
 	}
-	ownerPts, err = nextPtsTx(ctx, tx, ownerID, date)
-	if err != nil {
-		return 0, 0, err
-	}
-	if err := appendUpdateTx(ctx, tx, ownerID, ownerPts, date, UpdateKindReadInbox, maxID, peerID); err != nil {
-		return 0, 0, err
-	}
-	peerPts = 0
-	if peerID != ownerID {
+	applyPeer := func() error {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO dialog_read (owner_id, peer_id, read_inbox_max_id, read_outbox_max_id)
 			 VALUES (?,?,0,GREATEST(0,?))
 			 ON DUPLICATE KEY UPDATE read_outbox_max_id=GREATEST(read_outbox_max_id,VALUES(read_outbox_max_id))`,
 			peerID, ownerID, maxID); err != nil {
+			return err
+		}
+		var ptsErr error
+		peerPts, ptsErr = nextPtsTx(ctx, tx, peerID, date)
+		if ptsErr != nil {
+			return ptsErr
+		}
+		return appendUpdateTx(ctx, tx, peerID, peerPts, date, UpdateKindReadOutbox, maxID, ownerID)
+	}
+	if peerID != ownerID && peerID < ownerID {
+		if err := applyPeer(); err != nil {
 			return 0, 0, err
 		}
-		peerPts, err = nextPtsTx(ctx, tx, peerID, date)
-		if err != nil {
+		if err := applyOwner(); err != nil {
 			return 0, 0, err
 		}
-		if err := appendUpdateTx(ctx, tx, peerID, peerPts, date, UpdateKindReadOutbox, maxID, ownerID); err != nil {
+	} else {
+		if err := applyOwner(); err != nil {
 			return 0, 0, err
+		}
+		if peerID != ownerID {
+			if err := applyPeer(); err != nil {
+				return 0, 0, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -172,11 +190,5 @@ func (s *Store) GetVisibleMessage(ctx context.Context, userID, id int64) (*Messa
 		`SELECT `+messageCols+` FROM messages m
 		 WHERE m.id=? AND (m.from_id=? OR m.to_id=?)`+hiddenFilter,
 		id, userID, userID, userID)
-	var m Message
-	var rid sql.NullInt64
-	if err := row.Scan(&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction, &m.ReplyToID, &m.Silent, &rid, &m.MediaKind, &m.MediaID, &m.MediaFlags, &m.GroupedID, &m.Entities, &m.EditDate); err != nil {
-		return nil, err
-	}
-	m.RandomID = rid.Int64
-	return &m, nil
+	return scanMessage(row)
 }

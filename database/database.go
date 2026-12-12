@@ -298,6 +298,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	if err := s.ensureMediaSchema(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureReplySchema(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureUpdatesSchema(ctx); err != nil {
 		return err
 	}
