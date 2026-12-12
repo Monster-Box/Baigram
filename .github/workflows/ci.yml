@@ -1,0 +1,66 @@
+#run at github actions
+name: ci
+#push/pr
+on:
+  push:
+  pull_request:
+#only read
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    #运行环境系统
+    runs-on: ubuntu-latest
+    #jobs的超时时间
+    timeout-minutes: 25
+
+    services:
+    #mysql service
+      mysql:
+      #run at 8.0
+        image: mysql:8.0
+        env:
+        #空密码
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_ROOT_HOST: "%"
+          MYSQL_DATABASE: baigram
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=40
+      #redis 配置
+      redis:
+        image: redis:7
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      #构建
+      - name: build
+        run: go build ./...
+      #vet
+      - name: vet
+        run: go vet ./...
+      #run test packs
+      - name: test
+      #超时
+        run: go test ./... -count=1 -timeout 15m

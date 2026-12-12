@@ -24,6 +24,9 @@ baigram.out.log
 /data/media
 /data/uploads
 
+#langpacks
+/data/langs
+
 #vue产物
 /admin/vue/node_modules
 /admin/vue/dist
