@@ -62,5 +62,5 @@ jobs:
         run: go vet ./...
       #run test packs
       - name: test
-      #超时
-        run: go test ./... -count=1 -timeout 15m
+      #超时 单包串行
+        run: go test ./... -count=1 -timeout 15m -p 1

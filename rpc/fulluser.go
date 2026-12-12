@@ -74,6 +74,11 @@ func registerFullUserHandler(d *Dispatcher) {
 		if !voiceAllowed {
 			full.SetVoiceMessagesForbidden(true)
 		}
+		if !self {
+			if disabled, err := st.PeerTranslationsDisabled(ctx, viewerID, u.ID); err == nil && disabled {
+				full.SetTranslationsDisabled(true)
+			}
+		}
 		if showBirthday && u.BirthdayDay != 0 && u.BirthdayMonth != 0 {
 			b := tg.Birthday{Day: u.BirthdayDay, Month: u.BirthdayMonth}
 			if u.BirthdayYear != 0 {

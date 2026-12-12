@@ -91,7 +91,17 @@ func (d *Dispatcher) userTLFor(ctx context.Context, st *database.Store, u *datab
 	}
 	user := userTLVisible(u, viewerID == u.ID, showPhoto, vc)
 	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
+	applySelfLangCode(ctx, user, u.ID == viewerID)
 	return user
+}
+
+func applySelfLangCode(ctx context.Context, user *tg.User, self bool) {
+	if !self || user == nil {
+		return
+	}
+	if _, code, ok := sessionLanguage(ctx); ok && code != "" {
+		user.SetLangCode(code)
+	}
 }
 
 func (d *Dispatcher) userTLVisibleFor(ctx context.Context, st *database.Store, u *database.User, viewerID int64, showPhoto bool) *tg.User {
@@ -101,6 +111,7 @@ func (d *Dispatcher) userTLVisibleFor(ctx context.Context, st *database.Store, u
 	}
 	user := userTLVisible(u, viewerID == u.ID, showPhoto, vc)
 	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
+	applySelfLangCode(ctx, user, u.ID == viewerID)
 	return user
 }
 

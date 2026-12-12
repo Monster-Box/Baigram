@@ -107,6 +107,8 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerPhotoHandlers(d)
 	registerUploadHandlers(d)
 	registerEmptyDialogsHandlers(d)
+	registerLangPackHandlers(d)
+	registerTranslateHandler(d)
 	d.initPushLanes()
 	return d
 }

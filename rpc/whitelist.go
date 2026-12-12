@@ -47,7 +47,12 @@ func isPreLogin(sym layerx.Sym) bool {
 		layerx.SymAuthSendCode,
 		layerx.SymAuthSignIn,
 		layerx.SymAuthSignUp,
-		layerx.SymAuthBindTempAuthKey:
+		layerx.SymAuthBindTempAuthKey,
+		layerx.SymLangpackGetLanguages,
+		layerx.SymLangpackGetLanguage,
+		layerx.SymLangpackGetLangPack,
+		layerx.SymLangpackGetStrings,
+		layerx.SymLangpackGetDifference:
 		return true
 	}
 	return false

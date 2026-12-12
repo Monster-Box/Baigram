@@ -56,7 +56,7 @@ func buildConfig() *tg.Config {
 	now := time.Now()
 	c := &tg.Config{
 		Date:      int(now.Unix()),
-		Expires:   int(now.Add(24 * time.Hour).Unix()),
+		Expires:   int(now.Add(time.Hour).Unix()),
 		TestMode:  false,
 		ThisDC:    serverDC,
 		DCOptions: []tg.DCOption{{ID: serverDC, IPAddress: ip, Port: port, Static: true}},
@@ -100,8 +100,35 @@ func buildConfig() *tg.Config {
 // wires help.getConfig
 func registerConfigHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymHelpGetConfig, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		return buildConfig(), nil
+		c := buildConfig()
+		if v, ok := d.langPackVersionFor(ctx); ok {
+			c.SetLangPackVersion(v)
+		}
+		return c, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getConfig", "err", err)
 	}
+}
+
+func (d *Dispatcher) langPackVersionFor(ctx context.Context) (int, bool) {
+	st := langPackSnapshot()
+	if st == nil {
+		return 0, false
+	}
+	platform := resolveLangPack(ctx, "")
+	lang := resolveLangCode(ctx, "")
+	if platform == "" {
+		return 0, false
+	}
+	e, ok := st.entry(platform, lang)
+	if !ok {
+		return 0, false
+	}
+	if p, err := st.load(e); err == nil && p.Version > 0 {
+		return p.Version, true
+	}
+	if e.Version > 0 {
+		return e.Version, true
+	}
+	return 0, false
 }

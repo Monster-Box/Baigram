@@ -263,6 +263,12 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 		return
 	}
 	sess.SetUserID(u.ID)
+	if pack, code, ok := sessionLanguage(ctx); ok && code != "" {
+		if pack == "" {
+			pack = defaultLangPack
+		}
+		d.persistUserLanguage(u.ID, pack, code)
+	}
 	_ = st.MarkOnline(ctx, u.ID)
 	d.invalidatePresence(u.ID)
 	d.broadcastUserStatus(ctx, st, u.ID)

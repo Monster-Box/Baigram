@@ -116,6 +116,8 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			first_name VARCHAR(128) NOT NULL DEFAULT '',
 			last_name VARCHAR(128) NOT NULL DEFAULT '',
 			bio VARCHAR(140) NOT NULL DEFAULT '',
+			lang_pack VARCHAR(32) NOT NULL DEFAULT '',
+			lang_code VARCHAR(16) NOT NULL DEFAULT '',
 			birthday_day TINYINT UNSIGNED NOT NULL DEFAULT 0,
 			birthday_month TINYINT UNSIGNED NOT NULL DEFAULT 0,
 			birthday_year SMALLINT UNSIGNED NOT NULL DEFAULT 0,
@@ -299,6 +301,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureReplySchema(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureLangSchema(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureUpdatesSchema(ctx); err != nil {

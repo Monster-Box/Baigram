@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -64,6 +65,30 @@ func splitCSV(s string) []string {
 	}
 	return out
 }
+
+//监听manifest改动, 变了就hot reload语言包
+func watchLangPacks(dir string) {
+	manifest := filepath.Join(dir, "manifest.json")
+	var last time.Time
+	if fi, err := os.Stat(manifest); err == nil {
+		last = fi.ModTime()
+	}
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		fi, err := os.Stat(manifest)
+		if err != nil || !fi.ModTime().After(last) {
+			continue
+		}
+		last = fi.ModTime()
+		if err := rpc.ReloadLangPacks(dir); err != nil {
+			slog.Warn("reload langpacks", "err", err)
+			continue
+		}
+		slog.Info("langpacks reloaded", "dir", dir)
+	}
+}
+
 //main func
 func main() {
 	env, err := readEnv(".env")
@@ -211,6 +236,12 @@ func main() {
 	if err := rpc.LoadCountries("data/countries.json"); err != nil {
 		slog.Warn("load countries", "err", err) //没有也不能崩溃，继续启动
 	}
+	if err := rpc.LoadLangPacks(get("LANGPACK_DIR", "data/langs")); err != nil {
+		slog.Warn("load langpacks", "err", err)
+	}
+	go watchLangPacks(get("LANGPACK_DIR", "data/langs"))
+	rpc.SetTranslateKey(get("TRANSLATE_API_KEY", ""))
+	rpc.SetTranslateEnabled(get("TRANSLATE_ENABLED", "true") != "false")
 	rpc.SetMapboxToken(mapboxToken)//注入mapbox public token
 	rpc.SetUploadQuotaBytes(int64(getInt("UPLOAD_QUOTA_BYTES", 0)))//上传限流
 	rpc.SetUploadInflightLimits(

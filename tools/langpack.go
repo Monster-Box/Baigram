@@ -39,7 +39,7 @@ type plural struct {
 	Two   string `json:"two,omitempty"`
 	Few   string `json:"few,omitempty"`
 	Many  string `json:"many,omitempty"`
-	Other string `json:"other,omitempty"`
+	Other string `json:"other"`
 }
 
 type packFile struct {
@@ -65,7 +65,9 @@ type entry struct {
 	Name       string    `json:"name"`
 	NativeName string    `json:"native_name"`
 	Official   bool      `json:"official"`
+	RTL        bool      `json:"rtl,omitempty"`
 	BaseLang   string    `json:"base_lang_code,omitempty"`
+	Plural     string    `json:"plural_code,omitempty"`
 	Version    int       `json:"version"`
 	Strings    int       `json:"strings"`
 	Translated int       `json:"translated_count"`
@@ -182,7 +184,14 @@ launch:
 	}
 	wg.Wait()
 
-	if err := saveManifest(out, platforms, results); err != nil {
+	covered := make(map[string]bool, len(jobs))
+	for _, l := range lists {
+		for _, one := range l {
+			covered[one.LangCode] = true
+		}
+	}
+	full := len(want) == 0 && ctx.Err() == nil && len(results) == len(jobs)
+	if err := saveManifest(out, platforms, covered, full, results); err != nil {
 		fmt.Fprintf(os.Stderr, "manifest: %v\n", err)
 	}
 	summarize(results)
@@ -206,9 +215,16 @@ func fetchPack(ctx context.Context, api *tg.Client, lim *limiter, out string, j 
 		Name:       j.lang.Name,
 		NativeName: j.lang.NativeName,
 		Official:   j.lang.Official,
+		RTL:        j.lang.Rtl,
 		BaseLang:   baseLang(j.lang),
+		Plural:     j.lang.PluralCode,
 		Translated: j.lang.TranslatedCount,
 		FetchedAt:  time.Now().UTC(),
+	}
+	if !safeName(j.platform) || !safeName(j.lang.LangCode) {
+		e.Status = "error"
+		e.Error = "unsafe platform or language name"
+		return e
 	}
 	pack, err := withFlood(ctx, retries, func() (*tg.LangPackDifference, error) {
 		if err := lim.wait(ctx); err != nil {
@@ -317,6 +333,19 @@ func withFlood[T any](ctx context.Context, retries int, fn func() (T, error)) (T
 		}
 		return zero, err
 	}
+}
+
+func safeName(s string) bool {
+	if s == "" || s == "." || s == ".." || len(s) > 32 {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func baseLang(l tg.LangPackLanguage) string {
@@ -453,7 +482,7 @@ func writeAtomic(target string, data []byte) error {
 	return nil
 }
 
-func saveManifest(out string, platforms []string, results []entry) error {
+func saveManifest(out string, platforms []string, covered map[string]bool, full bool, results []entry) error {
 	target := filepath.Join(out, "manifest.json")
 	m := &manifest{}
 	if b, err := os.ReadFile(target); err == nil {
@@ -463,6 +492,27 @@ func saveManifest(out string, platforms []string, results []entry) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	runPlatforms := make(map[string]bool, len(platforms))
+	for _, p := range platforms {
+		runPlatforms[p] = true
+	}
+	kept := m.Entries[:0]
+	for _, e := range m.Entries {
+		if !runPlatforms[e.Platform] {
+			kept = append(kept, e)
+			continue
+		}
+		if e.File != "" {
+			if _, err := os.Stat(filepath.Join(out, filepath.FromSlash(e.File))); errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+		}
+		if full && !covered[e.Lang] {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	m.Entries = kept
 	index := make(map[string]int, len(m.Entries))
 	for i, e := range m.Entries {
 		index[e.Platform+"\x00"+e.Lang] = i
