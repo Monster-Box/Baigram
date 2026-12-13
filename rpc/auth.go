@@ -294,6 +294,12 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 	}
 
 	deviceModel, systemVersion, appVersion, apiID := sess.DeviceInfo()
+	_, existed, exErr := st.AuthorizationByKey(ctx, permKeyHex)
+	if exErr != nil {
+		//fix: 预读失败就登录失败, 不能悄悄跳过未确认标记
+		d.log.Warn("rpc: read existing authorization", "user_id", u.ID, "err", exErr)
+		return authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
 	hash, err := st.UpsertAuthorization(ctx, database.Authorization{
 		AuthKeyID:     permKeyHex,
 		UserID:        u.ID,
@@ -309,6 +315,9 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 	if err != nil {
 		d.log.Error("rpc: write authorization", "user_id", u.ID, "err", err)
 		return authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
+	if !existed {
+		d.registerNewAuthorization(ctx, st, u.ID, permKeyHex)
 	}
 	//fix: 登录缓存以库为准, 防止并发撤销后 putAuthz 把已删授权又写回内存
 	switch row, found, lerr := st.AuthorizationByKey(ctx, permKeyHex); {

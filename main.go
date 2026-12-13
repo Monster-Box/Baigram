@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"fmt"//add fmt
+	"fmt" //add fmt
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,15 +17,15 @@ import (
 	"time"
 
 	"github.com/Monster-Box/Baigram/admin/go"
-	"github.com/Monster-Box/Baigram/database"//数据库
+	"github.com/Monster-Box/Baigram/database" //数据库
 	"github.com/Monster-Box/Baigram/gateway"
-	"github.com/Monster-Box/Baigram/geoip"//查询ip地理位置
+	"github.com/Monster-Box/Baigram/geoip" //查询ip地理位置
 	"github.com/Monster-Box/Baigram/media"
 	"github.com/Monster-Box/Baigram/mtp"
 	"github.com/Monster-Box/Baigram/rpc"
 )
 
-//读.env配置文件
+// 读.env配置文件
 func readEnv(path string) (map[string]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -67,7 +67,7 @@ func splitCSV(s string) []string {
 	return out
 }
 
-//监听manifest改动, 变了就hot reload语言包
+// 监听manifest改动, 变了就hot reload语言包
 func watchLangPacks(dir string) {
 	manifest := filepath.Join(dir, "manifest.json")
 	var last time.Time
@@ -90,7 +90,7 @@ func watchLangPacks(dir string) {
 	}
 }
 
-//main func
+// main func
 func main() {
 	env, err := readEnv(".env")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -303,6 +303,7 @@ func main() {
 	s.Metrics().Extra = dispatcher.WriteMediaMetrics
 	dispatcher.SetSessions(s.SessionManager())
 	dispatcher.SetPusher(s.PushToUser)
+	dispatcher.SetKeyPusher(s.PushToUserKeys)
 	dispatcher.SetLiveConn(s.HasUserConn)
 	dispatcher.SetConnCloser(s.CloseConnsForKeyIDs)
 	s.SetPresenceHooks(dispatcher.UserConnected, dispatcher.UserDisconnected)
@@ -494,6 +495,11 @@ func main() {
 				} else {
 					slog.Warn("media: orphan photos", "err", err)
 				}
+				if n, err := store.DeleteOrphanContactCards(ctx, time.Now().Add(-24*time.Hour), 200); err == nil && n > 0 {
+					slog.Debug("media: orphan contact cards", "count", n)
+				} else if err != nil {
+					slog.Warn("media: orphan contact cards", "err", err)
+				}
 				cancel()
 			}
 		}
@@ -519,6 +525,26 @@ func main() {
 			}
 		}()
 	}
+
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-janitorCtx.Done():
+				return
+			case <-t.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if n, err := store.ConfirmStaleAuthorizations(ctx,
+					time.Now().Add(-rpc.AuthorizationAutoConfirmPeriod)); err != nil {
+					slog.Warn("auth: autoconfirm", "err", err)
+				} else if n > 0 {
+					slog.Info("auth: autoconfirmed stale sessions", "count", n)
+				}
+				cancel()
+			}
+		}
+	}()
 
 	//撤销key宽限清理独立于ttl开关
 	if authRevokedKeyGraceDays > 0 {
@@ -556,7 +582,7 @@ func main() {
 		}
 	}
 	if err := s.Shutdown(ctx); err != nil {
-		slog.Error("bye", "err", err)//关闭打印日志
+		slog.Error("bye", "err", err) //关闭打印日志
 	}
 	if geoDB != nil {
 		if err := geoDB.Close(); err != nil {

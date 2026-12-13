@@ -224,15 +224,17 @@ func registerScheduledHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		aliases := d.contactAliasMap(ctx, st, viewerID)
+		users := d.appendReplyUsers(ctx, st, []tg.UserClass{
+			d.userTLFor(ctx, st, me, viewerID),
+			d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
+		}, viewerID, msg.Reply)
+		users = d.appendContactUser(ctx, st, users, viewerID, msg.MediaKind, msg.MediaID)
 		upd := &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(ctx, st, msg, viewerID)}},
-			Users: d.appendReplyUsers(ctx, st, []tg.UserClass{
-				d.userTLFor(ctx, st, me, viewerID),
-				d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
-			}, viewerID, msg.Reply),
-			Chats: []tg.ChatClass{},
-			Date:  now,
-			Seq:   0,
+			Users:   users,
+			Chats:   []tg.ChatClass{},
+			Date:    now,
+			Seq:     0,
 		}
 		d.pushToUser(viewerID, upd)
 		return upd, nil
@@ -305,7 +307,7 @@ func (d *Dispatcher) scheduledMessageTL(ctx context.Context, st *database.Store,
 	}
 	msg.SetFromScheduled(true)
 	if m.MediaKind != "" {
-		if media := d.messageMediaTL(ctx, st, m.MediaKind, m.MediaID, m.MediaFlags); media != nil {
+		if media := d.messageMediaTL(ctx, st, m.MediaKind, m.MediaID, m.MediaFlags, viewerID); media != nil {
 			msg.SetMedia(media)
 		}
 	}
@@ -350,6 +352,16 @@ func (d *Dispatcher) scheduledMessagesResult(ctx context.Context, st *database.S
 		}
 		seen[m.PeerID] = true
 		out.Users = append(out.Users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
+	}
+	for i := range msgs {
+		id := d.contactCardUserID(ctx, st, msgs[i].MediaKind, msgs[i].MediaID)
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if u, err := st.GetUserByID(ctx, id); err == nil && u != nil {
+			out.Users = append(out.Users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
+		}
 	}
 	replies := make([]database.ReplyInfo, 0, len(msgs))
 	for i := range msgs {

@@ -95,6 +95,9 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 				for _, id := range replyUserIDs(msg.Reply) {
 					seen[id] = true
 				}
+				if id := d.contactCardUserID(ctx, st, msg.MediaKind, msg.MediaID); id != 0 {
+					seen[id] = true
+				}
 			case database.UpdateKindEdit:
 				msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
 				if gerr != nil {
@@ -105,6 +108,9 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 				seen[msg.FromID] = true
 				seen[msg.ToID] = true
 				for _, id := range replyUserIDs(msg.Reply) {
+					seen[id] = true
+				}
+				if id := d.contactCardUserID(ctx, st, msg.MediaKind, msg.MediaID); id != 0 {
 					seen[id] = true
 				}
 			case database.UpdateKindDelete:

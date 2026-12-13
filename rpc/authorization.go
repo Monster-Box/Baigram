@@ -154,6 +154,7 @@ func (d *Dispatcher) SetAuthorizationLimits(listLimit int, defaultTTLDays int, t
 		d.touchEvery = touchEvery
 	}
 	d.freshResetWindow = freshWindow
+	d.confirmWindow = freshWindow
 }
 
 func (d *Dispatcher) SetConnCloser(fn func([]string) int) {

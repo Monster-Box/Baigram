@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -551,8 +552,25 @@ func (d *v1Dispatch) hasUserConn(userID int64) bool {
 
 // encrypts body for every live session owned by userID
 func (d *v1Dispatch) pushToUser(userID int64, obj bin.Object) int {
+	return d.pushToUserKeys(userID, nil, obj)
+}
+
+// pushToUserKeys encrypts obj for the listed auth keys of userID; nil keys means every session.
+func (d *v1Dispatch) pushToUserKeys(userID int64, keys []string, obj bin.Object) int {
 	if obj == nil {
 		return 0
+	}
+	var filter map[string]struct{}
+	if keys != nil {
+		filter = make(map[string]struct{}, len(keys))
+		for _, k := range keys {
+			if k = strings.ToLower(strings.TrimSpace(k)); k != "" {
+				filter[k] = struct{}{}
+			}
+		}
+		if len(filter) == 0 {
+			return 0
+		}
 	}
 	type target struct {
 		conn      *Conn
@@ -565,6 +583,11 @@ func (d *v1Dispatch) pushToUser(userID int64, obj bin.Object) int {
 		key := conn.ownerKey
 		if key == (sessionKey{}) {
 			continue
+		}
+		if filter != nil {
+			if _, ok := filter[strings.ToLower(key.AuthKeyID)]; !ok {
+				continue
+			}
 		}
 		targets = append(targets, target{conn: conn, authKeyID: key.AuthKeyID, sessionID: key.SessionID})
 	}

@@ -119,14 +119,16 @@ func (d *Dispatcher) onAccountResetAuthorization(ctx context.Context, hash int64
 	if err != nil {
 		return false, authErr(500, "AUTH_STORE_UNAVAILABLE")
 	}
+	targetKey := ""
 	if found {
-		forbidden, ferr := d.freshResetForbidden(ctx, st, currentKey, normalizeKeyHex(target.AuthKeyID))
-		if ferr != nil {
-			return false, ferr
-		}
-		if forbidden {
-			return false, authErr(406, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
-		}
+		targetKey = normalizeKeyHex(target.AuthKeyID)
+	}
+	forbidden, ferr := d.freshResetForbidden(ctx, st, currentKey, targetKey)
+	if ferr != nil {
+		return false, ferr
+	}
+	if forbidden {
+		return false, authErr(406, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
 	}
 
 	deleted, ok, err := st.DeleteAuthorizationByHash(ctx, userID, hash)
@@ -141,8 +143,7 @@ func (d *Dispatcher) onAccountResetAuthorization(ctx context.Context, hash int64
 
 func (d *Dispatcher) freshResetForbidden(ctx context.Context, st *database.Store,
 	currentKey, targetKey string) (bool, error) {
-	window := d.freshResetWindow
-	if window <= 0 || currentKey == targetKey {
+	if currentKey == targetKey {
 		return false, nil
 	}
 	current, ok, err := st.AuthorizationByKey(ctx, currentKey)
@@ -151,9 +152,16 @@ func (d *Dispatcher) freshResetForbidden(ctx context.Context, st *database.Store
 		return false, authErr(500, "AUTH_STORE_UNAVAILABLE")
 	}
 	if !ok {
+		return d.freshResetWindow > 0, nil
+	}
+	//fix: 未确认的新设备不许踢别的设备
+	if current.Unconfirmed {
 		return true, nil
 	}
-	return time.Since(current.CreatedAt) < window, nil
+	if d.freshResetWindow <= 0 {
+		return false, nil
+	}
+	return time.Since(current.CreatedAt) < d.freshResetWindow, nil
 }
 
 func (d *Dispatcher) onAccountSetAuthorizationTTL(ctx context.Context, days int) (bool, error) {
@@ -211,9 +219,26 @@ func (d *Dispatcher) onAccountChangeAuthorizationSettings(ctx context.Context,
 		return true, nil
 	}
 
+	if confirmed != nil {
+		selfKey := d.sessionIdentityKey(ctx)
+		self, ok, serr := st.AuthorizationByKey(ctx, selfKey)
+		if serr != nil {
+			return false, authErr(500, "AUTH_STORE_UNAVAILABLE")
+		}
+		//fix: 登录满确认窗口 或 自身已确认 才能确认新设备
+		if !ok || (self.Unconfirmed && d.confirmWindow > 0 && time.Since(self.CreatedAt) < d.confirmWindow) {
+			return false, authErr(400, "SESSION_TOO_FRESH")
+		}
+	}
+
 	found, err := st.UpdateAuthorizationSettings(ctx, userID, req.Hash, encOff, callOff, confirmed)
 	if err != nil {
 		return false, authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
+	if found && confirmed != nil {
+		if target, ok, lerr := st.AuthorizationByHash(ctx, userID, req.Hash); lerr == nil && ok {
+			d.broadcastAuthorizationConfirmed(userID, target)
+		}
 	}
 	return found, nil
 }

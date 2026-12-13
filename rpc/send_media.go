@@ -345,6 +345,8 @@ func mediaFingerprint(in tg.InputMediaClass) string {
 		if doc, ok := v.ID.(*tg.InputDocument); ok && doc != nil {
 			return fmt.Sprintf("doc-ref:%d:%d:%t", doc.ID, doc.AccessHash, v.Spoiler)
 		}
+	case *tg.InputMediaContact:
+		return fmt.Sprintf("contact:%s:%s:%s:%s", v.PhoneNumber, v.FirstName, v.LastName, v.Vcard)
 	}
 	return fmt.Sprintf("%T", in)
 }

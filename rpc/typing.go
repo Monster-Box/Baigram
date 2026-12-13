@@ -67,12 +67,13 @@ func registerTypingHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		topID, err := st.MaxVisibleMessageID(ctx, viewerID, peer.ID)
+		if err != nil {
+			return nil, err
+		}
 		maxID := int64(req.MaxID)
-		if maxID == 0 {
-			maxID, err = st.MaxVisibleMessageID(ctx, viewerID, peer.ID)
-			if err != nil {
-				return nil, err
-			}
+		if maxID == 0 || maxID > topID {
+			maxID = topID
 		}
 		if maxID <= 0 {
 			pts, _, _, _ := st.GetUserState(ctx, viewerID)

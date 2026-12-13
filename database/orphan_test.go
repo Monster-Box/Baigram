@@ -109,3 +109,48 @@ func TestOrphanMediaCleanup(t *testing.T) {
 		t.Fatalf("referenced photo disappeared: %v", err)
 	}
 }
+
+func TestDeleteOrphanContactCards(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	owner := time.Now().UnixNano() & 0x3fffffffffffffff
+	orphan := owner
+	used := owner + 1
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM contact_cards WHERE id IN (?,?)`, orphan, used)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM messages WHERE from_id=?`, owner)
+	})
+
+	for _, id := range []int64{orphan, used} {
+		if err := st.CreateContactCard(ctx, &ContactCard{
+			ID: id, OwnerID: owner, Phone: "+15550000001", FirstName: "Card",
+		}); err != nil {
+			t.Fatalf("create card %d: %v", id, err)
+		}
+	}
+	if _, _, err := st.SendMessageEx(ctx, SendMessageRequest{
+		FromID: owner, ToID: owner, Date: int(time.Now().Unix()),
+		MediaKind: MediaKindContact, MediaID: used,
+	}); err != nil {
+		t.Fatalf("send contact message: %v", err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE contact_cards SET created_at=? WHERE id IN (?,?)`, old, orphan, used); err != nil {
+		t.Fatalf("age cards: %v", err)
+	}
+
+	n, err := st.DeleteOrphanContactCards(ctx, time.Now().Add(-24*time.Hour), 10)
+	if err != nil {
+		t.Fatalf("orphan contact cards: %v", err)
+	}
+	if n < 1 {
+		t.Fatalf("deleted %d cards, want at least 1", n)
+	}
+	if _, err := st.GetContactCard(ctx, orphan); err == nil {
+		t.Fatal("orphan contact card still present")
+	}
+	if _, err := st.GetContactCard(ctx, used); err != nil {
+		t.Fatalf("referenced contact card disappeared: %v", err)
+	}
+}

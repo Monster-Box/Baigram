@@ -335,6 +335,7 @@ func (d *Dispatcher) replayMessageUpdates(ctx context.Context, st *database.Stor
 		updates = append(updates, &tg.UpdateMessageID{ID: int(msg.ID), RandomID: msg.RandomID})
 	}
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: pts, PtsCount: 1})
+	users = d.appendContactUsers(ctx, st, users, viewerID, *msg)
 	return &tg.Updates{
 		Updates: updates,
 		Users:   d.appendReplyUsers(ctx, st, users, viewerID, msg.Reply),
@@ -470,6 +471,7 @@ func (d *Dispatcher) scheduledMessageUpdates(ctx context.Context, st *database.S
 		aliases := d.contactAliasMap(ctx, st, viewerID)
 		users = append(users, d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID))
 	}
+	users = d.appendContactUser(ctx, st, users, viewerID, msg.MediaKind, msg.MediaID)
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
 			&tg.UpdateMessageID{ID: msg.ID, RandomID: randomID},

@@ -1,9 +1,9 @@
 package rpc
+
 //登出模块
 import (
 	"context"
 	"encoding/hex"
-	"time"
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
@@ -130,14 +130,12 @@ func (d *Dispatcher) resetOtherAuthorizations(ctx context.Context) error {
 		return authErr(401, "AUTH_KEY_UNREGISTERED")
 	}
 
-	if d.freshResetWindow > 0 {
-		current, ok, err := st.AuthorizationByKey(ctx, currentKey)
-		if err != nil {
-			return authErr(500, "AUTH_STORE_UNAVAILABLE")
-		}
-		if ok && time.Since(current.CreatedAt) < d.freshResetWindow {
-			return authErr(406, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
-		}
+	forbidden, err := d.freshResetForbidden(ctx, st, currentKey, "")
+	if err != nil {
+		return err
+	}
+	if forbidden {
+		return authErr(406, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
 	}
 
 	deleted, err := st.DeleteAuthorizationsExcept(ctx, userID, currentKey)

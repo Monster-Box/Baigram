@@ -60,6 +60,7 @@ type Dispatcher struct {
 	tempKeyBindings   map[string]tempKeyBinding
 	rpcSlots          chan struct{}
 	push              func(userID int64, obj bin.Object) int
+	pushKeys          func(userID int64, keys []string, obj bin.Object) int
 	pushLanes         []chan func()
 	liveConn          func(userID int64) bool
 	presenceMu        sync.Mutex
@@ -79,6 +80,7 @@ type Dispatcher struct {
 	authorizationListLimit int
 	defaultTTLDays         int
 	freshResetWindow       time.Duration
+	confirmWindow          time.Duration
 
 	closeConns  func([]string) int
 	geoResolver GeoResolver
@@ -134,6 +136,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		lastTouch:              make(map[string]time.Time),
 		touchEvery:             time.Minute,
 		authorizationListLimit: 200,
+		confirmWindow:          authorizationConfirmWindow,
 	}
 	d.timerCtx, d.timerCancel = context.WithCancel(context.Background())
 	registerAuthHandlers(d)
@@ -146,6 +149,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerContactsHandlers(d)
 	registerContactSuggestHandlers(d)
 	registerMessageHandlers(d)
+	registerReadDateHandlers(d)
 	registerSendMediaHandlers(d)
 	registerScheduledHandlers(d)
 	registerPinHandlers(d)
@@ -183,6 +187,11 @@ func (d *Dispatcher) SetSessions(m *mtp.SessionManager) { d.sessions = m }
 
 // SetPusher installs the gateway hook used to push updates to a user's sessions.
 func (d *Dispatcher) SetPusher(p func(userID int64, obj bin.Object) int) { d.push = p }
+
+// SetKeyPusher installs the gateway hook that targets specific auth keys of a user.
+func (d *Dispatcher) SetKeyPusher(p func(userID int64, keys []string, obj bin.Object) int) {
+	d.pushKeys = p
+}
 
 func (d *Dispatcher) pushToUser(userID int64, obj bin.Object) int {
 	if d.push == nil {

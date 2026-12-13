@@ -59,6 +59,17 @@ func (s *Store) ensureMediaSchema(ctx context.Context) error {
 			KEY idx_created (created_at),
 			KEY idx_grouped (grouped_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS contact_cards (
+			id BIGINT PRIMARY KEY,
+			owner_id BIGINT NOT NULL,
+			user_id BIGINT NOT NULL DEFAULT 0,
+			phone VARCHAR(32) NOT NULL DEFAULT '',
+			first_name VARCHAR(128) NOT NULL DEFAULT '',
+			last_name VARCHAR(128) NOT NULL DEFAULT '',
+			vcard VARCHAR(2048) NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			KEY idx_owner (owner_id, id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range tables {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -72,6 +83,7 @@ func (s *Store) ensureMediaSchema(ctx context.Context) error {
 		`ALTER TABLE messages ADD COLUMN grouped_id BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN entities MEDIUMBLOB DEFAULT NULL`,
 		`ALTER TABLE messages ADD COLUMN edit_date INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN read_outbox_at INT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD KEY idx_grouped (grouped_id)`,
 		`ALTER TABLE messages ADD KEY idx_media (media_kind, media_id)`,
 		`ALTER TABLE scheduled_messages ADD COLUMN media_kind VARCHAR(16) NOT NULL DEFAULT ''`,

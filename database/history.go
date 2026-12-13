@@ -115,6 +115,12 @@ func (s *Store) MarkReadTx(ctx context.Context, ownerID, peerID int64, maxID int
 			peerID, ownerID, maxID); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE messages SET read_outbox_at=?
+			 WHERE from_id=? AND to_id=? AND id<=? AND read_outbox_at=0`,
+			date, peerID, ownerID, maxID); err != nil {
+			return err
+		}
 		var ptsErr error
 		peerPts, ptsErr = nextPtsTx(ctx, tx, peerID, date)
 		if ptsErr != nil {
@@ -191,4 +197,18 @@ func (s *Store) GetVisibleMessage(ctx context.Context, userID, id int64) (*Messa
 		 WHERE m.id=? AND (m.from_id=? OR m.to_id=?)`+hiddenFilter,
 		id, userID, userID, userID)
 	return scanMessage(row)
+}
+
+func (s *Store) OutboxReadDate(ctx context.Context, fromID, toID, msgID int64) (int, bool, error) {
+	var date int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT read_outbox_at FROM messages WHERE id=? AND from_id=? AND to_id=?`,
+		msgID, fromID, toID).Scan(&date)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return date, true, nil
 }

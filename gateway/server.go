@@ -156,6 +156,14 @@ func (s *Server) PushToUser(userID int64, obj bin.Object) int {
 	return s.v1.pushToUser(userID, obj)
 }
 
+// PushToUserKeys encrypts body only for the given auth keys of userID.
+func (s *Server) PushToUserKeys(userID int64, keys []string, obj bin.Object) int {
+	if s.v1 == nil {
+		return 0
+	}
+	return s.v1.pushToUserKeys(userID, keys, obj)
+}
+
 // RegisterStoredAuthKey restores a persisted permanent key before Start.
 func (s *Server) RegisterStoredAuthKey(k mtp.StoredAuthKey) (*mtp.Session, error) {
 	return s.sessions.RegisterStored(k)

@@ -234,7 +234,7 @@ func (d *Dispatcher) replyHeaderTL(ctx context.Context, st *database.Store, from
 		if mediaID == 0 {
 			mediaKind, mediaID, mediaFlags = snapshot.MediaKind, snapshot.MediaID, snapshot.MediaFlags
 		}
-		if media := d.messageMediaTL(ctx, st, mediaKind, mediaID, mediaFlags); media != nil {
+		if media := d.messageMediaTL(ctx, st, mediaKind, mediaID, mediaFlags, viewerID); media != nil {
 			header.SetReplyMedia(media)
 		}
 		if reply.QuoteText == "" && snapshot.Text != "" {

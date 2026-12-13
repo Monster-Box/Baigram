@@ -131,7 +131,7 @@ func (s *Store) UpsertAuthorization(ctx context.Context, a Authorization) (int64
 	return 0, errors.New("authorization: upsert retry exhausted")
 }
 
-//单次事务
+// 单次事务
 func (s *Store) upsertAuthorizationOnce(ctx context.Context, a Authorization, hash int64) (int64, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -696,4 +696,39 @@ func (s *Store) DeleteRevokedAuthKeys(ctx context.Context, graceDays int) (int64
 		return n, err
 	}
 	return n, nil
+}
+
+func (s *Store) OldAuthorizations(ctx context.Context, userID int64, excludeKey string, before time.Time) ([]Authorization, error) {
+	rows, err := s.DB.QueryContext(ctx,
+		"SELECT "+authorizationColumns+` FROM authorizations
+		 WHERE user_id=? AND auth_key_id<>? AND created_at<=?
+		 ORDER BY created_at`, userID, excludeKey, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Authorization, 0, 4)
+	for rows.Next() {
+		a, err := scanAuthorization(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetAuthorizationUnconfirmed(ctx context.Context, keyHex string, unconfirmed bool) error {
+	_, err := s.DB.ExecContext(ctx,
+		`UPDATE authorizations SET unconfirmed=? WHERE auth_key_id=?`, boolInt(unconfirmed), keyHex)
+	return err
+}
+
+func (s *Store) ConfirmStaleAuthorizations(ctx context.Context, before time.Time) (int64, error) {
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE authorizations SET unconfirmed=0 WHERE unconfirmed=1 AND created_at<=?`, before)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

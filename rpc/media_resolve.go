@@ -14,6 +14,7 @@ type resolvedMedia struct {
 	kind     string
 	photo    *database.Photo
 	document *database.Document
+	contact  *database.ContactCard
 	flags    int
 }
 
@@ -27,6 +28,9 @@ func (m *resolvedMedia) mediaID() int64 {
 	if m.document != nil {
 		return m.document.ID
 	}
+	if m.contact != nil {
+		return m.contact.ID
+	}
 	return 0
 }
 
@@ -39,6 +43,8 @@ func (m *resolvedMedia) tl() tg.MessageMediaClass {
 		return photoMessageMedia(m.photo, m.flags)
 	case m.document != nil:
 		return documentMessageMedia(m.document, m.flags)
+	case m.contact != nil:
+		return contactMessageMedia(m.contact, m.contact.Phone)
 	}
 	return nil
 }
@@ -115,6 +121,12 @@ func (d *Dispatcher) resolveInputMedia(ctx context.Context, st *database.Store, 
 			flags |= database.MediaFlagSpoiler
 		}
 		return &resolvedMedia{kind: database.MediaKindDocument, document: doc, flags: flags}, nil
+	case *tg.InputMediaContact:
+		card, err := d.createContactCard(ctx, st, userID, v)
+		if err != nil {
+			return nil, err
+		}
+		return &resolvedMedia{kind: database.MediaKindContact, contact: card}, nil
 	default:
 		return nil, authErr(400, "MEDIA_INVALID")
 	}

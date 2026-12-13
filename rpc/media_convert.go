@@ -8,7 +8,7 @@ import (
 	"github.com/Monster-Box/Baigram/database"
 )
 
-func (d *Dispatcher) messageMediaTL(ctx context.Context, st *database.Store, kind string, id int64, flags int) tg.MessageMediaClass {
+func (d *Dispatcher) messageMediaTL(ctx context.Context, st *database.Store, kind string, id int64, flags int, viewerID int64) tg.MessageMediaClass {
 	if id == 0 {
 		return nil
 	}
@@ -25,6 +25,12 @@ func (d *Dispatcher) messageMediaTL(ctx context.Context, st *database.Store, kin
 			return nil
 		}
 		return documentMessageMedia(doc, flags)
+	case database.MediaKindContact:
+		card, err := d.loadContactCard(ctx, st, id)
+		if err != nil {
+			return nil
+		}
+		return contactMessageMedia(card, card.Phone)
 	}
 	return nil
 }

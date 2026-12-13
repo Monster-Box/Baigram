@@ -129,3 +129,21 @@ func (s *Store) DeleteOrphanPhotos(ctx context.Context, before time.Time, limit 
 	}
 	return orphans, nil
 }
+
+func (s *Store) DeleteOrphanContactCards(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	res, err := s.DB.ExecContext(ctx,
+		`DELETE FROM contact_cards
+		 WHERE created_at < ?
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='contact' AND m.media_id=contact_cards.id)
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='contact' AND m.reply_media_id=contact_cards.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='contact' AND s.media_id=contact_cards.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='contact' AND s.reply_media_id=contact_cards.id)
+		 LIMIT ?`, before, limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

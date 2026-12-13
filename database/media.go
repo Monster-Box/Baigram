@@ -9,6 +9,7 @@ import (
 const (
 	MediaKindPhoto    = "photo"
 	MediaKindDocument = "document"
+	MediaKindContact  = "contact"
 )
 
 const (
@@ -60,7 +61,6 @@ func (s *Store) MediaUsedInAnyMessage(ctx context.Context, kind string, mediaID 
 	}
 	return true, nil
 }
-
 
 func (s *Store) MediaReusableByUser(ctx context.Context, userID int64, kind string, mediaID int64) (bool, error) {
 	if userID == 0 || kind == "" || mediaID == 0 {

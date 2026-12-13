@@ -188,6 +188,7 @@ func registerMessageHandlers(d *Dispatcher) {
 			return &tg.MessagesDialogsNotModified{Count: total}, nil
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(tops)...)
+		users = d.appendContactUsers(ctx, st, users, viewerID, tops...)
 		return &tg.MessagesDialogs{
 			Dialogs:  dialogs,
 			Messages: messages,
@@ -214,6 +215,7 @@ func registerMessageHandlers(d *Dispatcher) {
 		aliases := d.contactAliasMap(ctx, st, viewerID)
 		dialogs := make([]tg.DialogClass, 0, len(req.Peers))
 		messages := make([]tg.MessageClass, 0, len(req.Peers))
+		topMessages := make([]database.Message, 0, len(req.Peers))
 		replies := make([]database.ReplyInfo, 0, len(req.Peers))
 		users := make([]tg.UserClass, 0, len(req.Peers)+1)
 		seen := make(map[int64]bool, len(req.Peers)+1)
@@ -255,6 +257,7 @@ func registerMessageHandlers(d *Dispatcher) {
 				NotifySettings:  tg.PeerNotifySettings{},
 			})
 			messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
+			topMessages = append(topMessages, *msg)
 			if !msg.Reply.Empty() {
 				replies = append(replies, msg.Reply)
 			}
@@ -264,6 +267,7 @@ func registerMessageHandlers(d *Dispatcher) {
 			}
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, replies...)
+		users = d.appendContactUsers(ctx, st, users, viewerID, topMessages...)
 		pts, _, date, err := st.GetUserState(ctx, viewerID)
 		if err != nil {
 			return nil, err
@@ -337,6 +341,7 @@ func registerMessageHandlers(d *Dispatcher) {
 			messages = append(messages, d.messageTL(ctx, st, &msgs[i], viewerID))
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(msgs)...)
+		users = d.appendContactUsers(ctx, st, users, viewerID, msgs...)
 		return &tg.MessagesMessagesSlice{
 			Count:    count,
 			Messages: messages,
@@ -402,7 +407,7 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 		msg.SetSilent(true)
 	}
 	if m.MediaKind != "" {
-		if media := d.messageMediaTL(ctx, st, m.MediaKind, m.MediaID, m.MediaFlags); media != nil {
+		if media := d.messageMediaTL(ctx, st, m.MediaKind, m.MediaID, m.MediaFlags, viewerID); media != nil {
 			msg.SetMedia(media)
 		}
 	}
@@ -474,9 +479,11 @@ func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store,
 		updates = append(updates, &tg.UpdateMessageID{ID: int(msg.ID), RandomID: p.randomID})
 	}
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: pts, PtsCount: 1})
+	users := d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID), d.userTLFor(ctx, st, me, viewerID)}, viewerID, p.reply)
+	users = d.appendContactUsers(ctx, st, users, viewerID, *msg)
 	upd := &tg.Updates{
 		Updates: updates,
-		Users:   d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID), d.userTLFor(ctx, st, me, viewerID)}, viewerID, p.reply),
+		Users:   users,
 		Chats:   []tg.ChatClass{},
 		Date:    p.date,
 		Seq:     0,
@@ -513,9 +520,11 @@ func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg
 	}
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, targetID), Pts: pts, PtsCount: 1})
 	aliases := d.contactAliasMapFor(ctx, st, targetID, msg.FromID, msg.ToID)
+	users := d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(from, aliases), targetID), d.userTLFor(ctx, st, contactDisplay(to, aliases), targetID)}, targetID, msg.Reply)
+	users = d.appendContactUsers(ctx, st, users, targetID, *msg)
 	upd := &tg.Updates{
 		Updates: updates,
-		Users:   d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(from, aliases), targetID), d.userTLFor(ctx, st, contactDisplay(to, aliases), targetID)}, targetID, msg.Reply),
+		Users:   users,
 		Chats:   []tg.ChatClass{},
 		Date:    msg.Date,
 		Seq:     0,
