@@ -3,11 +3,11 @@ package rpc
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
@@ -19,7 +19,24 @@ import (
 
 func callAuthRPC(t *testing.T, d *Dispatcher, req bin.Object) layerx.Out {
 	t.Helper()
-	return callRPCAs(t, d, &mtp.Session{}, req)
+	return callRPCAs(t, d, newAuthTestSession(t), req)
+}
+
+func newAuthTestSession(t *testing.T) *mtp.Session {
+	t.Helper()
+	key := make([]byte, 256)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("rand auth key: %v", err)
+	}
+	id, keyHex := mtp.AuthKeyIDFromKey(key)
+	if keyHex == "" {
+		t.Fatal("derive auth key id")
+	}
+	info := mtp.NewAuthKeyInfoWithSalt(id, key, mtp.AuthKeyTypePerm, 1)
+	if info == nil {
+		t.Fatal("auth key info")
+	}
+	return mtp.NewSession(info)
 }
 
 func callAuthedRPC(t *testing.T, d *Dispatcher, req bin.Object) layerx.Out {
@@ -49,13 +66,13 @@ func callRPCAs(t *testing.T, d *Dispatcher, sess *mtp.Session, req bin.Object) l
 func TestAuthCodeFlow(t *testing.T) {
 	st, err := database.Open(database.Config{
 		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram",
-		RedisHost:     "127.0.0.1", RedisPort: 6380,
+		MySQLDatabase: "baigram_test",
+		RedisHost:     "127.0.0.1", RedisPort: 6380, RedisDB: 9,
 	})
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { _ = st.Close() })
 
 	var logs bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&logs, nil))
@@ -64,7 +81,7 @@ func TestAuthCodeFlow(t *testing.T) {
 	d.SetAPIValidator(nil, func(int32, string) bool { return true })
 	SetConfigOverride("127.0.0.1", 9442, true)
 
-	phone := fmt.Sprintf("+86139%08d", time.Now().UnixNano()%100000000)
+	phone := fmt.Sprintf("+86139%08d", randomPhoneSuffix(t))
 	defer st.DB.ExecContext(context.Background(), `DELETE FROM users WHERE phone=?`, phone)
 	defer func() {
 		_ = st.Redis.Del(context.Background(),
@@ -105,6 +122,11 @@ func TestAuthCodeFlow(t *testing.T) {
 	if !ok || user.ID <= 0 || user.FirstName != "Test" || user.LastName != "User" {
 		t.Fatalf("bad user from signUp: %#v", auth.User)
 	}
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(context.Background(), `DELETE FROM revoked_auth_keys WHERE user_id=?`, user.ID)
+		_, _ = st.DB.ExecContext(context.Background(), `DELETE FROM authorizations WHERE user_id=?`, user.ID)
+		_, _ = st.DB.ExecContext(context.Background(), `DELETE FROM auth_keys WHERE user_id=?`, user.ID)
+	})
 
 	//same phone again: direct login without names
 	//fix: cooldown blocks a second sendCode, issue this hash directly
@@ -128,13 +150,13 @@ func TestAuthCodeFlow(t *testing.T) {
 func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 	st, err := database.Open(database.Config{
 		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram",
-		RedisHost:     "127.0.0.1", RedisPort: 6380,
+		MySQLDatabase: "baigram_test",
+		RedisHost:     "127.0.0.1", RedisPort: 6380, RedisDB: 9,
 	})
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { _ = st.Close() })
 
 	var logs bytes.Buffer
 	d := NewDispatcher(slog.New(slog.NewTextHandler(&logs, nil)))
@@ -143,7 +165,7 @@ func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 	SetConfigOverride("127.0.0.1", 9442, true)
 	ctx := context.Background()
 
-	phone := fmt.Sprintf("+86 137 %08d", time.Now().UnixNano()%100000000)
+	phone := fmt.Sprintf("+86 137 %08d", randomPhoneSuffix(t))
 	normalized := strings.NewReplacer(" ", "", "+", "").Replace(phone)
 	defer st.DB.ExecContext(ctx, `DELETE FROM users WHERE phone IN (?,?)`, phone, normalized)
 	defer func() {
@@ -175,6 +197,11 @@ func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 	if !ok {
 		t.Fatalf("bad user from signUp: %#v", auth.User)
 	}
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM revoked_auth_keys WHERE user_id=?`, user.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM authorizations WHERE user_id=?`, user.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM auth_keys WHERE user_id=?`, user.ID)
+	})
 	// account must be stored under the phone bound to the hash, not the client's variant
 	got, err := st.GetUserByPhone(ctx, phone)
 	if err != nil || got.ID != user.ID {

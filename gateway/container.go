@@ -140,9 +140,12 @@ func (d *v1Dispatch) handleContainer(c *Conn, sess *mtp.Session, env *mtp.Envelo
 			break
 		}
 
-		innerCtor, innerLayer, innerBody, err := mtp.UnwrapWithBudgetLayer(inner, budget)
+		innerCtor, innerLayer, innerBody, initInfo, haveInit, err := mtp.UnwrapWithBudgetLayerInit(inner, budget)
 		if err != nil {
 			return err
+		}
+		if haveInit && sess != nil {
+			sess.SetDeviceInfo(initInfo)
 		}
 		if innerLayer > 0 && sess != nil {
 			sess.SetLayer(innerLayer)

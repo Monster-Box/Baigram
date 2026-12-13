@@ -9,7 +9,6 @@ import (
 	"image/png"
 	"log/slog"
 	"testing"
-	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
@@ -37,19 +36,19 @@ func servePhotoRPC(t *testing.T, d *Dispatcher, sess *mtp.Session, req bin.Objec
 func TestPhotoCrossUserDenied(t *testing.T) {
 	st, err := database.Open(database.Config{
 		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram", RedisHost: "127.0.0.1", RedisPort: 6380,
+		MySQLDatabase: "baigram_test", RedisHost: "127.0.0.1", RedisPort: 6380, RedisDB: 9,
 	})
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { _ = st.Close() })
 
 	ctx := context.Background()
-	a, err := st.CreateUser(ctx, fmt.Sprintf("+86134%08d", time.Now().UnixNano()%100000000), "Alice", "Photo")
+	a, err := st.CreateUser(ctx, fmt.Sprintf("+86134%08d", randomPhoneSuffix(t)), "Alice", "Photo")
 	if err != nil {
 		t.Fatalf("create alice: %v", err)
 	}
-	b, err := st.CreateUser(ctx, fmt.Sprintf("+86133%08d", time.Now().UnixNano()%100000000), "Bob", "Photo")
+	b, err := st.CreateUser(ctx, fmt.Sprintf("+86133%08d", randomPhoneSuffix(t)), "Bob", "Photo")
 	if err != nil {
 		t.Fatalf("create bob: %v", err)
 	}

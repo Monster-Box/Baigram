@@ -48,6 +48,7 @@ func isPreLogin(sym layerx.Sym) bool {
 		layerx.SymAuthSignIn,
 		layerx.SymAuthSignUp,
 		layerx.SymAuthBindTempAuthKey,
+		layerx.SymAuthLogOut,//登出加入whitelist里面
 		layerx.SymLangpackGetLanguages,
 		layerx.SymLangpackGetLanguage,
 		layerx.SymLangpackGetLangPack,

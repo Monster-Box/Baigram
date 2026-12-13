@@ -143,7 +143,7 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 	if len(body) < 4 {
 		return errors.New("gateway: plaintext body too short")
 	}
-	if d.binding != nil && d.binding.Session(c.ID()) != nil {
+	if d.binding != nil && d.binding.Session(c.ID()) != nil && c.encryptedFrame.Load() {
 		return errPlaintextAfterSession
 	}
 	ctor := binary.LittleEndian.Uint32(body)
@@ -255,7 +255,7 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		c.hsDH.Store(0)
 		c.hsDHFin.Store(0)
 		d.metrics.HandshakesOK.Add(1)
-		d.log.Debug("gateway: handshake done", "conn", c.ID(), "msg_id", msgID, "auth_key_id", st.AuthKeyID, "hash1", fmt.Sprintf("%x", res.NewNonceHash1))
+		d.log.Debug("gateway: handshake done", "conn", c.ID(), "msg_id", msgID, "auth_key_id", st.AuthKeyID, "key_type", info.AuthKeyType, "hash1", fmt.Sprintf("%x", res.NewNonceHash1))
 
 		return c.Send(mtp.WritePlainFrame(mtp.NewMsgID(), res.Encode()))
 
@@ -266,6 +266,7 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 
 // OnEncrypted decrypts one frame and routes it.
 func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, needAck bool) error {
+	c.encryptedFrame.Store(true)
 	d.log.Debug("gateway: encrypted frame", "conn", c.ID(), "auth_key_id", fmt.Sprintf("%x", authKeyID), "bytes", len(encrypted))
 	sess, err := d.sessions.GetSessionByAuthKeyID(authKeyID)
 	if err != nil {
@@ -287,6 +288,10 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 		return errAuthKeyNotFound
 	}
 	sess.SetLastIP(remoteIP(c.w.RemoteAddr())) //ip
+	//复用旧key重连不走握手
+	if d.binding != nil && d.binding.Session(c.ID()) == nil {
+		d.binding.Bind(c.ID(), sess)
+	}
 
 	env, padded, err := sess.DecryptIncomingFrame(encrypted)
 	if env != nil {
@@ -354,9 +359,12 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 	// strip gzip / invokeWithLayer / initConnection for every frame, not just gzip
 	// one shared budget for the whole frame, including every container inner
 	budget := int64(maxDecompressedBytesPerFrame)
-	ctor, declaredLayer, body, err := mtp.UnwrapWithBudgetLayer(env.Body, &budget)
+	ctor, declaredLayer, body, initInfo, haveInit, err := mtp.UnwrapWithBudgetLayerInit(env.Body, &budget)
 	if err != nil {
 		return err
+	}
+	if haveInit {
+		sess.SetDeviceInfo(initInfo)
 	}
 	if declaredLayer > 0 && sess != nil {
 		sess.SetLayer(declaredLayer)

@@ -88,6 +88,15 @@ type Session struct {
 	//登录后的 user_id, 0 表示未登录
 	userID int64
 
+	//initConnection上报的客户端信息
+	deviceModel   string
+	systemVersion string
+	appVersion    string
+	apiID         int32
+
+	//授权行所属的 perm auth_key hex，temp session 指向绑定的 perm key
+	identityKeyHex string
+
 	//最近一条加密帧的客户端 ip, 给应用层限流用
 	lastIP string
 
@@ -205,6 +214,46 @@ func (s *Session) Language() (langPack, langCode string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.langPack, s.langCode
+}
+
+// 记 initConnection 的设备信息 空字段不覆盖已有值
+func (s *Session) SetDeviceInfo(info DeviceInfo) {
+	if info.DeviceModel == "" && info.SystemVersion == "" && info.AppVersion == "" && info.APID == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if info.DeviceModel != "" {
+		s.deviceModel = info.DeviceModel
+	}
+	if info.SystemVersion != "" {
+		s.systemVersion = info.SystemVersion
+	}
+	if info.AppVersion != "" {
+		s.appVersion = info.AppVersion
+	}
+	if info.APID != 0 {
+		s.apiID = info.APID
+	}
+}
+
+func (s *Session) DeviceInfo() (deviceModel, systemVersion, appVersion string, apiID int32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deviceModel, s.systemVersion, s.appVersion, s.apiID
+}
+
+// 绑定授权所属的 perm key
+func (s *Session) SetIdentityKeyHex(keyHex string) {
+	s.mu.Lock()
+	s.identityKeyHex = keyHex
+	s.mu.Unlock()
+}
+
+func (s *Session) IdentityKeyHex() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.identityKeyHex
 }
 
 // 记 invokeWithLayer 的层

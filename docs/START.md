@@ -22,7 +22,6 @@ git clone --depth 1 https://github.com/Monster-Box/Baigram.git
 git clone https://github.com/Monster-Box/Baigram.git
 ```
 
-
 ## 配置.env和安全防火墙
 
 > 通过aapanel 软件安装的Redis没有密码！如果针对多node的同步，请在开放防火墙之前手动设置密码并妥善保存！
@@ -32,7 +31,61 @@ git clone https://github.com/Monster-Box/Baigram.git
 .env的配置非常简单，每个都有对应的注释
 
 
-<!-- will be write -->
+---
+
+## 环境要求
+
+| 组件 | 要求 | 说明 |
+|---|---|---|
+| Go | 1.22+ | 构建用 |
+| MySQL | 8.0+ | 必须，`utf8mb4` |
+| Redis | 6+ | 必须，连接限流、验证码冷却 |
+| MinIO / S3 | 可选 | 不配则本地磁盘存媒体 |
+| ffmpeg | 可选 | 视频缩略图、GIF 转码，没有就自动降级 |
+| Node.js | 18+ | 只有构建管理端前端时需要 |
+
+---
+
+## 首次部署
+
+### 1. 建数据库
+
+服务启动时库要先建好
+
+
+### 2. 构建管理端前端
+
+```bash
+cd admin/vue
+npm install
+npm run build
+```
+
+### 3. GeoIP 国家/地区（可选）
+
+```ini
+GEOIP_DB=data/geoip/dbip-city-ipv4.mmdb,data/geoip/dbip-city-ipv6.mmdb
+```
+
+### 4. 启动
+
+Windows：
+
+```powershell
+go build -o baigram.exe .
+Start-Process -FilePath ".\baigram.exe" -WorkingDirectory "$PWD" `
+  -RedirectStandardOutput "baigram.out.log" `
+  -RedirectStandardError  "baigram.err.log"
+```
+
+Linux：
+
+```bash
+go build -o baigram .
+nohup ./baigram >> baigram.out.log 2>&1 &
+```
+
+
 
 
 

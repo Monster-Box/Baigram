@@ -17,7 +17,10 @@ func (s *Store) SaveAuthKey(ctx context.Context, authKeyIDHex string, key []byte
 	_, err := s.DB.ExecContext(ctx,
 		`INSERT INTO auth_keys (auth_key_id, auth_key, user_id, key_type, server_salt, expires_in, expires_at)
 		 VALUES (?,?,?,?,?,?,?)
-		 ON DUPLICATE KEY UPDATE user_id=VALUES(user_id), server_salt=VALUES(server_salt), expires_at=VALUES(expires_at)`,
+		 ON DUPLICATE KEY UPDATE
+			user_id = IF(VALUES(user_id)=0, user_id, VALUES(user_id)),
+			server_salt = VALUES(server_salt),
+			expires_at = VALUES(expires_at)`,
 		authKeyIDHex, key, userID, keyType, salt, expiresIn, expiresAt)
 	return err
 }
@@ -39,33 +42,101 @@ func (s *Store) LoadAuthKeyRecords(ctx context.Context) ([]AuthKeyRecord, error)
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT k.auth_key_id, k.auth_key, k.user_id, k.key_type, k.server_salt, k.expires_in, k.expires_at, k.created_at
 		FROM auth_keys k JOIN users u ON u.id = k.user_id
-		WHERE k.key_type = 1`)
+		WHERE k.key_type = 1
+		  AND EXISTS (
+			SELECT 1 FROM authorizations a
+			WHERE a.auth_key_id = k.auth_key_id AND a.user_id = k.user_id
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM revoked_auth_keys r WHERE r.auth_key_id = k.auth_key_id
+		  )`)
 	if err != nil {
 		return nil, err
 	}
 	return scanAuthKeyRecords(rows)
 }
 
-//加载tempauthkey
+// AuthKeyByIDActive 查未被撤销的 key, bindTempAuthKey 用
+func (s *Store) AuthKeyByIDActive(ctx context.Context, authKeyIDHex string) (AuthKeyRecord, bool, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT auth_key_id, auth_key, COALESCE(user_id,0), key_type, server_salt, expires_in, expires_at, created_at
+		FROM auth_keys k
+		WHERE k.auth_key_id = ?
+		  AND NOT EXISTS (SELECT 1 FROM revoked_auth_keys r WHERE r.auth_key_id = k.auth_key_id)`, authKeyIDHex)
+	if err != nil {
+		return AuthKeyRecord{}, false, err
+	}
+	recs, err := scanAuthKeyRecords(rows)
+	if err != nil {
+		return AuthKeyRecord{}, false, err
+	}
+	if len(recs) == 0 {
+		return AuthKeyRecord{}, false, nil
+	}
+	return recs[0], true, nil
+}
+
+// AuthKeyByID loads one key row regardless of login or revocation state.
+func (s *Store) AuthKeyByID(ctx context.Context, authKeyIDHex string) (AuthKeyRecord, bool, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT auth_key_id, auth_key, COALESCE(user_id,0), key_type, server_salt, expires_in, expires_at, created_at
+		FROM auth_keys WHERE auth_key_id = ?`, authKeyIDHex)
+	if err != nil {
+		return AuthKeyRecord{}, false, err
+	}
+	recs, err := scanAuthKeyRecords(rows)
+	if err != nil {
+		return AuthKeyRecord{}, false, err
+	}
+	if len(recs) == 0 {
+		return AuthKeyRecord{}, false, nil
+	}
+	return recs[0], true, nil
+}
+
+// 加载tempauthkey
 func (s *Store) LoadTempAuthKeyRecords(ctx context.Context, now int64) ([]AuthKeyRecord, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT auth_key_id, auth_key, COALESCE(user_id,0), key_type, server_salt, expires_in, expires_at, created_at
 		FROM auth_keys
-		WHERE key_type <> 1 AND (expires_at = 0 OR expires_at > ?)`, now)
+		WHERE key_type IN (2,3) AND (expires_at = 0 OR expires_at > ?)
+		  AND NOT EXISTS (SELECT 1 FROM revoked_auth_keys r WHERE r.auth_key_id = auth_keys.auth_key_id)`, now)
 	if err != nil {
 		return nil, err
 	}
 	return scanAuthKeyRecords(rows)
 }
 
-//删除过期tmpauthkey
+// 删除过期tmpauthkey
 func (s *Store) DeleteExpiredAuthKeys(ctx context.Context, now int64) (int64, error) {
 	res, err := s.DB.ExecContext(ctx,
-		`DELETE FROM auth_keys WHERE key_type <> 1 AND expires_at > 0 AND expires_at <= ?`, now)
+		`DELETE FROM auth_keys WHERE key_type IN (2,3) AND expires_at > 0 AND expires_at <= ?`, now)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// PruneStaleAuthArtifacts 启动时清垃圾: 永久化的temp key + 指向不存在perm的绑定
+func (s *Store) PruneStaleAuthArtifacts(ctx context.Context) (int64, error) {
+	var total int64
+	res, err := s.DB.ExecContext(ctx,
+		`DELETE FROM auth_keys WHERE key_type IN (2,3) AND expires_at = 0`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	total += n
+	res, err = s.DB.ExecContext(ctx,
+		`DELETE b FROM temp_key_bindings b
+		 LEFT JOIN auth_keys k ON k.auth_key_id = b.perm_auth_key_id
+		 WHERE k.auth_key_id IS NULL`)
+	if err != nil {
+		return total, err
+	}
+	n, _ = res.RowsAffected()
+	total += n
+	return total, nil
 }
 
 // LoadAuthKeys returns all persisted auth keys as hex-id -> key bytes.
@@ -143,6 +214,25 @@ func (s *Store) DeleteUserAuthKeys(ctx context.Context, userID int64) (int64, er
 	return affected, nil
 }
 
+// TempKeysForPerm lists temp keys still bound to a perm key.
+func (s *Store) TempKeysForPerm(ctx context.Context, permHex string) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT temp_auth_key_id FROM temp_key_bindings WHERE perm_auth_key_id=?`, permHex)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0, 4)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // LookupTempBinding resolves a temp key to its perm key from the durable table.
 func (s *Store) LookupTempBinding(ctx context.Context, tempHex string) (string, bool, error) {
 	var perm string
@@ -157,7 +247,7 @@ func (s *Store) LookupTempBinding(ctx context.Context, tempHex string) (string, 
 	return perm, true, nil
 }
 
-//removes perm key
+// removes perm key
 func (s *Store) DeleteAuthKeyTree(ctx context.Context, permHex string) ([]string, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -203,7 +293,7 @@ func (s *Store) DeleteAuthKeyTree(ctx context.Context, permHex string) ([]string
 	return temps, nil
 }
 
-//terminates every key of a user except the ones to keep
+// terminates every key of a user except the ones to keep
 func (s *Store) DeleteUserAuthKeysExcept(ctx context.Context, userID int64, keep []string) ([]string, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {

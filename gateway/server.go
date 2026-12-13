@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -163,7 +164,7 @@ func (s *Server) RegisterStoredAuthKey(k mtp.StoredAuthKey) (*mtp.Session, error
 // SessionManager exposes the shared session manager for rpc handlers.
 func (s *Server) SessionManager() *mtp.SessionManager { return s.sessions }
 
-//exposes the server metrics registry for extra collectors.
+// exposes the server metrics registry for extra collectors.
 func (s *Server) Metrics() *Metrics { return s.metrics }
 
 func (s *Server) HasUserConn(userID int64) bool {
@@ -171,6 +172,39 @@ func (s *Server) HasUserConn(userID int64) bool {
 		return false
 	}
 	return s.v1.hasUserConn(userID)
+}
+
+//close every live connection whose session uses
+func (s *Server) CloseConnsForKeyIDs(keys []string) int {
+	if len(keys) == 0 {
+		return 0
+	}
+	set := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		set[strings.ToLower(strings.TrimSpace(k))] = struct{}{}
+	}
+
+	s.mu.Lock()
+	conns := make([]*Conn, 0, len(s.conns))
+	for _, c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+
+	closed := 0
+	for _, c := range conns {
+		sess := s.binding.Session(c.ID())
+		if sess == nil || sess.AuthKey == nil {
+			continue
+		}
+		if _, ok := set[strings.ToLower(sess.AuthKey.AuthKeyIDHex())]; !ok {
+			continue
+		}
+		if err := c.Close(); err == nil {
+			closed++
+		}
+	}
+	return closed
 }
 
 func (s *Server) SetPresenceHooks(onConn, offConn func(userID int64)) {

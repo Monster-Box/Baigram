@@ -196,7 +196,9 @@ func registerSignInHandler(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		d.bindSessionUser(ctx, st, u)
+		if err := d.bindSessionUser(ctx, st, u); err != nil {
+			return nil, err
+		}
 		return d.authorizationFor(ctx, st, u), nil
 	}); err != nil {
 		d.log.Warn("rpc: register signIn", "err", err)
@@ -249,7 +251,9 @@ func registerSignUpHandler(d *Dispatcher) {
 				return nil, err
 			}
 		}
-		d.bindSessionUser(ctx, st, u)
+		if err := d.bindSessionUser(ctx, st, u); err != nil {
+			return nil, err
+		}
 		return d.authorizationFor(ctx, st, u), nil
 	}); err != nil {
 		d.log.Warn("rpc: register signUp", "err", err)
@@ -257,33 +261,78 @@ func registerSignUpHandler(d *Dispatcher) {
 }
 
 // bind the auth key on this session to the user and remember who logged in
-func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u *database.User) {
+func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u *database.User) error {
 	sess := rpcSession(ctx)
-	if sess == nil {
-		return
+	if sess == nil || sess.AuthKey == nil {
+		return authErr(500, "INTERNAL")
 	}
-	sess.SetUserID(u.ID)
 	if pack, code, ok := sessionLanguage(ctx); ok && code != "" {
 		if pack == "" {
 			pack = defaultLangPack
 		}
 		d.persistUserLanguage(u.ID, pack, code)
 	}
-	_ = st.MarkOnline(ctx, u.ID)
-	d.invalidatePresence(u.ID)
-	d.broadcastUserStatus(ctx, st, u.ID)
+
 	perm := sess
 	//fix: login rides the temp key, persist the perm key it was bound to
-	if sess.AuthKey == nil || sess.AuthKey.AuthKeyType != mtp.AuthKeyTypePerm {
+	if sess.AuthKey.AuthKeyType != mtp.AuthKeyTypePerm {
 		perm = d.permSessionFor(sess)
 	}
 	if perm == nil || perm.AuthKey == nil {
-		return
+		return authErr(500, "INTERNAL")
 	}
-	perm.SetUserID(u.ID)
+	permKeyHex := normalizeKeyHex(perm.AuthKey.AuthKeyIDHex())
+	perm.SetIdentityKeyHex(permKeyHex)
+	if sess != perm {
+		sess.SetIdentityKeyHex(permKeyHex)
+	}
 	//fix: salt must match the one used to encrypt this session
-	_ = st.SaveAuthKey(ctx, perm.AuthKey.AuthKeyIDHex(), perm.AuthKey.AuthKey,
-		u.ID, perm.AuthKey.AuthKeyType, perm.ServerSalt(), int(perm.AuthKey.ExpiresIn), perm.AuthKey.ExpiresAt)
+	if err := st.SaveAuthKey(ctx, permKeyHex, perm.AuthKey.AuthKey,
+		u.ID, perm.AuthKey.AuthKeyType, perm.ServerSalt(), int(perm.AuthKey.ExpiresIn), perm.AuthKey.ExpiresAt); err != nil {
+		d.log.Warn("rpc: save auth key", "err", err)
+		return authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
+
+	deviceModel, systemVersion, appVersion, apiID := sess.DeviceInfo()
+	hash, err := st.UpsertAuthorization(ctx, database.Authorization{
+		AuthKeyID:     permKeyHex,
+		UserID:        u.ID,
+		Layer:         int(perm.Layer()),
+		DeviceModel:   sanitizeAuthorizationText(deviceModel, 128),
+		Platform:      authorizationPlatform(apiID),
+		SystemVersion: sanitizeAuthorizationText(systemVersion, 64),
+		APID:          int(apiID),
+		AppVersion:    sanitizeAuthorizationText(appVersion, 64),
+		IP:            sess.LastIP(),
+		TTLDays:       d.defaultTTLDays,
+	})
+	if err != nil {
+		d.log.Error("rpc: write authorization", "user_id", u.ID, "err", err)
+		return authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
+	//fix: 登录缓存以库为准, 防止并发撤销后 putAuthz 把已删授权又写回内存
+	switch row, found, lerr := st.AuthorizationByKey(ctx, permKeyHex); {
+	case lerr != nil:
+		//回读失败不能吞, 用刚写入的 hash 兜底, 否则登录成功后业务 RPC 全 401
+		d.log.Warn("rpc: read authorization after login", "user_id", u.ID, "err", lerr)
+		d.putAuthz(permKeyHex, authzEntry{userID: u.ID, hash: hash})
+	case found && row.UserID == u.ID:
+		d.putAuthz(permKeyHex, authzEntry{userID: row.UserID, hash: row.Hash})
+	}
+	if err := st.MarkOnline(ctx, u.ID); err != nil {
+		d.log.Warn("rpc: mark online", "user_id", u.ID, "err", err)
+	}
+	d.invalidatePresence(u.ID)
+	d.broadcastUserStatus(ctx, st, u.ID)
+	d.log.Debug("rpc: login bound authorization", "user_id", u.ID, "auth_key_id", permKeyHex, "hash", hash,
+		"device", sanitizeAuthorizationText(deviceModel, 128), "platform", authorizationPlatform(apiID),
+		"app_version", sanitizeAuthorizationText(appVersion, 64), "api_id", apiID)
+
+	perm.SetUserID(u.ID)
+	if sess != perm {
+		sess.SetUserID(u.ID)
+	}
+	return nil
 }
 
 // tg.User for auth.authorization

@@ -6,6 +6,12 @@ export const account = ref(null)
 export const navigation = [
   { path: '/home', title: '首页', icon: 'House' },
   {
+    path: '/users',
+    title: '用户与设备',
+    icon: 'User',
+    permission: 'users',
+  },
+  {
     path: '/admins',
     title: '后台账号',
     icon: 'Setting',

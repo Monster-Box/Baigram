@@ -18,6 +18,7 @@ type permissionModule struct {
 }
 
 var permissionModules = []permissionModule{
+	{Key: "users", Label: "用户与设备"},//管理用户
 	{Key: "apps", Label: "应用凭据"},
 }
 

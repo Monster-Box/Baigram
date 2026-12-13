@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -65,6 +66,51 @@ type Dispatcher struct {
 	presenceCache     map[int64]presenceEntry
 	onlineSweepMu     sync.Mutex
 	onlineSweepCursor int64
+
+	//业务 rpc 的准入门：perm key hex -> 授权行
+	authzMu    sync.RWMutex
+	authz      map[string]authzEntry
+	authzReady atomic.Bool
+
+	lastTouchMu sync.Mutex
+	lastTouch   map[string]time.Time
+	touchEvery  time.Duration
+
+	authorizationListLimit int
+	defaultTTLDays         int
+	freshResetWindow       time.Duration
+
+	closeConns  func([]string) int
+	geoResolver GeoResolver
+
+	//fix: 撤销定时器统一管理, 退出时可取消
+	timerCtx    context.Context
+	timerCancel context.CancelFunc
+	timerWG     sync.WaitGroup
+}
+
+// afterFunc 受 Dispatcher 生命周期约束的延时任务
+func (d *Dispatcher) afterFunc(delay time.Duration, fn func()) {
+	d.timerWG.Add(1)
+	go func() {
+		defer d.timerWG.Done()
+		t := time.NewTimer(delay)
+		defer t.Stop()
+		select {
+		case <-d.timerCtx.Done():
+			return
+		case <-t.C:
+			fn()
+		}
+	}()
+}
+
+// Close 取消所有待执行的延时任务
+func (d *Dispatcher) Close() {
+	if d.timerCancel != nil {
+		d.timerCancel()
+	}
+	d.timerWG.Wait()
 }
 
 func NewDispatcher(log *slog.Logger) *Dispatcher {
@@ -72,21 +118,27 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		log = slog.Default()
 	}
 	d := &Dispatcher{
-		table:           layerx.NewTable(),
-		log:             log,
-		tempKeyBindings: make(map[string]tempKeyBinding),
-		rpcSlots:        make(chan struct{}, maxConcurrentRPCs),
-		photos:          newPhotoCache(),
-		userPhotos:      newUserPhotoCache(),
-		history:         newHistoryCache(),
-		dialogs:         newDialogsCache(),
-		pins:            newPinCache(),
-		contacts:        newContactsCache(),
-		privacy:         newPrivacyRulesCache(),
-		presenceCache:   make(map[int64]presenceEntry),
+		table:                  layerx.NewTable(),
+		log:                    log,
+		tempKeyBindings:        make(map[string]tempKeyBinding),
+		rpcSlots:               make(chan struct{}, maxConcurrentRPCs),
+		photos:                 newPhotoCache(),
+		userPhotos:             newUserPhotoCache(),
+		history:                newHistoryCache(),
+		dialogs:                newDialogsCache(),
+		pins:                   newPinCache(),
+		contacts:               newContactsCache(),
+		privacy:                newPrivacyRulesCache(),
+		presenceCache:          make(map[int64]presenceEntry),
+		authz:                  make(map[string]authzEntry),
+		lastTouch:              make(map[string]time.Time),
+		touchEvery:             time.Minute,
+		authorizationListLimit: 200,
 	}
+	d.timerCtx, d.timerCancel = context.WithCancel(context.Background())
 	registerAuthHandlers(d)
 	registerAuthSessionHandlers(d)
+	registerAuthorizationHandlers(d)
 	registerBindTempAuthKeyHandler(d)
 	registerProfileHandler(d)
 	registerFullUserHandler(d)
@@ -208,9 +260,12 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 	sym := taken.Mark().Sym()
 	d.log.Debug("rpc: request", "sym", layerx.SymName(sym), "layer", layer, "ctor", ctor)
 
-	if !isPreLogin(sym) && (sess == nil || sess.UserID() == 0) {
-		d.log.Debug("rpc: unauthorized", "sym", layerx.SymName(sym), "layer", layer)
-		return mtp.RPCResult(msgID, mtp.RPCError(401, "AUTH_KEY_UNREGISTERED")), nil
+	if !isPreLogin(sym) {
+		if sess == nil || sess.AuthKey == nil || !d.authorizedSession(sess) {
+			d.log.Debug("rpc: unauthorized", "sym", layerx.SymName(sym), "layer", layer)
+			return mtp.RPCResult(msgID, mtp.RPCError(401, "AUTH_KEY_UNREGISTERED")), nil
+		}
+		d.touchAuthorization(ctx, sess)
 	}
 
 	//capture layer from invokeWithLayer wrapper if present

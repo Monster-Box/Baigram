@@ -30,3 +30,6 @@ baigram.out.log
 #vue产物
 /admin/vue/node_modules
 /admin/vue/dist
+
+#geoip本地库
+/data/geoip

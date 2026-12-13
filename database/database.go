@@ -143,7 +143,38 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			temp_auth_key_id VARCHAR(32) PRIMARY KEY,
 			perm_auth_key_id VARCHAR(32) NOT NULL,
 			expires_at BIGINT NOT NULL DEFAULT 0,
-			KEY idx_expiry (expires_at)
+			KEY idx_expiry (expires_at),
+			KEY idx_perm (perm_auth_key_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS authorizations (
+			auth_key_id VARCHAR(32) NOT NULL,
+			user_id BIGINT NOT NULL,
+			hash BIGINT NOT NULL DEFAULT 0,
+			layer INT NOT NULL DEFAULT 0,
+			device_model VARCHAR(128) NOT NULL DEFAULT '',
+			platform VARCHAR(64) NOT NULL DEFAULT '',
+			system_version VARCHAR(64) NOT NULL DEFAULT '',
+			api_id INT NOT NULL DEFAULT 0,
+			app_version VARCHAR(64) NOT NULL DEFAULT '',
+			ip VARCHAR(64) NOT NULL DEFAULT '',
+			password_pending TINYINT(1) NOT NULL DEFAULT 0,
+			encrypted_requests_disabled TINYINT(1) NOT NULL DEFAULT 0,
+			call_requests_disabled TINYINT(1) NOT NULL DEFAULT 0,
+			unconfirmed TINYINT(1) NOT NULL DEFAULT 0,
+			ttl_days INT NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			active_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (auth_key_id),
+			UNIQUE KEY uk_user_hash (user_id, hash),
+			KEY idx_user_active (user_id, active_at),
+			KEY idx_ttl (ttl_days, active_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS revoked_auth_keys (
+			auth_key_id VARCHAR(32) NOT NULL,
+			user_id BIGINT NOT NULL DEFAULT 0,
+			revoked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (auth_key_id),
+			KEY idx_revoked (revoked_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS messages (
 			id BIGINT PRIMARY KEY AUTO_INCREMENT,
@@ -242,6 +273,17 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			created_at BIGINT NOT NULL DEFAULT 0,
 			UNIQUE KEY uk_admin_username (username)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS admin_audit_logs (
+			id BIGINT PRIMARY KEY AUTO_INCREMENT,
+			admin_id BIGINT NOT NULL DEFAULT 0,
+			admin_username VARCHAR(64) NOT NULL DEFAULT '',
+			action VARCHAR(64) NOT NULL,
+			target_user_id BIGINT NOT NULL DEFAULT 0,
+			detail TEXT,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			KEY idx_target (target_user_id, id),
+			KEY idx_action (action, id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS user_contacts (
 			owner_id BIGINT NOT NULL,
 			contact_id BIGINT NOT NULL,
@@ -299,6 +341,8 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE messages ADD COLUMN random_id BIGINT DEFAULT NULL`,
 		`ALTER TABLE messages ADD UNIQUE KEY uk_from_random (from_id, random_id)`,
 		`ALTER TABLE contact_avatars ADD KEY idx_photo (photo_id)`,
+		`ALTER TABLE authorizations ADD KEY idx_ttl (ttl_days, active_at)`,
+		`ALTER TABLE temp_key_bindings ADD KEY idx_perm (perm_auth_key_id)`,
 	}
 	for _, ddl := range columns {
 		if err := s.addColumn(ctx, ddl); err != nil {

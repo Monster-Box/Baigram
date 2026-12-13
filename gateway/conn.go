@@ -143,6 +143,9 @@ type Conn struct {
 	w     wire
 	codec mtp.TransportCodec
 
+	//标记本连接已收到过加密帧
+	encryptedFrame atomic.Bool
+
 	// proto is set once after transport detection, read by logs.
 	proto atomic.Value //string
 

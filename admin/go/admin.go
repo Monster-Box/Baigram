@@ -31,6 +31,11 @@ const (
 	maxLoginBody = 1 << 20
 )
 
+type AuthorizationRevoker interface {
+	AdminRevokeAuthorizationByHash(ctx context.Context, userID, hash int64) error
+	AdminRevokeAuthorizationsExcept(ctx context.Context, userID int64, keepKeyHex string) error
+}
+
 type Config struct {
 	Addr     string
 	Username string
@@ -39,12 +44,14 @@ type Config struct {
 	DB       *sql.DB
 	Store    Store
 	Data     *database.Store
+	Revoker  AuthorizationRevoker
 }
 
 type Server struct {
 	cfg       Config
 	store     Store
 	data      *database.Store
+	revoker   AuthorizationRevoker
 	dummyHash []byte
 	mux       *http.ServeMux
 	mu        sync.Mutex
@@ -52,6 +59,8 @@ type Server struct {
 	sessions  map[string]sessionEntry
 	tickets   map[string]ticketEntry
 	fails     map[string]failEntry
+	//command_id 幂等缓存
+	commands map[string]commandEntry
 }
 
 type sessionEntry struct {
@@ -68,6 +77,12 @@ type failEntry struct {
 	count        int
 	since        time.Time
 	blockedUntil time.Time
+}
+
+type commandEntry struct {
+	result      M
+	expires     time.Time
+	fingerprint string
 }
 
 type ctxKey int
@@ -96,12 +111,14 @@ func New(cfg Config) (*Server, error) {
 		cfg:       cfg,
 		store:     cfg.Store,
 		data:      cfg.Data,
+		revoker:   cfg.Revoker,
 		dummyHash: dummy,
 		mux:       http.NewServeMux(),
 		captchas:  make(map[string]captchaEntry),
 		sessions:  make(map[string]sessionEntry),
 		tickets:   make(map[string]ticketEntry),
 		fails:     make(map[string]failEntry),
+		commands:  make(map[string]commandEntry),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -134,6 +151,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/admin/api/v1/admins/", s.guard("admins", s.handleAdminByID))
 	s.mux.HandleFunc("/admin/api/v1/apps", s.guard("apps", s.handleApps))
 	s.mux.HandleFunc("/admin/api/v1/apps/", s.guard("apps", s.handleAppByID))
+	s.mux.HandleFunc("/admin/api/v1/users", s.guard("users", s.handleUsers))
+	s.mux.HandleFunc("/admin/api/v1/users/", s.guard("users", s.handleUserByID))
 	s.mux.HandleFunc("/admin/api/v1/permissions", s.guard("admins", s.handlePermissionModules))
 	s.mux.HandleFunc("/admin/api/", func(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusNotFound, "not found")
@@ -272,7 +291,7 @@ func (s *Server) handleTwoFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, ok := s.takeTicket(req.Ticket); !ok {//检查登录状态是否过期
-		respondErr(w, http.StatusUnauthorized, "登录已过期，请重新登录")//返回错误
+		respondErr(w, http.StatusUnauthorized, "登录已过期，请重新登录") //返回错误
 		return
 	}
 	s.clearFail(ip)

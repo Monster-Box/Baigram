@@ -64,6 +64,12 @@ export const appsApi = {
   remove: (id) => http.delete(`apps/${id}`),
 }
 
+export const usersApi = {
+  list: (params) => http.get('users', { params }),
+  detail: (id) => http.get(`users/${id}`),
+  revoke: (id, data) => http.post(`users/${id}/authorizations/revoke`, data),
+}
+
 export function apiError(e, fallback) {
   return e?.response?.data?.error || e?.message || fallback || '请求失败'
 }

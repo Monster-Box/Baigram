@@ -141,6 +141,7 @@ func (d *Dispatcher) ApplyTempBindings() {
 		}
 		if permSess.UserID() != 0 {
 			tmpSess.SetUserID(permSess.UserID())
+			tmpSess.SetIdentityKeyHex(permHex)
 		}
 	}
 }

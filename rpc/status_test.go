@@ -113,7 +113,7 @@ func TestUsersGetUsersVectorLayer(t *testing.T) {
 	d.SetStore(st)
 
 	alice := newTestUser(t, st, "A")
-	sess := testSession(alice.ID)
+	sess := authorizedTestSession(t, d, alice.ID)
 	out := callHandle(t, d, sess, layerx.SymUsersGetUsers, &tg.UsersGetUsersRequest{
 		ID: []tg.InputUserClass{&tg.InputUser{UserID: alice.ID, AccessHash: alice.AccessHash}},
 	})

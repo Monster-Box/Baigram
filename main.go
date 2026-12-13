@@ -19,6 +19,7 @@ import (
 	"github.com/Monster-Box/Baigram/admin/go"
 	"github.com/Monster-Box/Baigram/database"//数据库
 	"github.com/Monster-Box/Baigram/gateway"
+	"github.com/Monster-Box/Baigram/geoip"//查询ip地理位置
 	"github.com/Monster-Box/Baigram/media"
 	"github.com/Monster-Box/Baigram/mtp"
 	"github.com/Monster-Box/Baigram/rpc"
@@ -126,6 +127,15 @@ func main() {
 		}
 		return v
 	}
+	//验证常量
+	authListLimit := getInt("AUTH_LIST_LIMIT", 200)
+	authDefaultTTLDays := getInt("AUTH_DEFAULT_TTL_DAYS", 0)
+	authTouchEvery := time.Duration(getInt("AUTH_TOUCH_EVERY_SEC", 60)) * time.Second
+	authFreshResetWindow := time.Duration(getInt("AUTH_FRESH_RESET_WINDOW_HOURS", 24)) * time.Hour
+	authTTLSweep := time.Duration(getInt("AUTH_TTL_SWEEP_SEC", 3600)) * time.Second
+	authRevokedKeyGraceDays := getInt("AUTH_REVOKED_KEY_GRACE_DAYS", 0)
+	//ip地理位置
+	geoipDB := get("GEOIP_DB", "")
 
 	//fix: 日志级别，debug 才看得到连接/rpc 细节
 	level := slog.LevelInfo
@@ -217,6 +227,24 @@ func main() {
 
 	dispatcher := rpc.NewDispatcher(nil)
 	dispatcher.SetStore(store)
+	//新增auth相关
+	dispatcher.SetAuthorizationLimits(authListLimit, authDefaultTTLDays, authTouchEvery, authFreshResetWindow)
+	var geoDB *geoip.Multi
+	if geoipDB != "" {
+		paths := make([]string, 0, 2)
+		for _, p := range strings.Split(geoipDB, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				paths = append(paths, p)
+			}
+		}
+		if resolver, err := geoip.OpenAll(paths); err == nil {
+			geoDB = resolver
+			dispatcher.SetGeoResolver(resolver)
+			slog.Info("geoip: mmdb loaded", "paths", paths)
+		} else {
+			slog.Warn("geoip: open mmdb", "err", err)
+		}
+	}
 	dispatcher.SetMedia(ms)
 	if thumbnailer, err := media.NewFFmpegThumbnailerFromPATH(2); err == nil {
 		dispatcher.SetThumbnailer(thumbnailer)
@@ -242,33 +270,33 @@ func main() {
 	go watchLangPacks(get("LANGPACK_DIR", "data/langs"))
 	rpc.SetTranslateKey(get("TRANSLATE_API_KEY", ""))
 	rpc.SetTranslateEnabled(get("TRANSLATE_ENABLED", "true") != "false")
-	rpc.SetMapboxToken(mapboxToken)//注入mapbox public token
-	rpc.SetUploadQuotaBytes(int64(getInt("UPLOAD_QUOTA_BYTES", 0)))//上传限流
+	rpc.SetMapboxToken(mapboxToken)                                 //注入mapbox public token
+	rpc.SetUploadQuotaBytes(int64(getInt("UPLOAD_QUOTA_BYTES", 0))) //上传限流
 	rpc.SetUploadInflightLimits(
 		int64(getInt("UPLOAD_INFLIGHT_MAX_BYTES", 2<<30)),
 		getInt("UPLOAD_INFLIGHT_MAX_PARTS", 8192),
-		getInt("UPLOAD_INFLIGHT_MAX_FILES", 16),//预设数值
+		getInt("UPLOAD_INFLIGHT_MAX_FILES", 16), //预设数值
 	)
 	rpc.SetFileReferenceSecret([]byte(get("MEDIA_REF_SECRET", "")))
-	rpc.InitAnonAppConfig()//从生成的Go代码构建anon appconfig
+	rpc.InitAnonAppConfig() //从生成的Go代码构建anon appconfig
 	tcpNum, _ := strconv.Atoi(tcpPort)
 	rpc.SetConfigOverride(host, tcpNum, testMode == "true" || testMode == "1")
 	rpc.SetMePrefix(mePrefix)
 	cfg := gateway.Config{
-		TCPAddr: net.JoinHostPort(host, tcpPort),
-		WSSAddr: net.JoinHostPort(host, wssPort),
-		MetricsAddr: get("METRICS_ADDR", ""),
-		WSOrigins: splitCSV(get("WS_ORIGINS", "")),
-		WSAllowAllOrigins: get("WS_ALLOW_ALL_ORIGINS", "false") == "true" || get("WS_ALLOW_ALL_ORIGINS", "false") == "1",
-		TrustProxy: get("TRUST_PROXY", "false") == "true" || get("TRUST_PROXY", "false") == "1",
-		TLSCertFile: get("TLS_CERT_FILE", ""),
-		TLSKeyFile: get("TLS_KEY_FILE", ""),
-		RPC:     dispatcher,
-		Redis:            store.Redis,
-		RedisLimitPrefix: get("LIMIT_KEY_PREFIX", "baigram:limit"),
-		MaxConnsPerIP:    getInt("MAX_CONNS_PER_IP", 16),
-		MaxTotalConns:    getInt("MAX_TOTAL_CONNS", 16384),
-		MaxConcurrentHandshakes: getInt("MAX_CONCURRENT_HANDSHAKES", 64),//max concu 限流
+		TCPAddr:                 net.JoinHostPort(host, tcpPort),
+		WSSAddr:                 net.JoinHostPort(host, wssPort),
+		MetricsAddr:             get("METRICS_ADDR", ""),
+		WSOrigins:               splitCSV(get("WS_ORIGINS", "")),
+		WSAllowAllOrigins:       get("WS_ALLOW_ALL_ORIGINS", "false") == "true" || get("WS_ALLOW_ALL_ORIGINS", "false") == "1",
+		TrustProxy:              get("TRUST_PROXY", "false") == "true" || get("TRUST_PROXY", "false") == "1",
+		TLSCertFile:             get("TLS_CERT_FILE", ""),
+		TLSKeyFile:              get("TLS_KEY_FILE", ""),
+		RPC:                     dispatcher,
+		Redis:                   store.Redis,
+		RedisLimitPrefix:        get("LIMIT_KEY_PREFIX", "baigram:limit"),
+		MaxConnsPerIP:           getInt("MAX_CONNS_PER_IP", 16),
+		MaxTotalConns:           getInt("MAX_TOTAL_CONNS", 16384),
+		MaxConcurrentHandshakes: getInt("MAX_CONCURRENT_HANDSHAKES", 64), //max concu 限流
 	}
 
 	s := gateway.New(cfg, kr)
@@ -276,17 +304,49 @@ func main() {
 	dispatcher.SetSessions(s.SessionManager())
 	dispatcher.SetPusher(s.PushToUser)
 	dispatcher.SetLiveConn(s.HasUserConn)
+	dispatcher.SetConnCloser(s.CloseConnsForKeyIDs)
 	s.SetPresenceHooks(dispatcher.UserConnected, dispatcher.UserDisconnected)
 	s.SessionManager().SetPersister(func(k *mtp.AuthKeyInfo) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
+		//temp key 必须有绝对过期时间, 否则会变成永久行
+		expiresAt := k.ExpiresAt
+		if k.AuthKeyType != mtp.AuthKeyTypePerm && expiresAt <= 0 {
+			expiresAt = time.Now().Add(24 * time.Hour).Unix()
+		}
 		if err := store.SaveAuthKey(ctx, k.AuthKeyIDHex(), k.AuthKey, 0,
-			k.AuthKeyType, k.ServerSalt, int(k.ExpiresIn), k.ExpiresAt); err != nil {
+			k.AuthKeyType, k.ServerSalt, int(k.ExpiresIn), expiresAt); err != nil {
 			slog.Warn("persist temp auth key", "id", k.AuthKeyIDHex(), "err", err)
 			return err
 		}
 		return nil
 	})
+
+	//回填可能扫全表
+	backfillCtx, cancelBackfill := context.WithTimeout(context.Background(), 2*time.Minute)
+	backfilled, backfillErr := store.BackfillAuthorizations(backfillCtx)
+	cancelBackfill()
+	if backfillErr != nil {
+		slog.Error("auth: backfill authorizations", "err", backfillErr)
+		os.Exit(1)
+	}
+	slog.Info("auth: authorizations backfilled", "inserted", backfilled)
+
+	authCtx, cancelAuth := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := dispatcher.LoadAuthorizations(authCtx); err != nil {
+		cancelAuth()
+		slog.Error("auth: load authorizations", "err", err)
+		os.Exit(1)
+	}
+	cancelAuth()
+
+	pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 10*time.Second)
+	if pruned, err := store.PruneStaleAuthArtifacts(pruneCtx); err != nil {
+		slog.Warn("auth: prune stale keys", "err", err)
+	} else if pruned > 0 {
+		slog.Info("auth: pruned stale keys", "count", pruned)
+	}
+	cancelPrune()
 
 	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 10*time.Second)
 	records, loadErr := store.LoadAuthKeyRecords(loadCtx)
@@ -296,8 +356,10 @@ func main() {
 		slog.Warn("load temp auth keys", "err", tempErr)
 	}
 	if loadErr != nil {
-		slog.Warn("load auth keys", "err", loadErr)
-	} else {
+		slog.Error("load auth keys", "err", loadErr)
+		os.Exit(1)
+	}
+	{
 		loaded := 0
 		for _, r := range append(records, tempRecords...) {
 			_, err := s.RegisterStoredAuthKey(mtp.StoredAuthKey{
@@ -340,7 +402,8 @@ func main() {
 				Password: adminPass,
 				WebDir:   get("ADMIN_WEB_DIR", "admin/vue/dist"),
 				DB:       store.DB,
-				Data:     store,//data是store层
+				Data:     store, //data是store层
+				Revoker:  dispatcher,
 			})
 			if err != nil {
 				slog.Error("admin server", "err", err)
@@ -436,6 +499,49 @@ func main() {
 		}
 	}()
 
+	if authTTLSweep > 0 {
+		go func() {
+			t := time.NewTicker(authTTLSweep)
+			defer t.Stop()
+			for {
+				select {
+				case <-janitorCtx.Done():
+					return
+				case <-t.C:
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					if n, err := dispatcher.SweepAuthorizations(ctx); err != nil {
+						slog.Warn("auth: sweep authorizations", "err", err)
+					} else if n > 0 {
+						slog.Info("auth: expired authorizations", "count", n)
+					}
+					cancel()
+				}
+			}
+		}()
+	}
+
+	//撤销key宽限清理独立于ttl开关
+	if authRevokedKeyGraceDays > 0 {
+		go func() {
+			t := time.NewTicker(time.Hour)
+			defer t.Stop()
+			for {
+				select {
+				case <-janitorCtx.Done():
+					return
+				case <-t.C:
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					if n, err := store.DeleteRevokedAuthKeys(ctx, authRevokedKeyGraceDays); err != nil {
+						slog.Warn("auth: delete revoked keys", "err", err)
+					} else if n > 0 {
+						slog.Info("auth: deleted revoked keys", "count", n)
+					}
+					cancel()
+				}
+			}
+		}()
+	}
+
 	stop := make(chan os.Signal, 1) //关闭信号
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
@@ -443,6 +549,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) //timeout
 	defer cancel()
 	scheduledCancel()
+	dispatcher.Close()
 	if adminHTTP != nil {
 		if err := adminHTTP.Shutdown(ctx); err != nil {
 			slog.Warn("admin shutdown", "err", err)
@@ -450,5 +557,10 @@ func main() {
 	}
 	if err := s.Shutdown(ctx); err != nil {
 		slog.Error("bye", "err", err)//关闭打印日志
+	}
+	if geoDB != nil {
+		if err := geoDB.Close(); err != nil {
+			slog.Warn("geoip close", "err", err)
+		}
 	}
 }

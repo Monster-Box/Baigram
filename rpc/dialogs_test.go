@@ -64,16 +64,16 @@ func TestGetPeerDialogsSelf(t *testing.T) {
 func TestEmptyDialogsStartupRPCs(t *testing.T) {
 	st, err := database.Open(database.Config{
 		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram",
-		RedisHost:     "127.0.0.1", RedisPort: 6380,
+		MySQLDatabase: "baigram_test",
+		RedisHost:     "127.0.0.1", RedisPort: 6380, RedisDB: 9,
 	})
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { _ = st.Close() })
 	ctx := context.Background()
 
-	u, err := st.CreateUser(ctx, fmt.Sprintf("+86135%08d", time.Now().UnixNano()%100000000), "Empty", "Dialogs")
+	u, err := st.CreateUser(ctx, fmt.Sprintf("+86135%08d", randomPhoneSuffix(t)), "Empty", "Dialogs")
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}

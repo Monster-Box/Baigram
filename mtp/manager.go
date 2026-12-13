@@ -106,6 +106,9 @@ func (m *SessionManager) RegisterStored(k StoredAuthKey) (*Session, error) {
 	info.ExpiresAt = k.ExpiresAt
 	sess := NewSession(info)
 	sess.SetUserID(k.UserID)
+	if k.KeyType == AuthKeyTypePerm {
+		sess.SetIdentityKeyHex(k.AuthKeyIDHex)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

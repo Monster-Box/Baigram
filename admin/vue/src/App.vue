@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { House, Moon, Setting, Sunny } from '@element-plus/icons-vue'
+import { House, Key, Moon, Setting, Sunny, User } from '@element-plus/icons-vue'
 import { authApi, clearToken } from './api'
 import { account, can, navigation } from './permissions'
 import { isDark, toggleTheme } from './theme'
@@ -10,7 +10,7 @@ import { isDark, toggleTheme } from './theme'
 const route = useRoute()
 const router = useRouter()
 const isLogin = computed(() => route.path === '/login')
-const icons = { House, Setting }
+const icons = { House, Key, Setting, User }
 const menus = computed(() =>
   navigation.filter((item) => !item.permission || can(item.permission)),
 )
@@ -76,6 +76,11 @@ body {
 .app-container {
   padding: 20px;
 }
+@media (max-width: 768px) {
+  .app-container {
+    padding: 10px;
+  }
+}
 .mr10 {
   margin-right: 10px;
 }
@@ -118,6 +123,15 @@ body {
 .menu :deep(.el-menu-item:hover) {
   background: rgba(255, 255, 255, 0.05);
 }
+.aside-footer {
+  padding: 12px 16px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #7d8794;
+}
+.aside-footer a {
+  color: #9aa6b5;
+}
 .header {
   display: flex;
   align-items: center;
@@ -143,5 +157,24 @@ body {
 .main {
   padding: 0;
   background: var(--el-bg-color-page);
+}
+
+@media (max-width: 768px) {
+  .aside {
+    width: 64px !important;
+  }
+  .menu :deep(.el-menu-item) {
+    padding: 0 10px;
+    justify-content: center;
+  }
+  .menu :deep(.el-menu-item span) {
+    display: none;
+  }
+  .aside-footer {
+    display: none;
+  }
+  .header-title {
+    font-size: 15px;
+  }
 }
 </style>

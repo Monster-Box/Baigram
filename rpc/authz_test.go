@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"testing"
 
@@ -10,8 +11,31 @@ import (
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/tg"
 
+	"github.com/Monster-Box/Baigram/database"
 	"github.com/Monster-Box/Baigram/mtp"
 )
+
+func authorizedTestSession(t *testing.T, d *Dispatcher, userID int64) *mtp.Session {
+	t.Helper()
+	key := make([]byte, 256)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("rand key: %v", err)
+	}
+	id, keyHex := mtp.AuthKeyIDFromKey(key)
+	if keyHex == "" {
+		t.Fatal("derive auth key id")
+	}
+	info := mtp.NewAuthKeyInfoWithSalt(id, key, mtp.AuthKeyTypePerm, 1)
+	if info == nil {
+		t.Fatal("auth key info")
+	}
+	sess := mtp.NewSession(info)
+	sess.SetUserID(userID)
+	sess.SetIdentityKeyHex(keyHex)
+	d.putAuthz(keyHex, authzEntry{userID: userID, hash: database.AuthorizationHash(keyHex)})
+	d.authzReady.Store(true)
+	return sess
+}
 
 func callHandle(t *testing.T, d *Dispatcher, sess *mtp.Session, sym layerx.Sym, req bin.Object) []byte {
 	t.Helper()
@@ -37,11 +61,25 @@ func rpcErrorCode(out []byte) int32 {
 	return int32(binary.LittleEndian.Uint32(out[16:20]))
 }
 
+func rpcErrorMessage(out []byte) string {
+	if len(out) < 21 || binary.LittleEndian.Uint32(out[12:16]) != mt.RPCErrorTypeID {
+		return ""
+	}
+	n := int(out[20])
+	if n == 254 || len(out) < 21+n {
+		return ""
+	}
+	return string(out[21 : 21+n])
+}
+
 func TestHandleRejectsUnauthenticatedBusinessRPC(t *testing.T) {
 	d := NewDispatcher(nil)
 	out := callHandle(t, d, &mtp.Session{}, layerx.SymUpdatesGetState, &tg.UpdatesGetStateRequest{})
 	if got := rpcErrorCode(out); got != 401 {
 		t.Fatalf("unauthenticated updates.getState code = %d, want 401", got)
+	}
+	if msg := rpcErrorMessage(out); msg != "AUTH_KEY_UNREGISTERED" {
+		t.Fatalf("unauthenticated updates.getState message = %q, want AUTH_KEY_UNREGISTERED", msg)
 	}
 }
 
@@ -55,8 +93,7 @@ func TestHandleAllowsPreLoginRPC(t *testing.T) {
 
 func TestHandleAllowsAuthenticatedBusinessRPC(t *testing.T) {
 	d := NewDispatcher(nil)
-	sess := &mtp.Session{}
-	sess.SetUserID(42)
+	sess := authorizedTestSession(t, d, 42)
 	out := callHandle(t, d, sess, layerx.SymUpdatesGetState, &tg.UpdatesGetStateRequest{})
 	if rpcErrorCode(out) == 401 {
 		t.Fatal("authenticated updates.getState was rejected")
@@ -79,8 +116,7 @@ func TestHandlerDeniesCrossUserAccess(t *testing.T) {
 		t.Fatalf("register handler: %v", err)
 	}
 
-	sess := &mtp.Session{}
-	sess.SetUserID(1)
+	sess := authorizedTestSession(t, d, 1)
 	var b bin.Buffer
 	if err := (&tg.MessagesGetPinnedDialogsRequest{FolderID: 0}).Encode(&b); err != nil {
 		t.Fatalf("encode: %v", err)
@@ -91,5 +127,8 @@ func TestHandlerDeniesCrossUserAccess(t *testing.T) {
 	}
 	if got := rpcErrorCode(out); got != 400 {
 		t.Fatalf("cross-user access code = %d, want 400", got)
+	}
+	if msg := rpcErrorMessage(out); msg != "PEER_ID_INVALID" {
+		t.Fatalf("cross-user access message = %q, want PEER_ID_INVALID", msg)
 	}
 }

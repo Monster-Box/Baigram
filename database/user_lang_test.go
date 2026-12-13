@@ -11,12 +11,12 @@ func TestUserLanguageRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(Config{
 		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram", RedisHost: "127.0.0.1", RedisPort: 6380,
+		MySQLDatabase: "baigram_test", RedisHost: "127.0.0.1", RedisPort: 6380, RedisDB: 9,
 	})
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { _ = st.Close() })
 
 	phone := fmt.Sprintf("+86135%08d", time.Now().UnixNano()%100000000)
 	u, err := st.CreateUser(ctx, phone, "Lang", "")

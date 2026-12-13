@@ -2,6 +2,8 @@ package rpc
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -18,12 +20,22 @@ import (
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
+// randomPhoneSuffix 测试手机号后缀, 避免并发撞号
+func randomPhoneSuffix(t *testing.T) int64 {
+	t.Helper()
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	return int64(binary.LittleEndian.Uint32(b[:]) % 100000000)
+}
+
 func openTestStore(t *testing.T) *database.Store {
 	t.Helper()
 	st, err := database.Open(database.Config{
 		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram",
-		RedisHost:     "127.0.0.1", RedisPort: 6380,
+		MySQLDatabase: "baigram_test",
+		RedisHost:     "127.0.0.1", RedisPort: 6380, RedisDB: 9,
 	})
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
@@ -35,7 +47,7 @@ func openTestStore(t *testing.T) *database.Store {
 func newTestUser(t *testing.T, st *database.Store, tag string) *database.User {
 	t.Helper()
 	ctx := context.Background()
-	phone := fmt.Sprintf("+86188%08d", time.Now().UnixNano()%100000000)
+	phone := fmt.Sprintf("+86188%08d", randomPhoneSuffix(t))
 	u, err := st.CreateUser(ctx, phone, "Pin"+tag, "")
 	if err != nil {
 		t.Fatalf("create user %s: %v", tag, err)
@@ -53,6 +65,9 @@ func newTestUser(t *testing.T, st *database.Store, tag string) *database.User {
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_updates WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM dialog_read WHERE owner_id=? OR peer_id=?`, u.ID, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM message_hidden WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM revoked_auth_keys WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM authorizations WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM auth_keys WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM users WHERE id=?`, u.ID)
 	})
 	return u

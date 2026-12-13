@@ -202,9 +202,12 @@ func (d *v1Dispatch) httpEncrypted(body []byte) ([]byte, error) {
 	}
 
 	budget := int64(maxDecompressedBytesPerFrame)
-	ctor, declaredLayer, payload, err := mtp.UnwrapWithBudgetLayer(env.Body, &budget)
+	ctor, declaredLayer, payload, initInfo, haveInit, err := mtp.UnwrapWithBudgetLayerInit(env.Body, &budget)
 	if err != nil {
 		return nil, err
+	}
+	if haveInit && sess != nil {
+		sess.SetDeviceInfo(initInfo)
 	}
 	if declaredLayer > 0 && sess != nil {
 		sess.SetLayer(declaredLayer)

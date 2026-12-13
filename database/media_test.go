@@ -14,7 +14,7 @@ func openMediaTestStore(t *testing.T) *Store {
 	t.Helper()
 	st, err := Open(Config{
 		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram", RedisHost: "127.0.0.1", RedisPort: 6380,
+		MySQLDatabase: "baigram_test", RedisHost: "127.0.0.1", RedisPort: 6380, RedisDB: 9,
 	})
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)

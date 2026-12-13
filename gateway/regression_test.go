@@ -299,7 +299,7 @@ func TestHandshakeFloodLimit(t *testing.T) {
 	}
 }
 
-// TestPlaintextAfterHandshakeRejected rejects plaintext once a session owns the conn.
+// TestPlaintextAfterHandshakeRejected rejects plaintext once an encrypted frame owns the conn.
 func TestPlaintextAfterHandshakeRejected(t *testing.T) {
 	kr, err := mtp.GenKeyring()
 	if err != nil {
@@ -317,7 +317,12 @@ func TestPlaintextAfterHandshakeRejected(t *testing.T) {
 	binding.Bind(7, sess)
 
 	body := encodeTL(t, &mt.ReqPqMultiRequest{Nonce: bin.Int128{3}})
-	if err := d.OnUnencrypted(c, 1, body); !errors.Is(err, errPlaintextAfterSession) {
+	//加密帧之前允许再次握手 tdesktop登录时会二次req_pq
+	if err := d.OnUnencrypted(c, 1, body); err != nil {
+		t.Fatalf("plaintext before encrypted frame: %v", err)
+	}
+	c.encryptedFrame.Store(true)
+	if err := d.OnUnencrypted(c, 2, body); !errors.Is(err, errPlaintextAfterSession) {
 		t.Fatalf("err = %v, want errPlaintextAfterSession", err)
 	}
 }

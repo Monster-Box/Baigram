@@ -32,13 +32,14 @@ func registerBindTempAuthKeyHandler(d *Dispatcher) {
 		if sess == nil {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
-		if !d.verifyTempAuthKeyBinding(req.PermAuthKeyID, req.Nonce, req.ExpiresAt, req.EncryptedMessage, sess) {
+		if !d.verifyTempAuthKeyBinding(ctx, req.PermAuthKeyID, req.Nonce, req.ExpiresAt, req.EncryptedMessage, sess) {
 			return nil, authErr(400, "ENCRYPTED_MESSAGE_INVALID")
 		}
 
 		tmpHex := hex.EncodeToString(sess.AuthKeyIDBytes())
 		permHex := hex.EncodeToString(authKeyIDBytes(req.PermAuthKeyID))
 		d.bindTempKey(ctx, tmpHex, permHex, int64(req.ExpiresAt))
+		sess.SetIdentityKeyHex(permHex)
 
 		//fix: the temp session inherits the login from its perm key
 		if perm := d.permSessionFor(sess); perm != nil && perm.UserID() != 0 {
@@ -55,20 +56,21 @@ func registerBindTempAuthKeyHandler(d *Dispatcher) {
 
 // verifyTempAuthKeyBinding decrypts the binding message with the permanent key
 // and checks the inner bind_auth_key_inner against the request and the session.
-func (d *Dispatcher) verifyTempAuthKeyBinding(permID, nonce int64, expiresAt int, encrypted []byte, sess *mtp.Session) bool {
-	if permID == 0 || len(encrypted) < 24 || d.sessions == nil {
+// fix: perm key comes from store when no live session exists (revoked devices still bind)
+func (d *Dispatcher) verifyTempAuthKeyBinding(ctx context.Context, permID, nonce int64, expiresAt int, encrypted []byte, sess *mtp.Session) bool {
+	if permID == 0 || len(encrypted) < 24 {
 		return false
 	}
 	permBytes := authKeyIDBytes(permID)
 	if !bytes.Equal(encrypted[:8], permBytes) {
 		return false
 	}
-	permSess, err := d.sessions.GetSessionByAuthKeyID(permBytes)
-	if err != nil {
+	permKey, ok := d.permAuthKeyBytes(ctx, permBytes)
+	if !ok {
 		return false
 	}
 
-	inner, err := mtp.OpenBind(permSess.AuthKey.AuthKey, encrypted)
+	inner, err := mtp.OpenBind(permKey, encrypted)
 	if err != nil {
 		return false
 	}
@@ -95,6 +97,24 @@ func (d *Dispatcher) verifyTempAuthKeyBinding(permID, nonce int64, expiresAt int
 	}
 	// temp_session_id + expires_at are informational; nonce/temp/perm must match
 	return innerNonce == nonce && innerTemp == sess.AuthKeyID() && innerPerm == permID
+}
+
+// permAuthKeyBytes 取永久key: 先内存会话再回查存储, 登录态无关
+func (d *Dispatcher) permAuthKeyBytes(ctx context.Context, idBytes []byte) ([]byte, bool) {
+	if d.sessions != nil {
+		if ps, err := d.sessions.GetSessionByAuthKeyID(idBytes); err == nil && ps.AuthKey != nil &&
+			ps.AuthKey.AuthKeyType == mtp.AuthKeyTypePerm {
+			return ps.AuthKey.AuthKey, true
+		}
+	}
+	if d.store == nil {
+		return nil, false
+	}
+	rec, found, err := d.store.AuthKeyByIDActive(ctx, hex.EncodeToString(idBytes))
+	if err != nil || !found || rec.KeyType != 1 || rec.ExpiresAt != 0 {
+		return nil, false
+	}
+	return rec.AuthKey, true
 }
 
 // firstContainerBody returns the body of the first message in a msg_container.

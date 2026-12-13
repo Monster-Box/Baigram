@@ -203,12 +203,21 @@ func TestAuthResetAuthorizations(t *testing.T) {
 	time.Sleep(time.Millisecond)
 	bob := newTestUser(t, st, "ResetB")
 	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM revoked_auth_keys WHERE user_id IN (?,?)`, alice.ID, bob.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM auth_keys WHERE user_id IN (?,?)`, alice.ID, bob.ID)
 	})
 
-	aliceSess, _ := testAuthSession(t, st, mgr, alice.ID, 8)
-	testAuthSession(t, st, mgr, alice.ID, 9)
+	aliceSess, aliceHex := testAuthSession(t, st, mgr, alice.ID, 8)
+	otherSess, otherHex := testAuthSession(t, st, mgr, alice.ID, 9)
 	bobSess, bobHex := testAuthSession(t, st, mgr, bob.ID, 10)
+	for _, row := range []struct {
+		key string
+		uid int64
+	}{{aliceHex, alice.ID}, {otherHex, alice.ID}, {bobHex, bob.ID}} {
+		if _, err := st.UpsertAuthorization(ctx, database.Authorization{AuthKeyID: row.key, UserID: row.uid}); err != nil {
+			t.Fatalf("upsert authorization %s: %v", row.key, err)
+		}
+	}
 
 	out, err := callRPCAsErr(t, d, aliceSess, &tg.AuthResetAuthorizationsRequest{})
 	if err != nil {
@@ -217,30 +226,34 @@ func TestAuthResetAuthorizations(t *testing.T) {
 	if _, ok := out.(*tg.BoolTrue); !ok {
 		t.Fatalf("reset returned %T", out)
 	}
+	aliceAuths, err := st.ListAuthorizations(ctx, alice.ID, 10)
+	if err != nil {
+		t.Fatalf("list alice authorizations: %v", err)
+	}
+	if len(aliceAuths) != 1 || aliceAuths[0].AuthKeyID != aliceHex {
+		t.Fatalf("reset must keep only the calling authorization: %#v", aliceAuths)
+	}
 	var aliceKeys int
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_keys WHERE user_id=?`, alice.ID).Scan(&aliceKeys); err != nil {
 		t.Fatalf("count alice keys: %v", err)
 	}
-	if aliceKeys != 1 {
-		t.Fatalf("reset must keep only the calling key, got %d", aliceKeys)
+	if aliceKeys != 2 {
+		t.Fatalf("reset must keep protocol keys for reconnect, got %d", aliceKeys)
 	}
-	var bobKeys int
-	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_keys WHERE auth_key_id=?`, bobHex).Scan(&bobKeys); err != nil {
-		t.Fatalf("count bob keys: %v", err)
+	if _, found, err := st.AuthorizationByKey(ctx, bobHex); err != nil || !found {
+		t.Fatalf("reset must not touch other users: found=%v err=%v", found, err)
 	}
-	if bobKeys != 1 {
-		t.Fatal("reset must not touch other users")
-	}
-	if !mgr.HasAuthKey(bobSess.AuthKeyIDBytes()) {
+	if !mgr.HasAuthKey(bobSess.AuthKeyIDBytes()) || bobSess.UserID() != bob.ID {
 		t.Fatal("bob session must survive")
 	}
-	if !mgr.HasAuthKey(aliceSess.AuthKeyIDBytes()) {
+	if !mgr.HasAuthKey(aliceSess.AuthKeyIDBytes()) || aliceSess.UserID() != alice.ID {
 		t.Fatal("calling session must survive reset")
 	}
-	for _, s := range mgr.AllSessions() {
-		if s.UserID() == alice.ID && !bytes.Equal(s.AuthKeyIDBytes(), aliceSess.AuthKeyIDBytes()) {
-			t.Fatal("other alice session survived reset")
-		}
+	if !mgr.HasAuthKey(otherSess.AuthKeyIDBytes()) {
+		t.Fatal("revoked session must stay until delayed cleanup so reconnect gets 401")
+	}
+	if otherSess.UserID() != 0 {
+		t.Fatal("revoked session must lose its user binding")
 	}
 }
 

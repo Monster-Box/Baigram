@@ -445,6 +445,17 @@ func (d DeviceInfo) ClientAppName() string {
 	}
 }
 
+//app ids
+func IsOfficialAppID(apiID int32) bool {
+	switch apiID {
+	case 4, 5, 6, 24, 1026, 1083, 2458, 2521, 21724,
+		8, 2496, 1025907, 10840:
+		return true
+	default:
+		return false
+	}
+}
+
 // 从 initConnection 取设备信息
 // 客户端不会裸发 外面通常套 invokeWithLayer
 // 有时还有 invokeAfterMsg 先剥掉
@@ -627,18 +638,30 @@ func UnwrapWithBudget(body []byte, budget *int64) (uint32, []byte, error) {
 
 //also reports the declared invokeWithLayer layer
 func UnwrapWithBudgetLayer(body []byte, budget *int64) (uint32, int32, []byte, error) {
+	ctor, layer, rest, _, _, err := unwrapBody(body, budget, false)
+	return ctor, layer, rest, err
+}
+
+//gzip 只解一次
+func UnwrapWithBudgetLayerInit(body []byte, budget *int64) (uint32, int32, []byte, DeviceInfo, bool, error) {
+	return unwrapBody(body, budget, true)
+}
+
+func unwrapBody(body []byte, budget *int64, wantInit bool) (uint32, int32, []byte, DeviceInfo, bool, error) {
 	if budget == nil {
 		local := int64(maxGzipExpandedTotal)
 		budget = &local
 	}
 	declared := int32(0)
+	var info DeviceInfo
+	haveInfo := false
 	const maxWrapperDepth = 8
 	for depth := 0; ; depth++ {
 		if depth >= maxWrapperDepth {
-			return 0, 0, nil, fmt.Errorf("wrapper nesting too deep (>%d)", maxWrapperDepth)
+			return 0, 0, nil, DeviceInfo{}, false, fmt.Errorf("wrapper nesting too deep (>%d)", maxWrapperDepth)
 		}
 		if len(body) < 4 {
-			return 0, 0, nil, ErrShortBuffer
+			return 0, 0, nil, DeviceInfo{}, false, ErrShortBuffer
 		}
 		ctor := binary.LittleEndian.Uint32(body)
 
@@ -649,29 +672,34 @@ func UnwrapWithBudgetLayer(body []byte, budget *int64) (uint32, int32, []byte, e
 			r := NewTLReader(body[4:])
 			packed, err := r.ReadBytes()
 			if err != nil {
-				return 0, 0, nil, err
+				return 0, 0, nil, DeviceInfo{}, false, err
 			}
 			unpacked, err := gunzipLimited(packed, *budget)
 			if err != nil {
-				return 0, 0, nil, err
+				return 0, 0, nil, DeviceInfo{}, false, err
 			}
 			*budget -= int64(len(unpacked))
 			body = unpacked
 		case CtorInvokeWithLayer:
 			ok, layer, next := UnwrapLayer(body)
 			if !ok {
-				return 0, 0, nil, ErrShortBuffer
+				return 0, 0, nil, DeviceInfo{}, false, ErrShortBuffer
 			}
 			if layer > 0 {
 				declared = layer
 			}
 			body = next
 		case CtorInitConnection:
+			if wantInit && !haveInfo {
+				if parsed, ok := ParseInit(body); ok {
+					info, haveInfo = parsed, true
+				}
+			}
 			body = StripInit(body)
 		case CtorInvokeWithoutUpdates:
 			//invokeWithoutUpdates 内层紧跟 ctor
 			if len(body) < 8 {
-				return 0, 0, nil, ErrShortBuffer
+				return 0, 0, nil, DeviceInfo{}, false, ErrShortBuffer
 			}
 			body = body[4:]
 		case CtorInvokeAfterMsg:
@@ -682,27 +710,27 @@ func UnwrapWithBudgetLayer(body []byte, budget *int64) (uint32, int32, []byte, e
 		case CtorInvokeWithTakeout:
 			//invokeWithTakeout 跳过 takeout_id
 			if len(body) < 12 {
-				return 0, 0, nil, ErrShortBuffer
+				return 0, 0, nil, DeviceInfo{}, false, ErrShortBuffer
 			}
 			body = body[12:]
 		case CtorInvokeWithMessagesRange:
 			//invokeWithMessagesRange MessageRange 固定 16 字节
 			if len(body) < 16 {
-				return 0, 0, nil, ErrShortBuffer
+				return 0, 0, nil, DeviceInfo{}, false, ErrShortBuffer
 			}
 			body = body[16:]
 		case CtorInvokeWithBusinessConnection:
 			//invokeWithBusinessConnection 跳过 connection_id
 			if len(body) < 8 {
-				return 0, 0, nil, ErrShortBuffer
+				return 0, 0, nil, DeviceInfo{}, false, ErrShortBuffer
 			}
 			r := NewTLReader(body[4:])
 			if _, err := r.ReadString(); err != nil {
-				return 0, 0, nil, err
+				return 0, 0, nil, DeviceInfo{}, false, err
 			}
 			body = r.Bytes()[r.Offset():]
 		default:
-			return ctor, declared, body, nil
+			return ctor, declared, body, info, haveInfo, nil
 		}
 	}
 }
