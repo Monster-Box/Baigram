@@ -56,6 +56,15 @@ func registerPhotoHandlers(d *Dispatcher) {
 		case *tg.InputPhoto:
 			p, err := st.SetProfilePhoto(ctx, userID, id.ID, id.AccessHash)
 			if errors.Is(err, database.ErrPhotoNotFound) {
+				claimed, cerr := st.ClaimSuggestedPhoto(ctx, userID, id.ID, id.AccessHash, int(layerx.SymMessageActionSuggestProfilePhoto))
+				if cerr != nil {
+					return nil, cerr
+				}
+				if claimed {
+					p, err = st.SetProfilePhoto(ctx, userID, id.ID, id.AccessHash)
+				}
+			}
+			if errors.Is(err, database.ErrPhotoNotFound) {
 				return nil, authErr(400, "PHOTO_ID_INVALID")
 			}
 			if err != nil {
@@ -199,6 +208,105 @@ func registerPhotoHandlers(d *Dispatcher) {
 		d.log.Warn("rpc: register uploadProfilePhoto", "err", err)
 	}
 
+	if err := d.table.Add(layerx.SymPhotosUploadContactProfilePhoto, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.PhotosUploadContactProfilePhotoRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		target, err := resolveUserRef(ctx, st, req.UserID, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		if target.ID == viewerID {
+			return nil, authErr(400, "USER_ID_INVALID")
+		}
+		member, err := st.IsContact(ctx, viewerID, target.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !member {
+			return nil, authErr(400, "CONTACT_MISSING")
+		}
+		if _, ok := req.GetVideo(); ok {
+			return nil, authErr(400, "PHOTO_INVALID")
+		}
+		if _, ok := req.GetVideoEmojiMarkup(); ok {
+			return nil, authErr(400, "PHOTO_INVALID")
+		}
+
+		file, hasFile := req.GetFile()
+		if !hasFile {
+			if !req.Save {
+				return nil, authErr(400, "NEED_ACTION_MISSING")
+			}
+			if err := st.SetContactAvatar(ctx, viewerID, target.ID, 0); err != nil {
+				return nil, err
+			}
+			d.invalidateContacts(viewerID)
+			d.pushContactUserUpdate(ctx, st, viewerID, target)
+			aliases := d.contactAliasMapFor(ctx, st, viewerID, target.ID)
+			return &tg.PhotosPhoto{
+				Photo: &tg.PhotoEmpty{},
+				Users: []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(target, aliases), viewerID)},
+			}, nil
+		}
+
+		var fileID int64
+		var parts int
+		switch f := file.(type) {
+		case *tg.InputFile:
+			fileID, parts = f.ID, f.Parts
+		case *tg.InputFileBig:
+			fileID, parts = f.ID, f.Parts
+		default:
+			return nil, authErr(400, "PHOTO_INVALID")
+		}
+		photo, err := d.createContactPhotoFromUpload(ctx, st, viewerID, fileID, parts)
+		if err != nil {
+			return nil, err
+		}
+
+		if req.Suggest {
+			msg, fromPts, toPts, err := st.AddServiceMessageEx(ctx, database.ServiceMessageRequest{
+				FromID: viewerID, ToID: target.ID,
+				Action:    int(layerx.SymMessageActionSuggestProfilePhoto),
+				MediaKind: database.MediaKindPhoto, MediaID: photo.ID,
+				Date: int(time.Now().Unix()),
+			})
+			if err != nil {
+				return nil, err
+			}
+			d.history.invalidate(viewerID, target.ID)
+			d.history.invalidate(target.ID, viewerID)
+			d.dialogs.invalidate(viewerID)
+			d.dialogs.invalidate(target.ID)
+			d.pushMessageTo(ctx, st, msg, viewerID, fromPts)
+			d.pushMessageTo(ctx, st, msg, target.ID, toPts)
+		} else {
+			if err := st.SetContactAvatar(ctx, viewerID, target.ID, photo.ID); err != nil {
+				return nil, err
+			}
+			d.invalidateContacts(viewerID)
+			d.pushContactUserUpdate(ctx, st, viewerID, target)
+		}
+
+		aliases := d.contactAliasMapFor(ctx, st, viewerID, target.ID)
+		return &tg.PhotosPhoto{
+			Photo: photoTL(photo),
+			Users: []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(target, aliases), viewerID)},
+		}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register uploadContactProfilePhoto", "err", err)
+	}
+
 	if err := d.table.Add(layerx.SymPhotosDeletePhotos, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.PhotosDeletePhotosRequest)
 		if !ok {
@@ -226,6 +334,7 @@ func registerPhotoHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		d.userPhotos.invalidate(userID)
+		d.invalidateContacts(userID)
 		for _, id := range deleted {
 			d.photos.invalidate(id)
 		}
@@ -259,7 +368,8 @@ func registerPhotoHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		users := []tg.UserClass{d.userTLVisibleFor(ctx, st, u, caller, showPhoto)}
+		aliases := d.contactAliasMapFor(ctx, st, caller, u.ID)
+		users := []tg.UserClass{d.userTLVisibleFor(ctx, st, contactDisplay(u, aliases), caller, showPhoto)}
 		if !showPhoto {
 			return &tg.PhotosPhotos{Photos: []tg.PhotoClass{}, Users: users}, nil
 		}
@@ -286,6 +396,17 @@ func registerPhotoHandlers(d *Dispatcher) {
 	}); err != nil {
 		d.log.Warn("rpc: register getUserPhotos", "err", err)
 	}
+}
+
+func (d *Dispatcher) pushContactUserUpdate(ctx context.Context, st *database.Store, viewerID int64, target *database.User) {
+	aliases := d.contactAliasMapFor(ctx, st, viewerID, target.ID)
+	d.pushToUser(viewerID, &tg.Updates{
+		Updates: []tg.UpdateClass{&tg.UpdateUser{UserID: target.ID}},
+		Users:   []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(target, aliases), viewerID)},
+		Chats:   []tg.ChatClass{},
+		Date:    int(time.Now().Unix()),
+		Seq:     0,
+	})
 }
 
 func (d *Dispatcher) mediaStore() (*media.Store, error) {

@@ -348,6 +348,35 @@ func TestContactsUpdateContactNote(t *testing.T) {
 		t.Fatalf("note %q", note)
 	}
 
+	fullOut := callRPCAs(t, d, testSession(alice.ID), &tg.UsersGetFullUserRequest{
+		ID: &tg.InputUser{UserID: bob.ID, AccessHash: bob.AccessHash},
+	})
+	full, ok := fullOut.(*tg.UsersUserFull)
+	if !ok {
+		t.Fatalf("getFullUser returned %T", fullOut)
+	}
+	if got, ok := full.FullUser.GetNote(); !ok || got.Text != "hello" {
+		t.Fatalf("userFull note = %#v found=%v", got, ok)
+	}
+	if peer := userInUsers(t, full.Users, bob.ID); peer.FirstName != "Bobby" {
+		t.Fatalf("userFull remark name %q", peer.FirstName)
+	}
+
+	carol := newTestUser(t, st, "C")
+	carolOut := callRPCAs(t, d, testSession(carol.ID), &tg.UsersGetFullUserRequest{
+		ID: &tg.InputUser{UserID: bob.ID, AccessHash: bob.AccessHash},
+	})
+	carolFull, ok := carolOut.(*tg.UsersUserFull)
+	if !ok {
+		t.Fatalf("getFullUser returned %T", carolOut)
+	}
+	if _, ok := carolFull.FullUser.GetNote(); ok {
+		t.Fatalf("carol sees alice note")
+	}
+	if peer := userInUsers(t, carolFull.Users, bob.ID); peer.FirstName != "PinB" {
+		t.Fatalf("carol sees remark name %q", peer.FirstName)
+	}
+
 	callRPCAs(t, d, testSession(alice.ID), &tg.ContactsUpdateContactNoteRequest{
 		ID:   &tg.InputUser{UserID: bob.ID, AccessHash: bob.AccessHash},
 		Note: tg.TextWithEntities{Text: ""},
@@ -667,5 +696,48 @@ func TestUserEncodingRespectsPhotoPrivacy(t *testing.T) {
 	d.invalidatePrivacy(bob.ID)
 	if peer := userInUsers(t, dialogs().Users, bob.ID); peer.Photo == nil {
 		t.Fatalf("allowed photo missing")
+	}
+}
+//tests
+func TestGetDialogsUsesContactAlias(t *testing.T) {
+	st := openTestStore(t)
+	d := newContactsDispatcher(t, st)
+	alice := newTestUser(t, st, "DlgA")
+	bob := newTestUser(t, st, "DlgB")
+	ctx := context.Background()
+
+	if _, err := st.SendMessage(ctx, alice.ID, bob.ID, "hi", int(time.Now().Unix())); err != nil {
+		t.Fatalf("send message: %v", err)
+	}
+	addContactAs(t, d, alice, bob, "Bobby", "", "")
+
+	dialogs, ok := callRPCAs(t, d, testSession(alice.ID), &tg.MessagesGetDialogsRequest{
+		OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20,
+	}).(*tg.MessagesDialogs)
+	if !ok {
+		t.Fatalf("getDialogs returned non-dialogs")
+	}
+	if peer := userInUsers(t, dialogs.Users, bob.ID); peer.FirstName != "Bobby" {
+		t.Fatalf("getDialogs name %q, want contact alias Bobby", peer.FirstName)
+	}
+
+	hist, ok := callRPCAs(t, d, testSession(alice.ID), &tg.MessagesGetHistoryRequest{
+		Peer: inputPeerOf(bob), Limit: 10,
+	}).(*tg.MessagesMessagesSlice)
+	if !ok {
+		t.Fatalf("getHistory returned non-slice")
+	}
+	if peer := userInUsers(t, hist.Users, bob.ID); peer.FirstName != "Bobby" {
+		t.Fatalf("getHistory name %q, want contact alias Bobby", peer.FirstName)
+	}
+
+	bobDialogs, ok := callRPCAs(t, d, testSession(bob.ID), &tg.MessagesGetDialogsRequest{
+		OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20,
+	}).(*tg.MessagesDialogs)
+	if !ok {
+		t.Fatalf("getDialogs returned non-dialogs")
+	}
+	if peer := userInUsers(t, bobDialogs.Users, bob.ID); peer.FirstName != "PinDlgB" {
+		t.Fatalf("bob sees own name %q, want real name", peer.FirstName)
 	}
 }

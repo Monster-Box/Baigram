@@ -16,6 +16,7 @@ const mediaCacheTTL = 5 * time.Minute
 type photoCache struct {
 	mu    sync.Mutex
 	items map[int64]photoCacheEntry
+	epoch uint64
 	sf    singleflight.Group
 }
 
@@ -43,16 +44,19 @@ func (c *photoCache) get(ctx context.Context, st *database.Store, id int64) (*da
 			c.mu.Unlock()
 			return p, nil
 		}
+		epoch := c.epoch
 		c.mu.Unlock()
 		p, err := st.GetLivePhoto(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		c.mu.Lock()
-		if len(c.items) >= 4096 {
-			c.pruneLocked()
+		if epoch == c.epoch {
+			if len(c.items) >= 4096 {
+				c.pruneLocked()
+			}
+			c.items[id] = photoCacheEntry{photo: p, expires: time.Now().Add(mediaCacheTTL)}
 		}
-		c.items[id] = photoCacheEntry{photo: p, expires: time.Now().Add(mediaCacheTTL)}
 		c.mu.Unlock()
 		return p, nil
 	})
@@ -64,6 +68,7 @@ func (c *photoCache) get(ctx context.Context, st *database.Store, id int64) (*da
 
 func (c *photoCache) invalidate(id int64) {
 	c.mu.Lock()
+	c.epoch++
 	delete(c.items, id)
 	c.mu.Unlock()
 }
@@ -86,6 +91,7 @@ func (c *photoCache) pruneLocked() {
 type userPhotoCache struct {
 	mu    sync.Mutex
 	items map[int64]userPhotoEntry
+	epoch uint64
 	sf    singleflight.Group
 }
 
@@ -113,16 +119,19 @@ func (c *userPhotoCache) get(ctx context.Context, st *database.Store, id int64) 
 			c.mu.Unlock()
 			return photoID, nil
 		}
+		epoch := c.epoch
 		c.mu.Unlock()
 		photoID, err := st.GetUserPhotoID(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		c.mu.Lock()
-		if len(c.items) >= 4096 {
-			c.pruneLocked()
+		if epoch == c.epoch {
+			if len(c.items) >= 4096 {
+				c.pruneLocked()
+			}
+			c.items[id] = userPhotoEntry{photoID: photoID, expires: time.Now().Add(mediaCacheTTL)}
 		}
-		c.items[id] = userPhotoEntry{photoID: photoID, expires: time.Now().Add(mediaCacheTTL)}
 		c.mu.Unlock()
 		return photoID, nil
 	})
@@ -134,6 +143,7 @@ func (c *userPhotoCache) get(ctx context.Context, st *database.Store, id int64) 
 
 func (c *userPhotoCache) invalidate(id int64) {
 	c.mu.Lock()
+	c.epoch++
 	delete(c.items, id)
 	c.mu.Unlock()
 }

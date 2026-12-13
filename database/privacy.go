@@ -34,7 +34,8 @@ type PrivacyRule struct {
 }
 
 func DefaultPrivacyRules(key string) []PrivacyRule {
-	if key == PrivacyKeyPhoneNumber {
+	switch key {
+	case PrivacyKeyPhoneNumber, PrivacyKeyBirthday:
 		return []PrivacyRule{{Kind: PrivacyAllowContacts}}
 	}
 	return []PrivacyRule{{Kind: PrivacyAllowAll}}

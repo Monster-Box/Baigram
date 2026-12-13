@@ -280,6 +280,11 @@ func registerPinHandlers(d *Dispatcher) {
 		if me, err := st.GetUserByID(ctx, viewerID); err == nil {
 			users = append(users, d.userTLFor(ctx, st, me, viewerID))
 		}
+		uids := make([]int64, 0, len(msgs)*2)
+		for i := range msgs {
+			uids = append(uids, msgs[i].FromID, msgs[i].ToID)
+		}
+		aliases := d.contactAliasMapFor(ctx, st, viewerID, uids...)
 		for _, id := range ids {
 			msg := byID[id]
 			if msg == nil {
@@ -293,7 +298,7 @@ func registerPinHandlers(d *Dispatcher) {
 				}
 				seen[uid] = true
 				if u, err := st.GetUserByID(ctx, uid); err == nil {
-					users = append(users, d.userTLFor(ctx, st, u, viewerID))
+					users = append(users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
 				}
 			}
 		}
@@ -332,7 +337,8 @@ func (d *Dispatcher) pinUsers(ctx context.Context, st *database.Store, viewerID,
 	}
 	if peerID != viewerID {
 		if peer, err := st.GetUserByID(ctx, peerID); err == nil {
-			users = append(users, d.userTLFor(ctx, st, peer, viewerID))
+			aliases := d.contactAliasMapFor(ctx, st, viewerID, peerID)
+			users = append(users, d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID))
 		}
 	}
 	return users
@@ -378,12 +384,13 @@ func (d *Dispatcher) pushPinUpdate(ctx context.Context, st *database.Store, targ
 			})
 		}
 		updates = append(updates, pinnedUpdate(fromID, pinned, msgID))
+		aliases := d.contactAliasMapFor(ctx, st, targetID, fromID, targetID)
 		users := make([]tg.UserClass, 0, 2)
 		if from, err := st.GetUserByID(ctx, fromID); err == nil {
-			users = append(users, d.userTLFor(ctx, st, from, targetID))
+			users = append(users, d.userTLFor(ctx, st, contactDisplay(from, aliases), targetID))
 		}
 		if to, err := st.GetUserByID(ctx, targetID); err == nil {
-			users = append(users, d.userTLFor(ctx, st, to, targetID))
+			users = append(users, d.userTLFor(ctx, st, contactDisplay(to, aliases), targetID))
 		}
 		d.pushToUser(targetID, &tg.Updates{
 			Updates: updates,

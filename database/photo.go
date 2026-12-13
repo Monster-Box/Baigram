@@ -140,6 +140,25 @@ func (s *Store) CreatePhotoFromUpload(ctx context.Context, photoID, ownerID, cli
 	}, nil
 }
 
+func (s *Store) ClaimSuggestedPhoto(ctx context.Context, userID, photoID, accessHash int64, action int) (bool, error) {
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE photos p SET p.owner_id=?
+		 WHERE p.id=? AND p.access_hash=? AND p.owner_id<>? AND p.deleted_at IS NULL
+		   AND NOT EXISTS (SELECT 1 FROM users u WHERE u.profile_photo_id=p.id)
+		   AND EXISTS (SELECT 1 FROM messages m
+		               WHERE m.media_kind='photo' AND m.media_id=p.id
+		                 AND m.service_action=? AND m.to_id=?)`,
+		userID, photoID, accessHash, userID, action, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func (s *Store) SetProfilePhoto(ctx context.Context, ownerID, photoID, accessHash int64) (*Photo, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -260,6 +279,10 @@ func (s *Store) DeletePhotos(ctx context.Context, ownerID int64, refs []PhotoRef
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE photos SET deleted_at=NOW() WHERE id IN (`+delPlace+`)`, delArgs...); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM contact_avatars WHERE photo_id IN (`+delPlace+`)`, delArgs...); err != nil {
 		return nil, err
 	}
 	var current sql.NullInt64

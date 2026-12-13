@@ -121,9 +121,10 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 		}
 		d.privacyWarm(ctx, st, seenIDs...)
 		users := make([]tg.UserClass, 0, len(seenIDs))
+		aliases := d.contactAliasMapFor(ctx, st, viewerID, seenIDs...)
 		for _, id := range seenIDs {
 			if u, err := st.GetUserByID(ctx, id); err == nil {
-				users = append(users, d.userTLFor(ctx, st, u, viewerID))
+				users = append(users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
 			}
 		}
 		return &tg.UpdatesDifference{

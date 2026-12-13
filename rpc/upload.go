@@ -189,23 +189,29 @@ func registerUploadHandlers(d *Dispatcher) {
 			if err != nil {
 				return nil, err
 			}
-			showPhoto, err := d.canViewProfilePhoto(ctx, st, peer.ID, caller)
+			overrideID, hasOverride, err := st.GetContactAvatar(ctx, caller, peer.ID)
 			if err != nil {
 				return nil, err
 			}
-			if !showPhoto {
-				mediaStats.downloadsDenied.Add(1)
-				return nil, authErr(400, "FILE_ID_INVALID")
-			}
-			current, err := d.userPhotos.get(ctx, st, peer.ID)
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, authErr(400, "PEER_ID_INVALID")
-			}
-			if err != nil {
-				return nil, err
-			}
-			if current == 0 || current != loc.PhotoID {
-				return nil, authErr(400, "FILE_ID_INVALID")
+			if !hasOverride || overrideID != loc.PhotoID {
+				showPhoto, err := d.canViewProfilePhoto(ctx, st, peer.ID, caller)
+				if err != nil {
+					return nil, err
+				}
+				if !showPhoto {
+					mediaStats.downloadsDenied.Add(1)
+					return nil, authErr(400, "FILE_ID_INVALID")
+				}
+				current, err := d.userPhotos.get(ctx, st, peer.ID)
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil, authErr(400, "PEER_ID_INVALID")
+				}
+				if err != nil {
+					return nil, err
+				}
+				if current == 0 || current != loc.PhotoID {
+					return nil, authErr(400, "FILE_ID_INVALID")
+				}
 			}
 			p, err := d.photos.get(ctx, st, loc.PhotoID)
 			if errors.Is(err, sql.ErrNoRows) {

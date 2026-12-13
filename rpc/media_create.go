@@ -117,6 +117,92 @@ func (d *Dispatcher) createPhotoFromUpload(ctx context.Context, st *database.Sto
 	return p, nil
 }
 
+const contactPhotoKind = "contact_photo"
+
+func (d *Dispatcher) createContactPhotoFromUpload(ctx context.Context, st *database.Store, userID, fileID int64, parts int) (*database.Photo, error) {
+	if parts <= 0 || parts > maxFileParts {
+		return nil, authErr(400, "FILE_PARTS_INVALID")
+	}
+	intent := contactPhotoIntentHash(userID, fileID, parts)
+	if p, ok, err := d.replayPhotoReceiptKind(ctx, st, userID, fileID, contactPhotoKind, intent); err != nil {
+		return nil, err
+	} else if ok {
+		return p, nil
+	}
+	ms, err := d.mediaStore()
+	if err != nil {
+		return nil, err
+	}
+	data, err := readUploadBytes(ctx, ms, userID, fileID, parts, maxPhotoBytes)
+	if errors.Is(err, media.ErrParts) {
+		return nil, authErr(400, "FILE_PARTS_INVALID")
+	}
+	if errors.Is(err, media.ErrTooLarge) {
+		return nil, authErr(400, "PHOTO_INVALID")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, authErr(400, "PHOTO_INVALID")
+	}
+	w, h, ok := media.Dimensions(data)
+	if !ok || int64(w)*int64(h) > maxPhotoPixels {
+		return nil, authErr(400, "PHOTO_INVALID")
+	}
+	photoID, err := randomPhotoID()
+	if err != nil {
+		return nil, err
+	}
+	accessHash, fileRef, err := photoSecrets()
+	if err != nil {
+		return nil, err
+	}
+	sizes, thumb, err := ms.WritePhoto(ctx, photoID, data)
+	if err != nil {
+		return nil, mediaStoreError(err)
+	}
+	sizesJSON, err := json.Marshal(sizes)
+	if err != nil {
+		ms.DeletePhoto(photoID, nil)
+		return nil, err
+	}
+	original := sizes[len(sizes)-1]
+	p := &database.Photo{
+		ID: photoID, OwnerID: userID, AccessHash: accessHash, FileReference: fileRef,
+		Date: int(time.Now().Unix()), DCID: photoDC, Width: original.W, Height: original.H,
+		Size: int64(len(data)), Sizes: sizesJSON, Thumb: thumb,
+	}
+	if err := st.CreateMessagePhoto(ctx, p); err != nil {
+		ms.DeletePhoto(photoID, sizesJSON)
+		return nil, err
+	}
+	mediaStats.photosCreated.Add(1)
+	winner, created, err := st.PutUploadReceipt(ctx, database.UploadReceipt{
+		OwnerID: userID, FileID: fileID, Kind: contactPhotoKind, IntentHash: intent, MediaID: photoID,
+	})
+	if err != nil {
+		d.discardPhoto(ctx, st, ms, photoID, sizesJSON)
+		return nil, err
+	}
+	if !created {
+		d.discardPhoto(ctx, st, ms, photoID, sizesJSON)
+		if !bytes.Equal(winner.IntentHash, intent) {
+			return nil, authErr(400, "FILE_PARTS_INVALID")
+		}
+		existing, err := st.GetLivePhoto(ctx, winner.MediaID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, authErr(500, "INTERNAL")
+		}
+		if err != nil {
+			return nil, err
+		}
+		p = existing
+	}
+	d.cleanupUpload(ctx, st, ms, userID, fileID)
+	return p, nil
+}
+
 func (d *Dispatcher) createDocumentFromUpload(ctx context.Context, st *database.Store, userID, fileID int64, parts int, spec documentSpec) (*database.Document, error) {
 	if parts <= 0 || parts > maxFileParts {
 		return nil, authErr(400, "FILE_PARTS_INVALID")
@@ -287,6 +373,35 @@ func (d *Dispatcher) materializeThumb(ctx context.Context, st *database.Store, m
 		Size: int64(len(data)), MimeType: "image/jpeg",
 	})
 	return []database.PhotoSize{{Kind: database.PhotoSizeKindDefault, Type: "m", W: w, H: h, Size: len(data)}}
+}
+
+func (d *Dispatcher) replayPhotoReceiptKind(ctx context.Context, st *database.Store, userID, fileID int64, kind string, intent []byte) (*database.Photo, bool, error) {
+	receipt, found, err := st.GetUploadReceipt(ctx, userID, fileID, kind)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	if !bytes.Equal(receipt.IntentHash, intent) {
+		return nil, false, authErr(400, "FILE_PARTS_INVALID")
+	}
+	p, err := st.GetLivePhoto(ctx, receipt.MediaID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, authErr(500, "INTERNAL")
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return p, true, nil
+}
+
+func contactPhotoIntentHash(userID, fileID int64, parts int) []byte {
+	payload, _ := json.Marshal(struct {
+		Kind   string `json:"kind"`
+		Owner  int64  `json:"owner"`
+		FileID int64  `json:"file_id"`
+		Parts  int    `json:"parts"`
+	}{contactPhotoKind, userID, fileID, parts})
+	sum := sha256.Sum256(payload)
+	return sum[:]
 }
 
 func (d *Dispatcher) replayPhotoReceipt(ctx context.Context, st *database.Store, userID, fileID int64, intent []byte) (*database.Photo, bool, error) {

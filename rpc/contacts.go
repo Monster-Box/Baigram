@@ -27,12 +27,14 @@ const (
 type contactsCacheEntry struct {
 	forward map[int64]struct{}
 	reverse map[int64]struct{}
+	avatars map[int64]int64
 	expires time.Time
 }
 
 type contactsCache struct {
 	mu    sync.Mutex
 	items map[int64]contactsCacheEntry
+	epoch uint64
 	sf    singleflight.Group
 }
 
@@ -40,12 +42,12 @@ func newContactsCache() *contactsCache {
 	return &contactsCache{items: make(map[int64]contactsCacheEntry)}
 }
 
-func (c *contactsCache) get(ctx context.Context, st *database.Store, viewerID int64) (map[int64]struct{}, map[int64]struct{}) {
+func (c *contactsCache) get(ctx context.Context, st *database.Store, viewerID int64) (map[int64]struct{}, map[int64]struct{}, map[int64]int64) {
 	c.mu.Lock()
 	if e, ok := c.items[viewerID]; ok && time.Now().Before(e.expires) {
-		forward, reverse := e.forward, e.reverse
+		forward, reverse, avatars := e.forward, e.reverse, e.avatars
 		c.mu.Unlock()
-		return forward, reverse
+		return forward, reverse, avatars
 	}
 	c.mu.Unlock()
 
@@ -55,17 +57,24 @@ func (c *contactsCache) get(ctx context.Context, st *database.Store, viewerID in
 			c.mu.Unlock()
 			return e, nil
 		}
+		epoch := c.epoch
 		c.mu.Unlock()
 		forward, reverse, err := st.ContactSets(ctx, viewerID)
 		if err != nil {
 			return contactsCacheEntry{}, err
 		}
-		e := contactsCacheEntry{forward: forward, reverse: reverse, expires: time.Now().Add(contactsCacheTTL)}
-		c.mu.Lock()
-		if len(c.items) >= hotCacheEntries {
-			c.pruneLocked()
+		avatars, err := st.ContactAvatarIDs(ctx, viewerID)
+		if err != nil {
+			return contactsCacheEntry{}, err
 		}
-		c.items[viewerID] = e
+		e := contactsCacheEntry{forward: forward, reverse: reverse, avatars: avatars, expires: time.Now().Add(contactsCacheTTL)}
+		c.mu.Lock()
+		if epoch == c.epoch {
+			if len(c.items) >= hotCacheEntries {
+				c.pruneLocked()
+			}
+			c.items[viewerID] = e
+		}
 		c.mu.Unlock()
 		return e, nil
 	})
@@ -76,11 +85,15 @@ func (c *contactsCache) get(ctx context.Context, st *database.Store, viewerID in
 	if e.reverse == nil {
 		e.reverse = map[int64]struct{}{}
 	}
-	return e.forward, e.reverse
+	if e.avatars == nil {
+		e.avatars = map[int64]int64{}
+	}
+	return e.forward, e.reverse, e.avatars
 }
 
 func (c *contactsCache) invalidate(ids ...int64) {
 	c.mu.Lock()
+	c.epoch++
 	for _, id := range ids {
 		delete(c.items, id)
 	}
@@ -105,6 +118,14 @@ func (c *contactsCache) pruneLocked() {
 type viewerContacts struct {
 	contacts map[int64]struct{}
 	savedBy  map[int64]struct{}
+	avatars  map[int64]int64
+}
+
+func (v *viewerContacts) avatarOf(id int64) int64 {
+	if v == nil {
+		return 0
+	}
+	return v.avatars[id]
 }
 
 func (v *viewerContacts) isContact(id int64) bool {
@@ -129,10 +150,10 @@ func (v *viewerContacts) isMutual(id int64) bool {
 
 func (d *Dispatcher) viewerContactsFor(ctx context.Context, st *database.Store, viewerID int64) *viewerContacts {
 	if viewerID == 0 || st == nil || d.contacts == nil {
-		return &viewerContacts{contacts: map[int64]struct{}{}, savedBy: map[int64]struct{}{}}
+		return &viewerContacts{contacts: map[int64]struct{}{}, savedBy: map[int64]struct{}{}, avatars: map[int64]int64{}}
 	}
-	forward, reverse := d.contacts.get(ctx, st, viewerID)
-	return &viewerContacts{contacts: forward, savedBy: reverse}
+	forward, reverse, avatars := d.contacts.get(ctx, st, viewerID)
+	return &viewerContacts{contacts: forward, savedBy: reverse, avatars: avatars}
 }
 
 func (d *Dispatcher) invalidateContacts(ids ...int64) {
@@ -239,6 +260,23 @@ func (d *Dispatcher) contactAliasMap(ctx context.Context, st *database.Store, vi
 		if e.FirstName != "" || e.LastName != "" {
 			out[e.UserID] = [2]string{e.FirstName, e.LastName}
 		}
+	}
+	return out
+}
+
+func (d *Dispatcher) contactAliasMapFor(ctx context.Context, st *database.Store, viewerID int64, ids ...int64) map[int64][2]string {
+	uniq := make([]int64, 0, len(ids))
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		uniq = append(uniq, id)
+	}
+	out, err := st.ContactAliases(ctx, viewerID, uniq)
+	if err != nil {
+		return nil
 	}
 	return out
 }
@@ -606,4 +644,78 @@ func registerContactsHandlers(d *Dispatcher) {
 	}); err != nil {
 		d.log.Warn("rpc: register contacts.updateContactNote", "err", err)
 	}
+
+	if err := d.table.Add(layerx.SymContactsGetBirthdays, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := st.ContactBirthdays(ctx, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		type match struct {
+			user             *database.User
+			day, month, year int
+		}
+		now := time.Now()
+		matches := make([]match, 0, len(entries))
+		ids := make([]int64, 0, len(entries))
+		for _, e := range entries {
+			if !birthdayInWindow(now, e.Month, e.Day) {
+				continue
+			}
+			visible, err := d.canViewPrivacy(ctx, st, e.UserID, viewerID, database.PrivacyKeyBirthday)
+			if err != nil {
+				return nil, err
+			}
+			if !visible {
+				continue
+			}
+			u, err := st.GetUserByID(ctx, e.UserID)
+			if err != nil || u == nil {
+				continue
+			}
+			matches = append(matches, match{user: u, day: e.Day, month: e.Month, year: e.Year})
+			ids = append(ids, e.UserID)
+		}
+		aliases := d.contactAliasMapFor(ctx, st, viewerID, ids...)
+		out := &tg.ContactsContactBirthdays{
+			Contacts: make([]tg.ContactBirthday, 0, len(matches)),
+			Users:    make([]tg.UserClass, 0, len(matches)),
+		}
+		for _, mt := range matches {
+			b := tg.Birthday{Day: mt.day, Month: mt.month}
+			if mt.year != 0 {
+				b.SetYear(mt.year)
+			}
+			out.Contacts = append(out.Contacts, tg.ContactBirthday{ContactID: mt.user.ID, Birthday: b})
+			out.Users = append(out.Users, d.userTLFor(ctx, st, contactDisplay(mt.user, aliases), viewerID))
+		}
+		return out, nil
+	}); err != nil {
+		d.log.Warn("rpc: register contacts.getBirthdays", "err", err)
+	}
+}
+
+func birthdayInWindow(now time.Time, month, day int) bool {
+	base := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	for delta := -1; delta <= 1; delta++ {
+		t := base.AddDate(0, 0, delta)
+		if int(t.Month()) == month && t.Day() == day {
+			return true
+		}
+		if month == 2 && day == 29 && int(t.Month()) == 2 && t.Day() == 28 && !isLeapYear(t.Year()) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLeapYear(year int) bool {
+	return year%4 == 0 && (year%100 != 0 || year%400 == 0)
 }

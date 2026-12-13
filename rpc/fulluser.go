@@ -71,6 +71,18 @@ func registerFullUserHandler(d *Dispatcher) {
 				full.SetProfilePhoto(photoTL(p)) //头像
 			}
 		}
+		if override := d.contactAvatarPhoto(ctx, st, viewerID, u.ID); override != nil {
+			full.SetPersonalPhoto(photoTL(override))
+		}
+		if !self {
+			note, err := st.GetContactNote(ctx, viewerID, u.ID)
+			if err != nil {
+				return nil, err
+			}
+			if note != "" {
+				full.SetNote(tg.TextWithEntities{Text: note})
+			}
+		}
 		if !voiceAllowed {
 			full.SetVoiceMessagesForbidden(true)
 		}
@@ -87,7 +99,8 @@ func registerFullUserHandler(d *Dispatcher) {
 			full.SetBirthday(b)
 		}
 
-		user := d.userTLVisibleFor(ctx, st, u, viewerID, showPhoto)
+		aliases := d.contactAliasMapFor(ctx, st, viewerID, u.ID)
+		user := d.userTLVisibleFor(ctx, st, contactDisplay(u, aliases), viewerID, showPhoto)
 		d.setVisiblePhone(ctx, st, user, u, viewerID)
 		return &tg.UsersUserFull{
 			FullUser: *full,

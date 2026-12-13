@@ -274,6 +274,11 @@ func (d *Dispatcher) appendReplyUsers(ctx context.Context, st *database.Store, u
 			seen[value.ID] = true
 		}
 	}
+	ids := make([]int64, 0, len(replies))
+	for _, reply := range replies {
+		ids = append(ids, replyUserIDs(reply)...)
+	}
+	aliases := d.contactAliasMapFor(ctx, st, viewerID, ids...)
 	add := func(id int64) {
 		if id == 0 || seen[id] {
 			return
@@ -283,7 +288,7 @@ func (d *Dispatcher) appendReplyUsers(ctx context.Context, st *database.Store, u
 		if err != nil || u == nil {
 			return
 		}
-		users = append(users, d.userTLFor(ctx, st, u, viewerID))
+		users = append(users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
 	}
 	for _, reply := range replies {
 		for _, id := range replyUserIDs(reply) {

@@ -139,6 +139,7 @@ func registerMessageHandlers(d *Dispatcher) {
 			warmIDs = append(warmIDs, peerID)
 		}
 		d.privacyWarm(ctx, st, warmIDs...)
+		aliases := d.contactAliasMapFor(ctx, st, viewerID, warmIDs...)
 		dialogs := make([]tg.DialogClass, 0, len(tops))
 		messages := make([]tg.MessageClass, 0, len(tops))
 		users := make([]tg.UserClass, 0, len(tops)+1)
@@ -179,7 +180,7 @@ func registerMessageHandlers(d *Dispatcher) {
 			if !seen[peerID] {
 				seen[peerID] = true
 				if u, err := st.GetUserByID(ctx, peerID); err == nil {
-					users = append(users, d.userTLFor(ctx, st, u, viewerID))
+					users = append(users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
 				}
 			}
 		}
@@ -323,7 +324,8 @@ func registerMessageHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		users := []tg.UserClass{d.userTLFor(ctx, st, peer, viewerID)}
+		aliases := d.contactAliasMapFor(ctx, st, viewerID, peer.ID)
+		users := []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID)}
 		if me, err := st.GetUserByID(ctx, viewerID); err == nil {
 			users = append(users, d.userTLFor(ctx, st, me, viewerID))
 		}
@@ -346,6 +348,27 @@ func registerMessageHandlers(d *Dispatcher) {
 	}
 }
 
+func (d *Dispatcher) serviceActionTL(ctx context.Context, st *database.Store, m *database.Message) tg.MessageActionClass {
+	switch layerx.Sym(m.ServiceAction) {
+	case layerx.SymMessageActionSuggestProfilePhoto:
+		var photo tg.PhotoClass = &tg.PhotoEmpty{}
+		if p, err := d.photos.get(ctx, st, m.MediaID); err == nil && p != nil {
+			photo = photoTL(p)
+		}
+		return &tg.MessageActionSuggestProfilePhoto{Photo: photo}
+	case layerx.SymMessageActionSuggestBirthday:
+		b := tg.Birthday{Day: int(m.ActionInt & 0xff), Month: int((m.ActionInt >> 8) & 0xff)}
+		if m.ActionLong != 0 {
+			b.SetYear(int(m.ActionLong))
+		}
+		return &tg.MessageActionSuggestBirthday{Birthday: b}
+	case layerx.Sym(pinActionPinMsg):
+		return &tg.MessageActionPinMessage{}
+	default:
+		return &tg.MessageActionEmpty{}
+	}
+}
+
 func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *database.Message, viewerID int64) tg.MessageClass {
 	peerID := m.FromID
 	if viewerID == m.FromID {
@@ -356,7 +379,7 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 			ID:     int(m.ID),
 			PeerID: &tg.PeerUser{UserID: peerID},
 			Date:   m.Date,
-			Action: &tg.MessageActionPinMessage{},
+			Action: d.serviceActionTL(ctx, st, m),
 		}
 		svc.SetOut(viewerID == m.FromID)
 		svc.SetFromID(&tg.PeerUser{UserID: m.FromID})
@@ -489,9 +512,10 @@ func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg
 		updates = append(updates, &tg.UpdateMessageID{ID: int(msg.ID), RandomID: msg.RandomID})
 	}
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, targetID), Pts: pts, PtsCount: 1})
+	aliases := d.contactAliasMapFor(ctx, st, targetID, msg.FromID, msg.ToID)
 	upd := &tg.Updates{
 		Updates: updates,
-		Users:   d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, from, targetID), d.userTLFor(ctx, st, to, targetID)}, targetID, msg.Reply),
+		Users:   d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(from, aliases), targetID), d.userTLFor(ctx, st, contactDisplay(to, aliases), targetID)}, targetID, msg.Reply),
 		Chats:   []tg.ChatClass{},
 		Date:    msg.Date,
 		Seq:     0,

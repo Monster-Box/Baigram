@@ -92,6 +92,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerFullUserHandler(d)
 	registerSearchHandlers(d)
 	registerContactsHandlers(d)
+	registerContactSuggestHandlers(d)
 	registerMessageHandlers(d)
 	registerSendMediaHandlers(d)
 	registerScheduledHandlers(d)

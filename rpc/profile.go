@@ -80,16 +80,60 @@ func parseBioUpdate(req *tg.AccountUpdateProfileRequest) (*string, error) {
 	return nil, nil
 }
 
+func (d *Dispatcher) contactAvatarPhoto(ctx context.Context, st *database.Store, viewerID, targetID int64) *database.Photo {
+	if viewerID == 0 || targetID == 0 || viewerID == targetID {
+		return nil
+	}
+	photoID := d.viewerContactsFor(ctx, st, viewerID).avatarOf(targetID)
+	if photoID == 0 {
+		return nil
+	}
+	p, err := d.photos.get(ctx, st, photoID)
+	if err != nil {
+		return nil
+	}
+	return p
+}
+
+func withContactPhoto(u *database.User, p *database.Photo) *database.User {
+	if p == nil {
+		return u
+	}
+	out := *u
+	out.ProfilePhotoID = p.ID
+	out.ProfilePhotoDC = p.DCID
+	out.ProfilePhotoThumb = p.Thumb
+	return &out
+}
+
+func markPersonalPhoto(user *tg.User) {
+	if user == nil {
+		return
+	}
+	if pp, ok := user.Photo.(*tg.UserProfilePhoto); ok && pp != nil {
+		pp.SetPersonal(true)
+	}
+}
+
 func (d *Dispatcher) userTLFor(ctx context.Context, st *database.Store, u *database.User, viewerID int64) *tg.User {
 	var vc *viewerContacts
 	if u.ID != viewerID {
 		vc = d.viewerContactsFor(ctx, st, viewerID)
 	}
+	override := d.contactAvatarPhoto(ctx, st, viewerID, u.ID)
+	if override != nil {
+		u = withContactPhoto(u, override)
+	}
 	showPhoto, err := d.canViewProfilePhoto(ctx, st, u.ID, viewerID)
-	if err != nil {
+	if override != nil {
+		showPhoto = true
+	} else if err != nil {
 		showPhoto = false
 	}
 	user := userTLVisible(u, viewerID == u.ID, showPhoto, vc)
+	if override != nil {
+		markPersonalPhoto(user)
+	}
 	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
 	applySelfLangCode(ctx, user, u.ID == viewerID)
 	return user
@@ -109,7 +153,15 @@ func (d *Dispatcher) userTLVisibleFor(ctx context.Context, st *database.Store, u
 	if u.ID != viewerID {
 		vc = d.viewerContactsFor(ctx, st, viewerID)
 	}
+	override := d.contactAvatarPhoto(ctx, st, viewerID, u.ID)
+	if override != nil {
+		u = withContactPhoto(u, override)
+		showPhoto = true
+	}
 	user := userTLVisible(u, viewerID == u.ID, showPhoto, vc)
+	if override != nil {
+		markPersonalPhoto(user)
+	}
 	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
 	applySelfLangCode(ctx, user, u.ID == viewerID)
 	return user

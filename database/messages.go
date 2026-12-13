@@ -21,6 +21,8 @@ type Message struct {
 	Silent        bool
 	RandomID      int64
 	ServiceAction int
+	ActionInt     int32
+	ActionLong    int64
 	Reply         ReplyInfo
 	MediaKind     string
 	MediaID       int64
@@ -327,6 +329,7 @@ func scanMessage(scanner interface{ Scan(...any) error }) (*Message, error) {
 	var quote sql.NullString
 	if err := scanner.Scan(
 		&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction,
+		&m.ActionInt, &m.ActionLong,
 		&m.Reply.MsgID, &m.Reply.PeerID, &m.Reply.StoryID,
 		&quote, &m.Reply.QuoteEntities, &m.Reply.QuoteOffset, &m.Reply.External,
 		&m.Reply.MediaKind, &m.Reply.MediaID, &m.Reply.MediaFlags,
@@ -361,7 +364,25 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	return out, nil
 }
 
+type ServiceMessageRequest struct {
+	FromID     int64
+	ToID       int64
+	Action     int
+	ActionInt  int32
+	ActionLong int64
+	MediaKind  string
+	MediaID    int64
+	ReplyTo    int64
+	Date       int
+}
+
 func (s *Store) AddServiceMessage(ctx context.Context, fromID, toID int64, action int, replyTo int64, date int) (*Message, int, int, error) {
+	return s.AddServiceMessageEx(ctx, ServiceMessageRequest{
+		FromID: fromID, ToID: toID, Action: action, ReplyTo: replyTo, Date: date,
+	})
+}
+
+func (s *Store) AddServiceMessageEx(ctx context.Context, req ServiceMessageRequest) (*Message, int, int, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, 0, 0, err
@@ -369,8 +390,9 @@ func (s *Store) AddServiceMessage(ctx context.Context, fromID, toID int64, actio
 	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO messages (from_id, to_id, text, date, service_action, reply_to_id) VALUES (?,?,?,?,?,?)`,
-		fromID, toID, "", date, action, replyTo)
+		`INSERT INTO messages (from_id, to_id, text, date, service_action, action_int, action_long, media_kind, media_id, reply_to_id)
+		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		req.FromID, req.ToID, "", req.Date, req.Action, req.ActionInt, req.ActionLong, req.MediaKind, req.MediaID, req.ReplyTo)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -378,37 +400,41 @@ func (s *Store) AddServiceMessage(ctx context.Context, fromID, toID int64, actio
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	firstID, secondID := fromID, toID
+	firstID, secondID := req.FromID, req.ToID
 	if secondID != firstID && secondID < firstID {
 		firstID, secondID = secondID, firstID
 	}
-	firstPts, err := nextPtsTx(ctx, tx, firstID, date)
+	firstPts, err := nextPtsTx(ctx, tx, firstID, req.Date)
 	if err != nil {
 		return nil, 0, 0, err
 	}
 	secondPts := 0
 	if secondID != firstID {
-		secondPts, err = nextPtsTx(ctx, tx, secondID, date)
+		secondPts, err = nextPtsTx(ctx, tx, secondID, req.Date)
 		if err != nil {
 			return nil, 0, 0, err
 		}
 	}
 	fromPts, toPts := firstPts, secondPts
-	if fromID != firstID {
+	if req.FromID != firstID {
 		fromPts, toPts = secondPts, firstPts
 	}
-	if err := appendUpdateTx(ctx, tx, fromID, fromPts, date, UpdateKindNewMessage, id, toID); err != nil {
+	if err := appendUpdateTx(ctx, tx, req.FromID, fromPts, req.Date, UpdateKindNewMessage, id, req.ToID); err != nil {
 		return nil, 0, 0, err
 	}
-	if toID != fromID {
-		if err := appendUpdateTx(ctx, tx, toID, toPts, date, UpdateKindNewMessage, id, fromID); err != nil {
+	if req.ToID != req.FromID {
+		if err := appendUpdateTx(ctx, tx, req.ToID, toPts, req.Date, UpdateKindNewMessage, id, req.FromID); err != nil {
 			return nil, 0, 0, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, 0, 0, err
 	}
-	return &Message{ID: id, FromID: fromID, ToID: toID, Date: date, ServiceAction: action, Reply: ReplyInfo{MsgID: replyTo}}, fromPts, toPts, nil
+	return &Message{
+		ID: id, FromID: req.FromID, ToID: req.ToID, Date: req.Date,
+		ServiceAction: req.Action, ActionInt: req.ActionInt, ActionLong: req.ActionLong,
+		MediaKind: req.MediaKind, MediaID: req.MediaID, Reply: ReplyInfo{MsgID: req.ReplyTo},
+	}, fromPts, toPts, nil
 }
 
 func (s *Store) GetMessageInConv(ctx context.Context, userID, peerID, msgID int64) (*Message, error) {

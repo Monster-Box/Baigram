@@ -254,6 +254,23 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			PRIMARY KEY (owner_id, contact_id),
 			KEY idx_contact (contact_id, owner_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS contact_avatars (
+			owner_id BIGINT NOT NULL,
+			target_id BIGINT NOT NULL,
+			photo_id BIGINT NOT NULL DEFAULT 0,
+			date INT NOT NULL DEFAULT 0,
+			PRIMARY KEY (owner_id, target_id),
+			KEY idx_photo (photo_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS birthday_suggestions (
+			owner_id BIGINT NOT NULL,
+			target_id BIGINT NOT NULL,
+			day INT NOT NULL DEFAULT 0,
+			month INT NOT NULL DEFAULT 0,
+			year INT NOT NULL DEFAULT 0,
+			date INT NOT NULL DEFAULT 0,
+			PRIMARY KEY (owner_id, target_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range schema {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -275,10 +292,13 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE users ADD COLUMN access_hash BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD UNIQUE KEY uk_username (username)`,
 		`ALTER TABLE messages ADD COLUMN service_action INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN action_int INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN action_long BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN reply_to_id BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN silent TINYINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN random_id BIGINT DEFAULT NULL`,
 		`ALTER TABLE messages ADD UNIQUE KEY uk_from_random (from_id, random_id)`,
+		`ALTER TABLE contact_avatars ADD KEY idx_photo (photo_id)`,
 	}
 	for _, ddl := range columns {
 		if err := s.addColumn(ctx, ddl); err != nil {

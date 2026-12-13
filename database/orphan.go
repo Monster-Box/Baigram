@@ -92,6 +92,7 @@ func (s *Store) DeleteOrphanPhotos(ctx context.Context, before time.Time, limit 
 		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='photo' AND s.media_id=p.id)
 		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='photo' AND s.reply_media_id=p.id)
 		   AND NOT EXISTS (SELECT 1 FROM users u WHERE u.profile_photo_id=p.id)
+		   AND NOT EXISTS (SELECT 1 FROM contact_avatars c WHERE c.photo_id=p.id)
 		 ORDER BY p.created_at LIMIT ? FOR UPDATE`, before, limit)
 	if err != nil {
 		return nil, err

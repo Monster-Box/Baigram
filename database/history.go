@@ -6,9 +6,9 @@ import (
 	"errors"
 )
 
-const messageCols = `id, from_id, to_id, text, date, service_action, reply_to_id, reply_peer_id, reply_story_id, quote_text, quote_entities, quote_offset, reply_external, reply_media_kind, reply_media_id, reply_media_flags, silent, random_id, media_kind, media_id, media_flags, grouped_id, entities, edit_date`
+const messageCols = `id, from_id, to_id, text, date, service_action, action_int, action_long, reply_to_id, reply_peer_id, reply_story_id, quote_text, quote_entities, quote_offset, reply_external, reply_media_kind, reply_media_id, reply_media_flags, silent, random_id, media_kind, media_id, media_flags, grouped_id, entities, edit_date`
 
-const messageColsM = `m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.reply_to_id, m.reply_peer_id, m.reply_story_id, m.quote_text, m.quote_entities, m.quote_offset, m.reply_external, m.reply_media_kind, m.reply_media_id, m.reply_media_flags, m.silent, m.random_id, m.media_kind, m.media_id, m.media_flags, m.grouped_id, m.entities, m.edit_date`
+const messageColsM = `m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.action_int, m.action_long, m.reply_to_id, m.reply_peer_id, m.reply_story_id, m.quote_text, m.quote_entities, m.quote_offset, m.reply_external, m.reply_media_kind, m.reply_media_id, m.reply_media_flags, m.silent, m.random_id, m.media_kind, m.media_id, m.media_flags, m.grouped_id, m.entities, m.edit_date`
 
 const hiddenFilter = ` AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)`
 
