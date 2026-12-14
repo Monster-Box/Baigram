@@ -88,8 +88,8 @@ type v1Dispatch struct {
 	userConns map[int64]map[uint64]*Conn
 	connUser  map[uint64]int64
 
-	onUserOnline  func(userID int64)
-	onUserOffline func(userID int64)
+	onUserOnline     func(userID int64)
+	onSessionOffline func(userID int64, rawAuthKeyID [8]byte, sessionID int64, lastForUser bool)
 
 	httpHSMu sync.Mutex
 	httpHS   map[string]*httpHandshakeState
@@ -557,6 +557,14 @@ func (d *v1Dispatch) pushToUser(userID int64, obj bin.Object) int {
 
 // pushToUserKeys encrypts obj for the listed auth keys of userID; nil keys means every session.
 func (d *v1Dispatch) pushToUserKeys(userID int64, keys []string, obj bin.Object) int {
+	return d.pushTargets(userID, keys, nil, obj)
+}
+
+func (d *v1Dispatch) pushToSession(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int {
+	return d.pushTargets(userID, []string{authKeyIDHex}, &sessionID, obj)
+}
+
+func (d *v1Dispatch) pushTargets(userID int64, keys []string, sessionFilter *int64, obj bin.Object) int {
 	if obj == nil {
 		return 0
 	}
@@ -584,10 +592,8 @@ func (d *v1Dispatch) pushToUserKeys(userID int64, keys []string, obj bin.Object)
 		if key == (sessionKey{}) {
 			continue
 		}
-		if filter != nil {
-			if _, ok := filter[strings.ToLower(key.AuthKeyID)]; !ok {
-				continue
-			}
+		if sessionFilter != nil && key.SessionID != *sessionFilter {
+			continue
 		}
 		targets = append(targets, target{conn: conn, authKeyID: key.AuthKeyID, sessionID: key.SessionID})
 	}
@@ -603,6 +609,13 @@ func (d *v1Dispatch) pushToUserKeys(userID int64, keys []string, obj bin.Object)
 		sess, err := d.sessions.GetSessionByAuthKeyID(raw)
 		if err != nil || sess == nil || sess.UserID() != userID {
 			continue
+		}
+		if filter != nil {
+			_, byKey := filter[strings.ToLower(t.authKeyID)]
+			_, byIdentity := filter[strings.ToLower(strings.TrimSpace(sess.IdentityKeyHex()))]
+			if !byKey && !byIdentity {
+				continue
+			}
 		}
 		layer := layerx.Layer(sess.Layer())
 		if !layerx.Known(layer) {
@@ -656,7 +669,11 @@ func (d *v1Dispatch) syncConnUser(c *Conn, userID int64) {
 			}
 		}
 	}
-	d.connUser[c.ID()] = userID
+	if userID == 0 {
+		delete(d.connUser, c.ID())
+	} else {
+		d.connUser[c.ID()] = userID
+	}
 	first := false
 	if userID != 0 {
 		set := d.userConns[userID]
@@ -674,14 +691,67 @@ func (d *v1Dispatch) syncConnUser(c *Conn, userID int64) {
 	}
 }
 
+func (d *v1Dispatch) bindSessionUser(userID int64, authKeyIDHex string, sessionID int64) int {
+	authKeyIDHex = strings.ToLower(strings.TrimSpace(authKeyIDHex))
+	if sessionID == -1 && userID == 0 {
+		d.ownerMu.Lock()
+		conns := make([]*Conn, 0, 4)
+		for key, conn := range d.owners {
+			if key.AuthKeyID == authKeyIDHex && conn != nil {
+				conns = append(conns, conn)
+			}
+		}
+		d.ownerMu.Unlock()
+		for _, conn := range conns {
+			d.syncConnUser(conn, 0)
+		}
+		return len(conns)
+	}
+	key := sessionKey{AuthKeyID: authKeyIDHex, SessionID: sessionID}
+	d.ownerMu.Lock()
+	conn := d.owners[key]
+	d.ownerMu.Unlock()
+	if conn == nil {
+		return 0
+	}
+	d.syncConnUser(conn, userID)
+	return 1
+}
+
+func (d *v1Dispatch) onlineUserIDsForCandidates(ids []int64, limit int) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	d.ownerMu.Lock()
+	defer d.ownerMu.Unlock()
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id == 0 || len(d.userConns[id]) == 0 {
+			continue
+		}
+		out = append(out, id)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 // OnClose drops per-connection state, session itself survives.
 func (d *v1Dispatch) OnClose(c *Conn) {
 	d.ownerMu.Lock()
-	if c.ownerKey != (sessionKey{}) && d.owners[c.ownerKey] == c {
-		delete(d.owners, c.ownerKey)
+	key := c.ownerKey
+	replaced := false
+	if key != (sessionKey{}) {
+		if d.owners[key] == c {
+			delete(d.owners, key)
+		} else if d.owners[key] != nil {
+			replaced = true
+		}
 	}
-	var gone int64
-	if uid := d.connUser[c.ID()]; uid != 0 {
+	var uid, gone int64
+	uid = d.connUser[c.ID()]
+	if uid != 0 {
 		if set := d.userConns[uid]; set != nil {
 			delete(set, c.ID())
 			if len(set) == 0 {
@@ -692,8 +762,12 @@ func (d *v1Dispatch) OnClose(c *Conn) {
 		delete(d.connUser, c.ID())
 	}
 	d.ownerMu.Unlock()
-	if gone != 0 && d.onUserOffline != nil {
-		go d.onUserOffline(gone)
+	if uid != 0 && !replaced && d.onSessionOffline != nil {
+		var rawID [8]byte
+		if raw, err := hex.DecodeString(key.AuthKeyID); err == nil && len(raw) == 8 {
+			copy(rawID[:], raw)
+		}
+		d.onSessionOffline(uid, rawID, key.SessionID, gone == uid)
 	}
 	c.indexedUser.Store(0)
 	d.binding.Unbind(c.ID())

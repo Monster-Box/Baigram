@@ -44,6 +44,7 @@ func registerBindTempAuthKeyHandler(d *Dispatcher) {
 		//fix: the temp session inherits the login from its perm key
 		if perm := d.permSessionFor(sess); perm != nil && perm.UserID() != 0 {
 			sess.SetUserID(perm.UserID())
+			d.afterTempKeyBound(ctx, sess)
 		}
 
 		d.log.Debug("rpc: bind temp auth key", "tmp", tmpHex, "perm", permHex)

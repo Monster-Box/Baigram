@@ -164,6 +164,27 @@ func (s *Server) PushToUserKeys(userID int64, keys []string, obj bin.Object) int
 	return s.v1.pushToUserKeys(userID, keys, obj)
 }
 
+func (s *Server) PushToSession(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int {
+	if s.v1 == nil {
+		return 0
+	}
+	return s.v1.pushToSession(userID, authKeyIDHex, sessionID, obj)
+}
+
+func (s *Server) BindSessionUser(userID int64, authKeyIDHex string, sessionID int64) int {
+	if s.v1 == nil {
+		return 0
+	}
+	return s.v1.bindSessionUser(userID, authKeyIDHex, sessionID)
+}
+
+func (s *Server) OnlineUserIDsForCandidates(ids []int64, limit int) []int64 {
+	if s.v1 == nil {
+		return nil
+	}
+	return s.v1.onlineUserIDsForCandidates(ids, limit)
+}
+
 // RegisterStoredAuthKey restores a persisted permanent key before Start.
 func (s *Server) RegisterStoredAuthKey(k mtp.StoredAuthKey) (*mtp.Session, error) {
 	return s.sessions.RegisterStored(k)
@@ -215,12 +236,12 @@ func (s *Server) CloseConnsForKeyIDs(keys []string) int {
 	return closed
 }
 
-func (s *Server) SetPresenceHooks(onConn, offConn func(userID int64)) {
+func (s *Server) SetPresenceHooks(onConn func(userID int64), offSession func(userID int64, rawAuthKeyID [8]byte, sessionID int64, lastForUser bool)) {
 	if s.v1 == nil {
 		return
 	}
 	s.v1.onUserOnline = onConn
-	s.v1.onUserOffline = offConn
+	s.v1.onSessionOffline = offSession
 }
 
 // Start binds both listeners and launches the loops. Non blocking.

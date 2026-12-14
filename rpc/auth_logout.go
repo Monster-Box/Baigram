@@ -4,9 +4,12 @@ package rpc
 import (
 	"context"
 	"encoding/hex"
+	"time"
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
 )
 
 func (d *Dispatcher) removeKeySessions(hexes []string) {
@@ -104,6 +107,16 @@ func (d *Dispatcher) onAuthLogOut(ctx context.Context) (*tg.AuthLoggedOut, error
 	}
 
 	removed := append([]string{keyHex}, temps...)
+	if userID := sess.UserID(); userID != 0 {
+		d.setPresenceFromContext(ctx, st, userID, true, presencePersistSync)
+		d.presence.clearSessionsForAuthKeys(removed)
+		if key, ok := presenceSessionKeyFromContext(ctx); ok {
+			d.presence.clearSession(key)
+		}
+		d.unbindPresenceConns(removed)
+		status := d.userPresenceStatus(&database.User{ID: userID, LastSeenAt: int64(time.Now().Unix())})
+		d.pushUserStatus(ctx, st, userID, status)
+	}
 	d.forgetTempBindings(removed...)
 	//fix: 登出也要断连接, 延迟到回包之后再关
 	if d.closeConns != nil {

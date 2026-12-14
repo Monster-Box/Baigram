@@ -50,8 +50,8 @@ func Open(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("open mysql: %w", err)
 	}
 	//以下按照实际需求修改
-	db.SetMaxOpenConns(32)//32可能更符合生产
-	db.SetMaxIdleConns(12)//给12条，符合并发需求
+	db.SetMaxOpenConns(32) //32可能更符合生产
+	db.SetMaxIdleConns(12) //给12条，符合并发需求
 	db.SetConnMaxLifetime(30 * time.Minute)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -124,6 +124,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			profile_photo_id BIGINT NOT NULL DEFAULT 0,
 			profile_photo_dc INT NOT NULL DEFAULT 0,
 			profile_photo_thumb MEDIUMBLOB DEFAULT NULL,
+			last_seen_at BIGINT NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -321,6 +322,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	}
 	columns := []string{
 		`ALTER TABLE auth_keys ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN last_seen_at BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN bio VARCHAR(140) NOT NULL DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN birthday_day TINYINT UNSIGNED NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN birthday_month TINYINT UNSIGNED NOT NULL DEFAULT 0`,

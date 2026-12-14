@@ -304,9 +304,12 @@ func main() {
 	dispatcher.SetSessions(s.SessionManager())
 	dispatcher.SetPusher(s.PushToUser)
 	dispatcher.SetKeyPusher(s.PushToUserKeys)
+	dispatcher.SetSessionPusher(s.PushToSession)
+	dispatcher.SetSessionUserBinder(s.BindSessionUser)
+	dispatcher.SetOnlineUsers(s.OnlineUserIDsForCandidates)
 	dispatcher.SetLiveConn(s.HasUserConn)
 	dispatcher.SetConnCloser(s.CloseConnsForKeyIDs)
-	s.SetPresenceHooks(dispatcher.UserConnected, dispatcher.UserDisconnected)
+	s.SetPresenceHooks(dispatcher.UserConnected, dispatcher.SessionOffline)
 	s.SessionManager().SetPersister(func(k *mtp.AuthKeyInfo) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -431,6 +434,7 @@ func main() {
 
 	janitorCtx, janitorCancel := context.WithCancel(context.Background())
 	defer janitorCancel()
+	dispatcher.StartPresenceWorkers(janitorCtx)
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
 		defer t.Stop()
@@ -575,7 +579,6 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) //timeout
 	defer cancel()
 	scheduledCancel()
-	dispatcher.Close()
 	if adminHTTP != nil {
 		if err := adminHTTP.Shutdown(ctx); err != nil {
 			slog.Warn("admin shutdown", "err", err)
@@ -584,6 +587,8 @@ func main() {
 	if err := s.Shutdown(ctx); err != nil {
 		slog.Error("bye", "err", err) //关闭打印日志
 	}
+	janitorCancel()
+	dispatcher.Close()
 	if geoDB != nil {
 		if err := geoDB.Close(); err != nil {
 			slog.Warn("geoip close", "err", err)

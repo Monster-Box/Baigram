@@ -328,11 +328,6 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 	case found && row.UserID == u.ID:
 		d.putAuthz(permKeyHex, authzEntry{userID: row.UserID, hash: row.Hash})
 	}
-	if err := st.MarkOnline(ctx, u.ID); err != nil {
-		d.log.Warn("rpc: mark online", "user_id", u.ID, "err", err)
-	}
-	d.invalidatePresence(u.ID)
-	d.broadcastUserStatus(ctx, st, u.ID)
 	d.log.Debug("rpc: login bound authorization", "user_id", u.ID, "auth_key_id", permKeyHex, "hash", hash,
 		"device", sanitizeAuthorizationText(deviceModel, 128), "platform", authorizationPlatform(apiID),
 		"app_version", sanitizeAuthorizationText(appVersion, 64), "api_id", apiID)
@@ -341,6 +336,8 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 	if sess != perm {
 		sess.SetUserID(u.ID)
 	}
+	d.bindPresenceConnUser(ctx, u.ID)
+	d.announceSessionOnline(ctx, u.ID)
 	return nil
 }
 

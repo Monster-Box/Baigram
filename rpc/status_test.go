@@ -54,6 +54,8 @@ func TestOnlineStatusPrivacy(t *testing.T) {
 	st := openTestStore(t)
 	d := NewDispatcher(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	d.SetStore(st)
+	d.SetOnlineUsers(func(ids []int64, _ int) []int64 { return ids })
+	t.Cleanup(d.Close)
 	ctx := context.Background()
 
 	alice := newTestUser(t, st, "A")
@@ -89,21 +91,27 @@ func TestOnlineStatusPrivacy(t *testing.T) {
 		Key:   &tg.InputPrivacyKeyStatusTimestamp{},
 		Rules: []tg.InputPrivacyRuleClass{&tg.InputPrivacyValueDisallowAll{}},
 	})
+	if _, ok := lastPushedStatus(t, pushes, bob.ID).(*tg.UserStatusRecently); !ok {
+		t.Fatalf("privacy refresh push=%#v, want recently", lastPushedStatus(t, pushes, bob.ID))
+	}
+	mu.Lock()
+	pushes[bob.ID] = nil
+	mu.Unlock()
 	callRPCAs(t, d, testSession(alice.ID), &tg.AccountUpdateStatusRequest{Offline: true})
 
 	if _, ok := userStatusOf(t, d, bob, alice).(*tg.UserStatusRecently); !ok {
 		t.Fatalf("bob sees hidden status as %T, want recently", userStatusOf(t, d, bob, alice))
-	}
-	if _, ok := lastPushedStatus(t, pushes, bob.ID).(*tg.UserStatusRecently); !ok {
-		t.Fatalf("bob push status=%#v, want recently", lastPushedStatus(t, pushes, bob.ID))
 	}
 	if _, ok := userStatusOf(t, d, alice, alice).(*tg.UserStatusOnline); !ok {
 		t.Fatalf("self status is %T, want online", userStatusOf(t, d, alice, alice))
 	}
 
 	d.UserDisconnected(alice.ID)
-	if _, ok := lastPushedStatus(t, pushes, bob.ID).(*tg.UserStatusRecently); !ok {
-		t.Fatalf("disconnect push status=%#v, want hidden recently", lastPushedStatus(t, pushes, bob.ID))
+	mu.Lock()
+	hiddenPushes := append([]bin.Object(nil), pushes[bob.ID]...)
+	mu.Unlock()
+	if len(hiddenPushes) != 0 {
+		t.Fatalf("hidden peer received %d exact status pushes: %#v", len(hiddenPushes), hiddenPushes)
 	}
 }
 

@@ -26,22 +26,26 @@ type privacyCacheEntry struct {
 }
 
 type privacyRulesCache struct {
-	mu    sync.Mutex
-	items map[int64]privacyCacheEntry
-	sf    singleflight.Group
+	mu      sync.Mutex
+	items   map[int64]privacyCacheEntry
+	version map[int64]uint64
+	sf      singleflight.Group
 }
 
 func newPrivacyRulesCache() *privacyRulesCache {
-	return &privacyRulesCache{items: make(map[int64]privacyCacheEntry)}
+	return &privacyRulesCache{items: make(map[int64]privacyCacheEntry), version: make(map[int64]uint64)}
 }
 
-func (c *privacyRulesCache) store(ownerID int64, rules map[string][]database.PrivacyRule) {
+func (c *privacyRulesCache) storeIfCurrent(ownerID int64, gen uint64, rules map[string][]database.PrivacyRule) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.version[ownerID] != gen {
+		return
+	}
 	if len(c.items) >= privacyCacheEntries {
 		c.pruneLocked()
 	}
 	c.items[ownerID] = privacyCacheEntry{rules: rules, expires: time.Now().Add(privacyCacheTTL)}
-	c.mu.Unlock()
 }
 
 func (c *privacyRulesCache) get(ctx context.Context, st *database.Store, ownerID int64) (map[string][]database.PrivacyRule, error) {
@@ -51,20 +55,23 @@ func (c *privacyRulesCache) get(ctx context.Context, st *database.Store, ownerID
 		c.mu.Unlock()
 		return rules, nil
 	}
+	gen := c.version[ownerID]
 	c.mu.Unlock()
 
-	v, err, _ := c.sf.Do("p"+strconv.FormatInt(ownerID, 10), func() (any, error) {
+	key := "p" + strconv.FormatInt(ownerID, 10) + ":" + strconv.FormatUint(gen, 10)
+	v, err, _ := c.sf.Do(key, func() (any, error) {
 		c.mu.Lock()
 		if e, ok := c.items[ownerID]; ok && time.Now().Before(e.expires) {
 			c.mu.Unlock()
 			return e.rules, nil
 		}
+		gen := c.version[ownerID]
 		c.mu.Unlock()
 		rules, err := st.PrivacyRulesForOwner(ctx, ownerID)
 		if err != nil {
 			return nil, err
 		}
-		c.store(ownerID, rules)
+		c.storeIfCurrent(ownerID, gen, rules)
 		return rules, nil
 	})
 	if err != nil {
@@ -75,6 +82,7 @@ func (c *privacyRulesCache) get(ctx context.Context, st *database.Store, ownerID
 
 func (c *privacyRulesCache) warm(ctx context.Context, st *database.Store, ownerIDs []int64) {
 	var misses []int64
+	gens := make(map[int64]uint64)
 	now := time.Now()
 	c.mu.Lock()
 	for _, id := range ownerIDs {
@@ -85,6 +93,7 @@ func (c *privacyRulesCache) warm(ctx context.Context, st *database.Store, ownerI
 			continue
 		}
 		misses = append(misses, id)
+		gens[id] = c.version[id]
 	}
 	c.mu.Unlock()
 	if len(misses) == 0 {
@@ -99,13 +108,14 @@ func (c *privacyRulesCache) warm(ctx context.Context, st *database.Store, ownerI
 		if rules == nil {
 			rules = map[string][]database.PrivacyRule{}
 		}
-		c.store(id, rules)
+		c.storeIfCurrent(id, gens[id], rules)
 	}
 }
 
 func (c *privacyRulesCache) invalidate(ownerID int64) {
 	c.mu.Lock()
 	delete(c.items, ownerID)
+	c.version[ownerID]++
 	c.mu.Unlock()
 }
 
@@ -226,6 +236,9 @@ func registerPrivacyHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		d.invalidatePrivacy(userID)
+		if key == database.PrivacyKeyStatusTimestamp {
+			d.pushStatusPrivacyRefresh(ctx, st, userID)
+		}
 		return d.privacyRulesResponse(ctx, st, userID, rules)
 	}); err != nil {
 		d.log.Warn("rpc: register setPrivacy", "err", err)

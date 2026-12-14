@@ -10,129 +10,55 @@ import (
 	"github.com/Monster-Box/Baigram/database"
 )
 
-const (
-	lastSeenRecently = 3 * 24 * 3600
-	lastSeenWeek     = 7 * 24 * 3600
-	lastSeenMonth    = 30 * 24 * 3600
-	onlineStatusTTL  = 300
-	presenceCacheTTL = time.Second
-)
-
-type presenceEntry struct {
-	online     bool
-	lastActive int
-	expires    time.Time
-}
-
-func (d *Dispatcher) SetLiveConn(f func(userID int64) bool) { d.liveConn = f }
-
-func (d *Dispatcher) invalidatePresence(userID int64) {
-	d.presenceMu.Lock()
-	delete(d.presenceCache, userID)
-	d.presenceMu.Unlock()
-}
-
-func (d *Dispatcher) userPresence(ctx context.Context, st *database.Store, userID int64) (bool, int) {
-	now := time.Now()
-	d.presenceMu.Lock()
-	if e, ok := d.presenceCache[userID]; ok && now.Before(e.expires) {
-		d.presenceMu.Unlock()
-		return e.online, e.lastActive
+func (d *Dispatcher) statusForUser(ctx context.Context, st *database.Store, u *database.User, viewerID int64) tg.UserStatusClass {
+	if u == nil {
+		return userStatusTL(userStatus{Kind: presenceRecently})
 	}
-	d.presenceMu.Unlock()
-
-	p := st.Presence(ctx, userID)
-	var online bool
-	switch {
-	case p.Online:
-		online = true
-	case p.ExplicitOffline:
-		online = false
-	default:
-		online = d.liveConn != nil && d.liveConn(userID)
+	now := int(time.Now().Unix())
+	if u.ID == viewerID {
+		return userStatusTL(userStatus{Kind: presenceOnline, Expires: now + int(userOnlineTTL/time.Second)})
 	}
-
-	d.presenceMu.Lock()
-	d.presenceCache[userID] = presenceEntry{online: online, lastActive: p.LastActive, expires: now.Add(presenceCacheTTL)}
-	d.presenceMu.Unlock()
-	return online, p.LastActive
-}
-
-func userStatusClass(online bool, lastActive int, hidden bool) tg.UserStatusClass {
-	if hidden {
-		switch age := time.Now().Unix() - int64(lastActive); {
-		case lastActive > 0 && age < lastSeenRecently:
-			return &tg.UserStatusRecently{}
-		case lastActive > 0 && age < lastSeenWeek:
-			return &tg.UserStatusLastWeek{}
-		case lastActive > 0 && age < lastSeenMonth:
-			return &tg.UserStatusLastMonth{}
-		default:
-			return &tg.UserStatusEmpty{}
+	visible := true
+	if st != nil {
+		allowed, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, database.PrivacyKeyStatusTimestamp)
+		if err != nil || !allowed {
+			visible = false
 		}
 	}
-	if online {
-		return &tg.UserStatusOnline{Expires: int(time.Now().Unix()) + onlineStatusTTL}
+	if !visible {
+		return userStatusTL(approximateUserStatus(int(u.LastSeenAt), now))
 	}
-	if lastActive > 0 {
-		return &tg.UserStatusOffline{WasOnline: lastActive}
-	}
-	return &tg.UserStatusEmpty{}
+	return userStatusTL(d.userPresenceStatus(u))
 }
 
 func (d *Dispatcher) statusFor(ctx context.Context, st *database.Store, ownerID, viewerID int64) tg.UserStatusClass {
-	online, lastActive := d.userPresence(ctx, st, ownerID)
 	if ownerID == viewerID {
-		return userStatusClass(true, lastActive, false)
+		return d.statusForUser(ctx, st, &database.User{ID: ownerID}, viewerID)
 	}
-	hidden := false
-	allowed, err := d.canViewPrivacy(ctx, st, ownerID, viewerID, database.PrivacyKeyStatusTimestamp)
-	if err != nil || !allowed {
-		hidden = true
+	u := &database.User{ID: ownerID}
+	if st != nil {
+		if row, err := st.GetUserByID(ctx, ownerID); err == nil && row != nil {
+			u = row
+		}
 	}
-	return userStatusClass(online, lastActive, hidden)
-}
-
-func (d *Dispatcher) broadcastUserStatus(ctx context.Context, st *database.Store, userID int64) {
-	peers, err := st.ConversationPeers(ctx, userID)
-	if err != nil {
-		return
-	}
-	date := int(time.Now().Unix())
-	for _, peerID := range peers {
-		d.pushToUser(peerID, &tg.Updates{
-			Updates: []tg.UpdateClass{&tg.UpdateUserStatus{
-				UserID: userID,
-				Status: d.statusFor(ctx, st, userID, peerID),
-			}},
-			Users: []tg.UserClass{},
-			Chats: []tg.ChatClass{},
-			Date:  date,
-			Seq:   0,
-		})
-	}
+	return d.statusForUser(ctx, st, u, viewerID)
 }
 
 func (d *Dispatcher) UserConnected(userID int64) {
-	if d.store == nil || userID == 0 {
+	if userID == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = d.store.ClearOffline(ctx, userID)
+	d.presence.cancelOfflineTimer(userID)
 	d.invalidatePresence(userID)
 	go d.dispatchOnlineScheduledFor(userID)
 }
 
 func (d *Dispatcher) UserDisconnected(userID int64) {
-	if d.store == nil || userID == 0 {
+	if userID == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = d.store.SetOffline(ctx, userID)
-	d.invalidatePresence(userID)
-	d.broadcastUserStatus(ctx, d.store, userID)
+	d.presence.clearUser(userID)
+	d.sessionOfflineAt(userID, [8]byte{}, 0, true, int(time.Now().Unix()))
 }
 
 func registerStatusHandlers(d *Dispatcher) {
@@ -149,13 +75,8 @@ func registerStatusHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		if req.Offline {
-			_ = st.SetOffline(ctx, userID)
-		} else {
-			_ = st.MarkOnline(ctx, userID)
-		}
-		d.invalidatePresence(userID)
-		d.broadcastUserStatus(ctx, st, userID)
+		status, _ := d.setPresenceFromContext(ctx, st, userID, req.Offline, presencePersistSync)
+		d.pushUserStatus(ctx, st, userID, status)
 		return &tg.BoolTrue{}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register account.updateStatus", "err", err)

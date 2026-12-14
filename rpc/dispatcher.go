@@ -61,10 +61,19 @@ type Dispatcher struct {
 	rpcSlots          chan struct{}
 	push              func(userID int64, obj bin.Object) int
 	pushKeys          func(userID int64, keys []string, obj bin.Object) int
+	sessionPush       func(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int
+	userBinder        func(userID int64, authKeyIDHex string, sessionID int64) int
 	pushLanes         []chan func()
 	liveConn          func(userID int64) bool
-	presenceMu        sync.Mutex
-	presenceCache     map[int64]presenceEntry
+	onlineUsers       func(candidateIDs []int64, limit int) []int64
+	presence          *presenceTracker
+	candidateMu       sync.Mutex
+	candidateCache    map[int64]presenceCandidateEntry
+	lastSeenMu        sync.Mutex
+	lastSeenStamp     map[int64]int64
+	lastSeenPending   map[int64]int
+	lastSeenWake      chan struct{}
+	lastSeenFailUntil time.Time
 	onlineSweepMu     sync.Mutex
 	onlineSweepCursor int64
 
@@ -86,9 +95,13 @@ type Dispatcher struct {
 	geoResolver GeoResolver
 
 	//fix: 撤销定时器统一管理, 退出时可取消
-	timerCtx    context.Context
-	timerCancel context.CancelFunc
-	timerWG     sync.WaitGroup
+	timerCtx        context.Context
+	timerCancel     context.CancelFunc
+	timerWG         sync.WaitGroup
+	presenceCancel  context.CancelFunc
+	presenceGoMu    sync.Mutex
+	presenceClosing bool
+	presenceWG      sync.WaitGroup
 }
 
 // afterFunc 受 Dispatcher 生命周期约束的延时任务
@@ -108,11 +121,33 @@ func (d *Dispatcher) afterFunc(delay time.Duration, fn func()) {
 }
 
 // Close 取消所有待执行的延时任务
+func (d *Dispatcher) goPresence(fn func()) {
+	d.presenceGoMu.Lock()
+	if d.presenceClosing {
+		d.presenceGoMu.Unlock()
+		return
+	}
+	d.presenceWG.Add(1)
+	d.presenceGoMu.Unlock()
+	go func() {
+		defer d.presenceWG.Done()
+		fn()
+	}()
+}
+
 func (d *Dispatcher) Close() {
+	d.presenceGoMu.Lock()
+	d.presenceClosing = true
+	d.presenceGoMu.Unlock()
+	if d.presenceCancel != nil {
+		d.presenceCancel()
+	}
 	if d.timerCancel != nil {
 		d.timerCancel()
 	}
+	d.presence.close()
 	d.timerWG.Wait()
+	d.presenceWG.Wait()
 }
 
 func NewDispatcher(log *slog.Logger) *Dispatcher {
@@ -131,7 +166,11 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		pins:                   newPinCache(),
 		contacts:               newContactsCache(),
 		privacy:                newPrivacyRulesCache(),
-		presenceCache:          make(map[int64]presenceEntry),
+		presence:               newPresenceTracker(),
+		candidateCache:         make(map[int64]presenceCandidateEntry),
+		lastSeenStamp:          make(map[int64]int64),
+		lastSeenPending:        make(map[int64]int),
+		lastSeenWake:           make(chan struct{}, 1),
 		authz:                  make(map[string]authzEntry),
 		lastTouch:              make(map[string]time.Time),
 		touchEvery:             time.Minute,
@@ -251,6 +290,7 @@ func unzipLimited(data []byte) ([]byte, error) {
 func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, rpcHandlerTimeout)
 	defer cancel()
+	ctx = withPresenceSession(ctx, sess, env)
 	select {
 	case d.rpcSlots <- struct{}{}:
 		defer func() { <-d.rpcSlots }()
@@ -275,6 +315,9 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 			return mtp.RPCResult(msgID, mtp.RPCError(401, "AUTH_KEY_UNREGISTERED")), nil
 		}
 		d.touchAuthorization(ctx, sess)
+		if !skipPresenceAnnounce(sym) {
+			d.announceSessionOnline(ctx, sess.UserID())
+		}
 	}
 
 	//capture layer from invokeWithLayer wrapper if present

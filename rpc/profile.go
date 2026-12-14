@@ -134,7 +134,7 @@ func (d *Dispatcher) userTLFor(ctx context.Context, st *database.Store, u *datab
 	if override != nil {
 		markPersonalPhoto(user)
 	}
-	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
+	user.SetStatus(d.statusForUser(ctx, st, u, viewerID))
 	applySelfLangCode(ctx, user, u.ID == viewerID)
 	return user
 }
@@ -162,7 +162,7 @@ func (d *Dispatcher) userTLVisibleFor(ctx context.Context, st *database.Store, u
 	if override != nil {
 		markPersonalPhoto(user)
 	}
-	user.SetStatus(d.statusFor(ctx, st, u.ID, viewerID))
+	user.SetStatus(d.statusForUser(ctx, st, u, viewerID))
 	applySelfLangCode(ctx, user, u.ID == viewerID)
 	return user
 }
