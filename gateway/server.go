@@ -171,6 +171,13 @@ func (s *Server) PushToSession(userID int64, authKeyIDHex string, sessionID int6
 	return s.v1.pushToSession(userID, authKeyIDHex, sessionID, obj)
 }
 
+func (s *Server) PushToUserExceptSession(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int {
+	if s.v1 == nil {
+		return 0
+	}
+	return s.v1.pushToUserExceptSession(userID, authKeyIDHex, sessionID, obj)
+}
+
 func (s *Server) BindSessionUser(userID int64, authKeyIDHex string, sessionID int64) int {
 	if s.v1 == nil {
 		return 0

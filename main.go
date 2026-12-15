@@ -22,6 +22,7 @@ import (
 	"github.com/Monster-Box/Baigram/geoip" //查询ip地理位置
 	"github.com/Monster-Box/Baigram/media"
 	"github.com/Monster-Box/Baigram/mtp"
+	"github.com/Monster-Box/Baigram/phone"
 	"github.com/Monster-Box/Baigram/rpc"
 )
 
@@ -225,8 +226,46 @@ func main() {
 	}
 	slog.Info("media storage ready", "driver", driver, "dir", mediaDir, "cache_mb", cacheMB)
 
+	relayEnabled := get("CALL_RELAY_ENABLE", "true") != "false" && get("CALL_RELAY_ENABLE", "true") != "0"
+	callRingTimeout := time.Duration(getInt("CALL_RING_TIMEOUT_SEC", 90)) * time.Second
+	callTombstoneTTL := time.Duration(getInt("CALL_TOMBSTONE_TTL_SEC", 60)) * time.Second
+	callMaxActivePerUser := getInt("CALL_MAX_ACTIVE_PER_USER", 4)
+	callRegistryMaxEntries := getInt("CALL_REGISTRY_MAX_ENTRIES", 10000)
+	callSignalingMaxBytes := getInt("CALL_SIGNALING_MAX_BYTES", 65536)
+	callSignalingRate := getInt("CALL_SIGNALING_RATE", 50)
+	callSignalingBytesRate := getInt("CALL_SIGNALING_BYTES_PER_SEC", 512*1024)
+	callMaxDuration := time.Duration(getInt("CALL_MAX_DURATION_SEC", 6*3600)) * time.Second
+	callForceRelay := get("CALL_FORCE_RELAY", "false") == "true" || get("CALL_FORCE_RELAY", "false") == "1"
+	var phoneOpts []phone.ServiceOption
+	if relayEnabled {
+		relay, err := phone.NewRelay(phone.RelayConfig{
+			ListenPort:         getInt("CALL_RELAY_UDP_PORT", 12400),
+			PublicIP:           get("CALL_RELAY_PUBLIC_IP", host),
+			Secret:             get("CALL_RELAY_SECRET", ""),
+			MinRelayPort:       getInt("CALL_RELAY_MIN_PORT", 12500),
+			MaxRelayPort:       getInt("CALL_RELAY_MAX_PORT", 12999),
+			CredentialLifetime: time.Duration(getInt("CALL_RELAY_CREDENTIAL_TTL_SEC", 6*3600)) * time.Second,
+			MaxAllocations:     getInt("CALL_RELAY_MAX_ALLOCATIONS", 2),
+		})
+		if err != nil {
+			slog.Error("relay init", "err", err)
+			os.Exit(1)
+		}
+		phoneOpts = append(phoneOpts, phone.UseRelay(relay))
+	}
 	dispatcher := rpc.NewDispatcher(nil)
 	dispatcher.SetStore(store)
+	dispatcher.SetPhoneService(phone.NewCallService(phone.Config{
+		RingWindow:        callRingTimeout,
+		TombstoneLife:     callTombstoneTTL,
+		CallDurationLimit: callMaxDuration,
+		UserCallLimit:     callMaxActivePerUser,
+		RegistryCapacity:  callRegistryMaxEntries,
+		SignalRateLimit:   callSignalingRate,
+		SignalByteLimit:   callSignalingBytesRate,
+	}, phoneOpts...))
+	dispatcher.SetCallForceRelay(callForceRelay)
+	dispatcher.SetCallSignalingMaxBytes(callSignalingMaxBytes)
 	//新增auth相关
 	dispatcher.SetAuthorizationLimits(authListLimit, authDefaultTTLDays, authTouchEvery, authFreshResetWindow)
 	var geoDB *geoip.Multi
@@ -305,6 +344,7 @@ func main() {
 	dispatcher.SetPusher(s.PushToUser)
 	dispatcher.SetKeyPusher(s.PushToUserKeys)
 	dispatcher.SetSessionPusher(s.PushToSession)
+	dispatcher.SetSessionExcluder(s.PushToUserExceptSession)
 	dispatcher.SetSessionUserBinder(s.BindSessionUser)
 	dispatcher.SetOnlineUsers(s.OnlineUserIDsForCandidates)
 	dispatcher.SetLiveConn(s.HasUserConn)
@@ -435,6 +475,7 @@ func main() {
 	janitorCtx, janitorCancel := context.WithCancel(context.Background())
 	defer janitorCancel()
 	dispatcher.StartPresenceWorkers(janitorCtx)
+	go dispatcher.RunPhoneExpiry(janitorCtx)
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
 		defer t.Stop()

@@ -557,14 +557,22 @@ func (d *v1Dispatch) pushToUser(userID int64, obj bin.Object) int {
 
 // pushToUserKeys encrypts obj for the listed auth keys of userID; nil keys means every session.
 func (d *v1Dispatch) pushToUserKeys(userID int64, keys []string, obj bin.Object) int {
-	return d.pushTargets(userID, keys, nil, obj)
+	return d.pushTargets(userID, keys, nil, nil, obj)
 }
 
 func (d *v1Dispatch) pushToSession(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int {
-	return d.pushTargets(userID, []string{authKeyIDHex}, &sessionID, obj)
+	return d.pushTargets(userID, []string{authKeyIDHex}, &sessionID, nil, obj)
 }
 
-func (d *v1Dispatch) pushTargets(userID int64, keys []string, sessionFilter *int64, obj bin.Object) int {
+func (d *v1Dispatch) pushToUserExceptSession(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int {
+	exclude := &sessionKey{AuthKeyID: strings.ToLower(strings.TrimSpace(authKeyIDHex)), SessionID: sessionID}
+	if exclude.AuthKeyID == "" || exclude.SessionID == 0 {
+		return d.pushToUser(userID, obj)
+	}
+	return d.pushTargets(userID, nil, nil, exclude, obj)
+}
+
+func (d *v1Dispatch) pushTargets(userID int64, keys []string, sessionFilter *int64, exclude *sessionKey, obj bin.Object) int {
 	if obj == nil {
 		return 0
 	}
@@ -609,6 +617,11 @@ func (d *v1Dispatch) pushTargets(userID int64, keys []string, sessionFilter *int
 		sess, err := d.sessions.GetSessionByAuthKeyID(raw)
 		if err != nil || sess == nil || sess.UserID() != userID {
 			continue
+		}
+		if exclude != nil && t.sessionID == exclude.SessionID {
+			if strings.EqualFold(t.authKeyID, exclude.AuthKeyID) || strings.EqualFold(strings.TrimSpace(sess.IdentityKeyHex()), exclude.AuthKeyID) {
+				continue
+			}
 		}
 		if filter != nil {
 			_, byKey := filter[strings.ToLower(t.authKeyID)]

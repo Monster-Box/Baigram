@@ -369,6 +369,8 @@ func (d *Dispatcher) serviceActionTL(ctx context.Context, st *database.Store, m 
 		return &tg.MessageActionSuggestBirthday{Birthday: b}
 	case layerx.Sym(pinActionPinMsg):
 		return &tg.MessageActionPinMessage{}
+	case layerx.Sym(phoneActionPhoneCall):
+		return decodePhoneCallServiceAction(m.ActionInt, m.ActionLong)
 	default:
 		return &tg.MessageActionEmpty{}
 	}

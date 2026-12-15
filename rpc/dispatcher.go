@@ -19,6 +19,7 @@ import (
 	"github.com/Monster-Box/Baigram/database"
 	"github.com/Monster-Box/Baigram/media"
 	"github.com/Monster-Box/Baigram/mtp"
+	"github.com/Monster-Box/Baigram/phone"
 )
 
 // default layer when client did not declare one
@@ -62,6 +63,7 @@ type Dispatcher struct {
 	push              func(userID int64, obj bin.Object) int
 	pushKeys          func(userID int64, keys []string, obj bin.Object) int
 	sessionPush       func(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int
+	sessionPushExcept func(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int
 	userBinder        func(userID int64, authKeyIDHex string, sessionID int64) int
 	pushLanes         []chan func()
 	liveConn          func(userID int64) bool
@@ -102,6 +104,16 @@ type Dispatcher struct {
 	presenceGoMu    sync.Mutex
 	presenceClosing bool
 	presenceWG      sync.WaitGroup
+
+	calls                 *phone.Service
+	callForceRelay        bool
+	callSignalingMaxBytes int
+	callNow               func() time.Time
+	callRateMu            sync.Mutex
+	callRate              map[int64]callRateWindow
+	callRateLastSweep     time.Time
+	callRequestLimit      int
+	callRequestWindow     time.Duration
 }
 
 // afterFunc 受 Dispatcher 生命周期约束的延时任务
@@ -148,6 +160,11 @@ func (d *Dispatcher) Close() {
 	d.presence.close()
 	d.timerWG.Wait()
 	d.presenceWG.Wait()
+	if d.calls != nil {
+		if err := d.calls.Shutdown(); err != nil {
+			d.log.Warn("phone shutdown", "err", err)
+		}
+	}
 }
 
 func NewDispatcher(log *slog.Logger) *Dispatcher {
@@ -176,6 +193,12 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		touchEvery:             time.Minute,
 		authorizationListLimit: 200,
 		confirmWindow:          authorizationConfirmWindow,
+		calls:                  phone.NewCallService(phone.Config{}),
+		callSignalingMaxBytes:  65536,
+		callNow:                time.Now,
+		callRate:               make(map[int64]callRateWindow),
+		callRequestLimit:       defaultCallRequestLimit,
+		callRequestWindow:      defaultCallRequestWindow,
 	}
 	d.timerCtx, d.timerCancel = context.WithCancel(context.Background())
 	registerAuthHandlers(d)
@@ -205,6 +228,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerEmptyDialogsHandlers(d)
 	registerLangPackHandlers(d)
 	registerTranslateHandler(d)
+	registerPhoneHandlers(d)
 	d.initPushLanes()
 	return d
 }
@@ -230,6 +254,30 @@ func (d *Dispatcher) SetPusher(p func(userID int64, obj bin.Object) int) { d.pus
 // SetKeyPusher installs the gateway hook that targets specific auth keys of a user.
 func (d *Dispatcher) SetKeyPusher(p func(userID int64, keys []string, obj bin.Object) int) {
 	d.pushKeys = p
+}
+
+func (d *Dispatcher) SetSessionExcluder(p func(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int) {
+	d.sessionPushExcept = p
+}
+
+func (d *Dispatcher) SetPhoneService(s *phone.Service) {
+	if s != nil {
+		d.calls = s
+	}
+}
+
+func (d *Dispatcher) SetCallForceRelay(v bool) { d.callForceRelay = v }
+
+func (d *Dispatcher) SetPhoneClock(fn func() time.Time) {
+	if fn != nil {
+		d.callNow = fn
+	}
+}
+
+func (d *Dispatcher) SetCallSignalingMaxBytes(n int) {
+	if n > 0 {
+		d.callSignalingMaxBytes = n
+	}
 }
 
 func (d *Dispatcher) pushToUser(userID int64, obj bin.Object) int {

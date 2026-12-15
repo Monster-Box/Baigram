@@ -8,6 +8,8 @@ require (
 	github.com/gotd/td v0.0.0-00010101000000-000000000000
 	github.com/minio/minio-go/v7 v7.0.81
 	github.com/oschwald/maxminddb-golang v1.13.1
+	github.com/pion/logging v0.2.4
+	github.com/pion/turn/v5 v5.0.12
 	github.com/redis/go-redis/v9 v9.5.1
 	golang.org/x/crypto v0.59.0
 	golang.org/x/image v0.31.0
@@ -34,9 +36,14 @@ require (
 	github.com/klauspost/compress v1.20.4 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.8 // indirect
 	github.com/minio/md5-simd v1.1.2 // indirect
+	github.com/pion/dtls/v3 v3.1.5 // indirect
+	github.com/pion/randutil v0.1.0 // indirect
+	github.com/pion/stun/v3 v3.1.6 // indirect
+	github.com/pion/transport/v4 v4.1.0 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/rs/xid v1.6.0 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
+	github.com/wlynxg/anet v0.0.5 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/net v0.62.0 // indirect
 )
