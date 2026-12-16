@@ -10,6 +10,7 @@ import (
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 
 	"github.com/Monster-Box/Baigram/database"
 )
@@ -228,6 +229,7 @@ func registerScheduledHandlers(d *Dispatcher) {
 			d.userTLFor(ctx, st, me, viewerID),
 			d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID),
 		}, viewerID, msg.Reply)
+		users = d.appendForwardUsers(ctx, st, users, viewerID, database.Message{FromID: msg.OwnerID, ToID: msg.PeerID, Forward: msg.Forward})
 		users = d.appendContactUser(ctx, st, users, viewerID, msg.MediaKind, msg.MediaID)
 		upd := &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(ctx, st, msg, viewerID)}},
@@ -244,34 +246,46 @@ func registerScheduledHandlers(d *Dispatcher) {
 }
 
 type scheduledSend struct {
-	randomID     int64
-	text         string
-	silent       bool
-	reply        database.ReplyInfo
-	mediaKind    string
-	mediaID      int64
-	mediaFlags   int
-	groupedID    int64
-	scheduleDate int
-	entities     []byte
+	randomID             int64
+	text                 string
+	silent               bool
+	reply                database.ReplyInfo
+	forward              database.MessageForward
+	forwardSourceID      int64
+	forwardSourcePeerID  int64
+	forwardDropCaptions  bool
+	forwardDropAuthor    bool
+	forwardSourceGroupID int64
+	mediaKind            string
+	mediaID              int64
+	mediaFlags           int
+	groupedID            int64
+	scheduleDate         int
+	entities             []byte
 }
 
 func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, p scheduledSend, now int) (*tg.Updates, error) {
 	msg, _, err := st.CreateScheduledMessage(ctx, database.CreateScheduledMessageRequest{
-		OwnerID:        viewerID,
-		PeerID:         peer.ID,
-		RandomID:       p.randomID,
-		Text:           p.text,
-		Silent:         p.silent,
-		Reply:          p.reply,
-		ScheduleDate:   p.scheduleDate,
-		SendWhenOnline: p.scheduleDate == scheduleUntilOnline,
-		Date:           now,
-		MediaKind:      p.mediaKind,
-		MediaID:        p.mediaID,
-		MediaFlags:     p.mediaFlags,
-		GroupedID:      p.groupedID,
-		Entities:       p.entities,
+		OwnerID:              viewerID,
+		PeerID:               peer.ID,
+		RandomID:             p.randomID,
+		Text:                 p.text,
+		Silent:               p.silent,
+		Reply:                p.reply,
+		Forward:              p.forward,
+		ForwardSourceID:      p.forwardSourceID,
+		ForwardSourcePeerID:  p.forwardSourcePeerID,
+		ForwardDropCaptions:  p.forwardDropCaptions,
+		ForwardDropAuthor:    p.forwardDropAuthor,
+		ForwardSourceGroupID: p.forwardSourceGroupID,
+		ScheduleDate:         p.scheduleDate,
+		SendWhenOnline:       p.scheduleDate == scheduleUntilOnline,
+		Date:                 now,
+		MediaKind:            p.mediaKind,
+		MediaID:              p.mediaID,
+		MediaFlags:           p.mediaFlags,
+		GroupedID:            p.groupedID,
+		Entities:             p.entities,
 	})
 	if err != nil {
 		switch {
@@ -280,7 +294,7 @@ func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, v
 		case errors.Is(err, database.ErrScheduledOwner):
 			return nil, authErr(400, "PEER_ID_INVALID")
 		case errors.Is(err, database.ErrRandomIDDuplicate):
-			return nil, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, authErr(500, "RANDOM_ID_DUPLICATE")
 		default:
 			return nil, err
 		}
@@ -326,6 +340,9 @@ func (d *Dispatcher) scheduledMessageTL(ctx context.Context, st *database.Store,
 	if header := d.replyHeaderTL(ctx, st, m.OwnerID, m.PeerID, m.Reply, viewerID); header != nil {
 		msg.SetReplyTo(header)
 	}
+	if fwd := forwardHeaderTL(d.displayScheduledForward(ctx, st, m), m.OwnerID == viewerID && m.PeerID == viewerID); fwd != nil {
+		msg.SetFwdFrom(*fwd)
+	}
 	return msg
 }
 
@@ -370,6 +387,11 @@ func (d *Dispatcher) scheduledMessagesResult(ctx context.Context, st *database.S
 		}
 	}
 	out.Users = d.appendReplyUsers(ctx, st, out.Users, viewerID, replies...)
+	forwards := make([]database.Message, 0, len(msgs))
+	for i := range msgs {
+		forwards = append(forwards, database.Message{FromID: msgs[i].OwnerID, ToID: msgs[i].PeerID, Forward: msgs[i].Forward})
+	}
+	out.Users = d.appendForwardUsers(ctx, st, out.Users, viewerID, forwards...)
 	return out
 }
 
@@ -386,37 +408,61 @@ func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Stor
 	}
 	deletedIDs := make([]int, 0, len(claimed))
 	sentIDs := make([]int, 0, len(claimed))
-	for _, scheduled := range claimed {
+	releaseFrom := func(start int) {
+		for j := start; j < len(claimed); j++ {
+			_ = st.ReleaseScheduledMessage(ctx, claimed[j].OwnerID, claimed[j].ID, "send interrupted", now)
+		}
+	}
+	for i, scheduled := range claimed {
 		reply := scheduled.Reply
 		if !d.replyStillAllowed(ctx, st, scheduled.OwnerID, reply) {
 			reply = database.ReplyInfo{}
 		}
+		if err := d.recheckScheduledForward(ctx, st, scheduled.OwnerID, &scheduled); err != nil {
+			if voicePrivacyForbidden(err) {
+				if _, derr := st.DeleteScheduledMessages(ctx, scheduled.OwnerID, scheduled.PeerID, []int{scheduled.ID}, now); derr == nil {
+					deletedIDs = append(deletedIDs, scheduled.ID)
+				} else {
+					_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, derr.Error(), now)
+				}
+				continue
+			}
+			releaseFrom(i)
+			break
+		}
 		msg, _, upd, err := d.sendPrivateMessage(ctx, st, scheduled.OwnerID, peer, privateSend{
 			text: scheduled.Text, silent: scheduled.Silent, reply: reply,
+			forward: scheduled.Forward, forwardSourceID: scheduled.ForwardSourceID,
+			forwardSourcePeerID: scheduled.ForwardSourcePeerID, forwardDropCaptions: scheduled.ForwardDropCaptions,
+			forwardDropAuthor: scheduled.ForwardDropAuthor, forwardSourceGroupID: scheduled.ForwardSourceGroupID,
 			randomID: scheduled.RandomID, date: now,
 			mediaKind: scheduled.MediaKind, mediaID: scheduled.MediaID, mediaFlags: scheduled.MediaFlags,
 			groupedID: scheduled.GroupedID, entities: scheduled.Entities,
 		})
 		if err != nil {
 			_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
-			return nil, err
+			releaseFrom(i + 1)
+			break
 		}
-		if err := st.MarkScheduledMessageSent(ctx, scheduled.OwnerID, scheduled.ID, msg.ID, now); err != nil {
-			return nil, err
-		}
-		deletedIDs = append(deletedIDs, scheduled.ID)
-		sentIDs = append(sentIDs, int(msg.ID))
 		if upd != nil {
 			combined.Updates = append(combined.Updates, upd.Updates...)
 			combined.Users = mergeUsers(combined.Users, upd.Users)
 			combined.Chats = mergeChats(combined.Chats, upd.Chats)
 		}
+		if err := st.MarkScheduledMessageSent(ctx, scheduled.OwnerID, scheduled.ID, msg.ID, now); err != nil {
+			releaseFrom(i + 1)
+			break
+		}
+		deletedIDs = append(deletedIDs, scheduled.ID)
+		sentIDs = append(sentIDs, int(msg.ID))
 	}
-	del := deleteScheduledUpdate(&tg.PeerUser{UserID: peer.ID}, deletedIDs, sentIDs, now)
-	combined.Updates = append(combined.Updates, del.Updates...)
-	combined.Users = mergeUsers(combined.Users, del.Users)
-	combined.Chats = mergeChats(combined.Chats, del.Chats)
-	d.pushToUser(viewerID, del)
+	if len(deletedIDs) > 0 {
+		del := deleteScheduledUpdate(&tg.PeerUser{UserID: peer.ID}, deletedIDs, sentIDs, now)
+		combined.Updates = append(combined.Updates, del.Updates...)
+		combined.Users = mergeUsers(combined.Users, del.Users)
+		combined.Chats = mergeChats(combined.Chats, del.Chats)
+		d.pushToUser(viewerID, del)
+	}
 	return combined, nil
 }
 
@@ -494,4 +540,63 @@ func scheduledListHash(msgs []database.ScheduledMessage) int64 {
 		_, _ = h.Write([]byte{0})
 	}
 	return int64(h.Sum64() & 0x7fffffffffffffff)
+}
+
+func (d *Dispatcher) downgradeScheduledForward(ctx context.Context, st *database.Store, ownerID int64, fwd database.MessageForward) (database.MessageForward, error) {
+	if fwd.FromID == 0 {
+		return fwd, nil
+	}
+	allowed, err := d.forwardAuthorLinkAllowed(ctx, st, fwd.FromID, ownerID)
+	if err != nil {
+		return fwd, err
+	}
+	if allowed {
+		return fwd, nil
+	}
+	name := fwd.FromName
+	if name == "" {
+		name, err = forwardAuthorName(ctx, st, fwd.FromID)
+		if err != nil {
+			return fwd, err
+		}
+	}
+	fwd.FromID = 0
+	fwd.FromName = name
+	fwd.SavedFromID = 0
+	fwd.SavedFromMsgID = 0
+	fwd.SavedOut = false
+	fwd.SavedFromUserID = 0
+	fwd.SavedFromUserName = ""
+	fwd.SavedDate = 0
+	return fwd, nil
+}
+
+func (d *Dispatcher) displayScheduledForward(ctx context.Context, st *database.Store, m database.ScheduledMessage) database.MessageForward {
+	if m.Forward.FromID == 0 {
+		return m.Forward
+	}
+	fwd, err := d.downgradeScheduledForward(ctx, st, m.OwnerID, m.Forward)
+	if err != nil {
+		return m.Forward
+	}
+	return fwd
+}
+
+func (d *Dispatcher) recheckScheduledForward(ctx context.Context, st *database.Store, ownerID int64, item *database.ScheduledMessage) error {
+	fwd, err := d.downgradeScheduledForward(ctx, st, ownerID, item.Forward)
+	if err != nil {
+		return err
+	}
+	item.Forward = fwd
+	if item.MediaKind != "" {
+		if err := d.checkVoicePrivacy(ctx, st, ownerID, item.PeerID, item.MediaFlags); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func voicePrivacyForbidden(err error) bool {
+	var rpcErr *tgerr.Error
+	return errors.As(err, &rpcErr) && rpcErr.Message == "VOICE_MESSAGES_FORBIDDEN"
 }

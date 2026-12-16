@@ -237,7 +237,7 @@ func (d *Dispatcher) onAccountChangeAuthorizationSettings(ctx context.Context,
 	}
 	if found && confirmed != nil {
 		if target, ok, lerr := st.AuthorizationByHash(ctx, userID, req.Hash); lerr == nil && ok {
-			d.broadcastAuthorizationConfirmed(userID, target)
+			d.broadcastAuthorizationConfirmed(ctx, st, userID, target)
 		}
 	}
 	return found, nil

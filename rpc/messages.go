@@ -188,6 +188,7 @@ func registerMessageHandlers(d *Dispatcher) {
 			return &tg.MessagesDialogsNotModified{Count: total}, nil
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(tops)...)
+		users = d.appendForwardUsers(ctx, st, users, viewerID, tops...)
 		users = d.appendContactUsers(ctx, st, users, viewerID, tops...)
 		return &tg.MessagesDialogs{
 			Dialogs:  dialogs,
@@ -267,6 +268,7 @@ func registerMessageHandlers(d *Dispatcher) {
 			}
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, replies...)
+		users = d.appendForwardUsers(ctx, st, users, viewerID, topMessages...)
 		users = d.appendContactUsers(ctx, st, users, viewerID, topMessages...)
 		pts, _, date, err := st.GetUserState(ctx, viewerID)
 		if err != nil {
@@ -341,6 +343,7 @@ func registerMessageHandlers(d *Dispatcher) {
 			messages = append(messages, d.messageTL(ctx, st, &msgs[i], viewerID))
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(msgs)...)
+		users = d.appendForwardUsers(ctx, st, users, viewerID, msgs...)
 		users = d.appendContactUsers(ctx, st, users, viewerID, msgs...)
 		return &tg.MessagesMessagesSlice{
 			Count:    count,
@@ -428,6 +431,9 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 	if header := d.replyHeaderTL(ctx, st, m.FromID, m.ToID, m.Reply, viewerID); header != nil {
 		msg.SetReplyTo(header)
 	}
+	if fwd := forwardHeaderTL(m.Forward, m.FromID == viewerID && m.ToID == viewerID); fwd != nil {
+		msg.SetFwdFrom(*fwd)
+	}
 	if m.EditDate > 0 {
 		msg.SetEditDate(m.EditDate)
 	}
@@ -438,28 +444,36 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 }
 
 type privateSend struct {
-	text       string
-	silent     bool
-	reply      database.ReplyInfo
-	randomID   int64
-	date       int
-	mediaKind  string
-	mediaID    int64
-	mediaFlags int
-	groupedID  int64
-	entities   []byte
+	text                 string
+	silent               bool
+	reply                database.ReplyInfo
+	forward              database.MessageForward
+	forwardSourceID      int64
+	forwardSourcePeerID  int64
+	forwardDropCaptions  bool
+	forwardDropAuthor    bool
+	forwardSourceGroupID int64
+	randomID             int64
+	date                 int
+	mediaKind            string
+	mediaID              int64
+	mediaFlags           int
+	groupedID            int64
+	entities             []byte
 }
 
 func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, p privateSend) (*database.Message, bool, *tg.Updates, error) {
 	msg, dup, senderPts, peerPts, err := st.SendMessageExPts(ctx, database.SendMessageRequest{
 		FromID: viewerID, ToID: peer.ID, Text: p.text, Date: p.date,
-		Silent: p.silent, Reply: p.reply, RandomID: p.randomID,
+		Silent: p.silent, Reply: p.reply, Forward: p.forward, ForwardSourceID: p.forwardSourceID,
+		ForwardSourcePeerID: p.forwardSourcePeerID, ForwardDropCaptions: p.forwardDropCaptions,
+		ForwardDropAuthor: p.forwardDropAuthor, ForwardSourceGroupID: p.forwardSourceGroupID, RandomID: p.randomID,
 		MediaKind: p.mediaKind, MediaID: p.mediaID, MediaFlags: p.mediaFlags, GroupedID: p.groupedID,
 		Entities: p.entities,
 	})
 	if err != nil {
 		if errors.Is(err, database.ErrRandomIDDuplicate) {
-			return nil, false, nil, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, nil, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		return nil, false, nil, err
 	}
@@ -482,6 +496,7 @@ func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store,
 	}
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: pts, PtsCount: 1})
 	users := d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID), d.userTLFor(ctx, st, me, viewerID)}, viewerID, p.reply)
+	users = d.appendForwardUsers(ctx, st, users, viewerID, *msg)
 	users = d.appendContactUsers(ctx, st, users, viewerID, *msg)
 	upd := &tg.Updates{
 		Updates: updates,
@@ -523,6 +538,7 @@ func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, targetID), Pts: pts, PtsCount: 1})
 	aliases := d.contactAliasMapFor(ctx, st, targetID, msg.FromID, msg.ToID)
 	users := d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(from, aliases), targetID), d.userTLFor(ctx, st, contactDisplay(to, aliases), targetID)}, targetID, msg.Reply)
+	users = d.appendForwardUsers(ctx, st, users, targetID, *msg)
 	users = d.appendContactUsers(ctx, st, users, targetID, *msg)
 	upd := &tg.Updates{
 		Updates: updates,

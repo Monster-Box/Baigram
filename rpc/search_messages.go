@@ -60,6 +60,7 @@ func registerSearchMessagesHandler(d *Dispatcher) {
 			messages = append(messages, d.messageTL(ctx, st, &msgs[i], viewerID))
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(msgs)...)
+		users = d.appendForwardUsers(ctx, st, users, viewerID, msgs...)
 		users = d.appendContactUsers(ctx, st, users, viewerID, msgs...)
 		if len(messages) < total {
 			return &tg.MessagesMessagesSlice{

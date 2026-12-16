@@ -1,7 +1,6 @@
 // DO NOT EDIT.
 package rpc
 
-
 var anonAppConfigData = map[string]interface{}{
 	"aicompose_tone_examples_num":        float64(3),
 	"aicompose_tone_prompt_length_max":   float64(1024),

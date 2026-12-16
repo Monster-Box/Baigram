@@ -26,43 +26,55 @@ var (
 )
 
 type ScheduledMessage struct {
-	OwnerID        int64
-	ID             int
-	PeerID         int64
-	RandomID       int64
-	Text           string
-	Silent         bool
-	Reply          ReplyInfo
-	ScheduleDate   int
-	SendWhenOnline bool
-	State          string
-	SentMsgID      int64
-	LeaseUntil     int
-	LastError      string
-	CreatedAt      int
-	UpdatedAt      int
-	MediaKind      string
-	MediaID        int64
-	MediaFlags     int
-	GroupedID      int64
-	Entities       []byte
+	OwnerID              int64
+	ID                   int
+	PeerID               int64
+	RandomID             int64
+	Text                 string
+	Silent               bool
+	Reply                ReplyInfo
+	Forward              MessageForward
+	ForwardSourceID      int64
+	ForwardSourcePeerID  int64
+	ForwardDropCaptions  bool
+	ForwardDropAuthor    bool
+	ForwardSourceGroupID int64
+	ScheduleDate         int
+	SendWhenOnline       bool
+	State                string
+	SentMsgID            int64
+	LeaseUntil           int
+	LastError            string
+	CreatedAt            int
+	UpdatedAt            int
+	MediaKind            string
+	MediaID              int64
+	MediaFlags           int
+	GroupedID            int64
+	Entities             []byte
 }
 
 type CreateScheduledMessageRequest struct {
-	OwnerID        int64
-	PeerID         int64
-	RandomID       int64
-	Text           string
-	Silent         bool
-	Reply          ReplyInfo
-	ScheduleDate   int
-	SendWhenOnline bool
-	Date           int
-	MediaKind      string
-	MediaID        int64
-	MediaFlags     int
-	GroupedID      int64
-	Entities       []byte
+	OwnerID              int64
+	PeerID               int64
+	RandomID             int64
+	Text                 string
+	Silent               bool
+	Reply                ReplyInfo
+	Forward              MessageForward
+	ForwardSourceID      int64
+	ForwardSourcePeerID  int64
+	ForwardDropCaptions  bool
+	ForwardDropAuthor    bool
+	ForwardSourceGroupID int64
+	ScheduleDate         int
+	SendWhenOnline       bool
+	Date                 int
+	MediaKind            string
+	MediaID              int64
+	MediaFlags           int
+	GroupedID            int64
+	Entities             []byte
 }
 
 type EditScheduledMessageRequest struct {
@@ -83,7 +95,8 @@ const scheduledMessageColumns = `owner_id, scheduled_id, peer_id, random_id, tex
 	reply_peer_id, reply_story_id, quote_text, quote_entities, quote_offset, reply_external,
 	reply_media_kind, reply_media_id, reply_media_flags,
 	schedule_date, send_when_online, state, sent_msg_id, lease_until, last_error, created_at, updated_at,
-	media_kind, media_id, media_flags, grouped_id, entities`
+	media_kind, media_id, media_flags, grouped_id, entities,
+	fwd_from_id, fwd_from_name, fwd_date, fwd_saved_from_id, fwd_saved_from_msg_id, fwd_saved_out, fwd_source_id, fwd_saved_from_uid, fwd_saved_from_name, fwd_saved_date, fwd_source_peer_id, fwd_drop_captions, fwd_drop_author, fwd_source_group_id`
 
 func (s *Store) CreateScheduledMessage(ctx context.Context, req CreateScheduledMessageRequest) (ScheduledMessage, bool, error) {
 	if req.OwnerID == 0 || req.PeerID == 0 || req.Date == 0 {
@@ -134,14 +147,20 @@ func (s *Store) CreateScheduledMessage(ctx context.Context, req CreateScheduledM
 			reply_peer_id, reply_story_id, quote_text, quote_entities, quote_offset, reply_external,
 			reply_media_kind, reply_media_id, reply_media_flags,
 			schedule_date, send_when_online, state, created_at, updated_at,
-			media_kind, media_id, media_flags, grouped_id, entities
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			media_kind, media_id, media_flags, grouped_id, entities,
+			fwd_from_id, fwd_from_name, fwd_date, fwd_saved_from_id, fwd_saved_from_msg_id, fwd_saved_out, fwd_source_id,
+			fwd_saved_from_uid, fwd_saved_from_name, fwd_saved_date,
+			fwd_source_peer_id, fwd_drop_captions, fwd_drop_author, fwd_source_group_id
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		req.OwnerID, nextID, req.PeerID, req.RandomID, req.Text, req.Silent,
 		req.Reply.MsgID, req.Reply.PeerID, req.Reply.StoryID,
 		nullableText(req.Reply.QuoteText), req.Reply.QuoteEntities, req.Reply.QuoteOffset, req.Reply.External,
 		req.Reply.MediaKind, req.Reply.MediaID, req.Reply.MediaFlags,
 		req.ScheduleDate, req.SendWhenOnline, ScheduledStatePending, req.Date, req.Date,
-		req.MediaKind, req.MediaID, req.MediaFlags, req.GroupedID, req.Entities); err != nil {
+		req.MediaKind, req.MediaID, req.MediaFlags, req.GroupedID, req.Entities,
+		req.Forward.FromID, req.Forward.FromName, req.Forward.Date, req.Forward.SavedFromID, req.Forward.SavedFromMsgID, req.Forward.SavedOut, req.ForwardSourceID,
+		req.Forward.SavedFromUserID, req.Forward.SavedFromUserName, req.Forward.SavedDate,
+		req.ForwardSourcePeerID, req.ForwardDropCaptions, req.ForwardDropAuthor, req.ForwardSourceGroupID); err != nil {
 		return ScheduledMessage{}, false, err
 	}
 	msg, ok, err := scheduledByIDTx(ctx, tx, req.OwnerID, nextID)
@@ -516,6 +535,10 @@ func sameScheduledRequest(m ScheduledMessage, req CreateScheduledMessageRequest)
 		m.Text == req.Text &&
 		m.Silent == req.Silent &&
 		m.Reply.Equal(req.Reply) &&
+		m.Forward.Equal(req.Forward) &&
+		m.ForwardSourceID == req.ForwardSourceID &&
+		m.ForwardSourcePeerID == req.ForwardSourcePeerID && m.ForwardDropCaptions == req.ForwardDropCaptions &&
+		m.ForwardDropAuthor == req.ForwardDropAuthor && m.ForwardSourceGroupID == req.ForwardSourceGroupID &&
 		m.ScheduleDate == req.ScheduleDate &&
 		m.SendWhenOnline == req.SendWhenOnline &&
 		m.MediaKind == req.MediaKind &&
@@ -559,6 +582,14 @@ func scheduledByRandomTx(ctx context.Context, tx *sql.Tx, ownerID, randomID int6
 		return ScheduledMessage{}, false, nil
 	}
 	return ScheduledMessage{}, false, err
+}
+
+func (s *Store) CountActiveScheduled(ctx context.Context, ownerID, peerID int64) (int, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM scheduled_messages WHERE owner_id=? AND peer_id=? AND state IN (?,?)`,
+		ownerID, peerID, ScheduledStatePending, ScheduledStateDispatching).Scan(&n)
+	return n, err
 }
 
 func (s *Store) FindScheduledByRandomID(ctx context.Context, ownerID, randomID int64) (ScheduledMessage, bool, error) {
@@ -663,7 +694,7 @@ func scanScheduledMessages(rows *sql.Rows) ([]ScheduledMessage, error) {
 
 func scanScheduledMessage(scanner interface{ Scan(...any) error }) (ScheduledMessage, error) {
 	var msg ScheduledMessage
-	var silent, sendWhenOnline int
+	var silent, sendWhenOnline, savedOut, dropCaptions, dropAuthor int
 	var quote sql.NullString
 	if err := scanner.Scan(
 		&msg.OwnerID, &msg.ID, &msg.PeerID, &msg.RandomID, &msg.Text, &silent,
@@ -672,10 +703,16 @@ func scanScheduledMessage(scanner interface{ Scan(...any) error }) (ScheduledMes
 		&msg.Reply.MediaKind, &msg.Reply.MediaID, &msg.Reply.MediaFlags,
 		&msg.ScheduleDate, &sendWhenOnline, &msg.State, &msg.SentMsgID, &msg.LeaseUntil, &msg.LastError,
 		&msg.CreatedAt, &msg.UpdatedAt, &msg.MediaKind, &msg.MediaID, &msg.MediaFlags, &msg.GroupedID, &msg.Entities,
+		&msg.Forward.FromID, &msg.Forward.FromName, &msg.Forward.Date, &msg.Forward.SavedFromID, &msg.Forward.SavedFromMsgID, &savedOut, &msg.ForwardSourceID,
+		&msg.Forward.SavedFromUserID, &msg.Forward.SavedFromUserName, &msg.Forward.SavedDate,
+		&msg.ForwardSourcePeerID, &dropCaptions, &dropAuthor, &msg.ForwardSourceGroupID,
 	); err != nil {
 		return ScheduledMessage{}, err
 	}
 	msg.Reply.QuoteText = quote.String
+	msg.Forward.SavedOut = savedOut != 0
+	msg.ForwardDropCaptions = dropCaptions != 0
+	msg.ForwardDropAuthor = dropAuthor != 0
 	msg.Silent = silent != 0
 	msg.SendWhenOnline = sendWhenOnline != 0
 	return msg, nil

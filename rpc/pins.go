@@ -303,6 +303,7 @@ func registerPinHandlers(d *Dispatcher) {
 			}
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(msgs)...)
+		users = d.appendForwardUsers(ctx, st, users, viewerID, msgs...)
 		users = d.appendContactUsers(ctx, st, users, viewerID, msgs...)
 		return &tg.MessagesMessages{Messages: messages, Chats: []tg.ChatClass{}, Users: users}, nil
 	}); err != nil {

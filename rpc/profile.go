@@ -180,7 +180,7 @@ func userTLVisible(u *database.User, self, showPhoto bool, vc *viewerContacts) *
 	if u.Username != "" {
 		user.SetUsername(u.Username)
 	}
-	if self {
+	if self || u.ID == OfficialUserID {
 		user.SetPhone(u.Phone)
 	}
 	if !self {
@@ -190,6 +190,11 @@ func userTLVisible(u *database.User, self, showPhoto bool, vc *viewerContacts) *
 		if vc.isMutual(u.ID) {
 			user.SetMutualContact(true)
 		}
+	}
+	// official service account badge, mirrors Telegram 777000
+	if u.ID == OfficialUserID {
+		user.SetVerified(true)
+		user.SetSupport(true)
 	}
 	if showPhoto && u.ProfilePhotoID != 0 {
 		dc := u.ProfilePhotoDC

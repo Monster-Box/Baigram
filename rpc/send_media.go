@@ -154,7 +154,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 				return nil, authErr(400, "RANDOM_ID_EMPTY")
 			}
 			if _, duplicate := seen[item.RandomID]; duplicate {
-				return nil, authErr(400, "RANDOM_ID_DUPLICATE")
+				return nil, authErr(500, "RANDOM_ID_DUPLICATE")
 			}
 			seen[item.RandomID] = struct{}{}
 			if captionTooLong(item.Message) {
@@ -213,7 +213,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		groupedID, err := st.ReserveAlbumGroup(ctx, viewerID, peer.ID, reservationItems, randomGroupedID())
 		if err != nil {
 			if errors.Is(err, database.ErrAlbumIntentConflict) {
-				return nil, authErr(400, "RANDOM_ID_DUPLICATE")
+				return nil, authErr(500, "RANDOM_ID_DUPLICATE")
 			}
 			return nil, err
 		}

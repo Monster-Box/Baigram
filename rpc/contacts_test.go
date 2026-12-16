@@ -698,7 +698,8 @@ func TestUserEncodingRespectsPhotoPrivacy(t *testing.T) {
 		t.Fatalf("allowed photo missing")
 	}
 }
-//tests
+
+// tests
 func TestGetDialogsUsesContactAlias(t *testing.T) {
 	st := openTestStore(t)
 	d := newContactsDispatcher(t, st)

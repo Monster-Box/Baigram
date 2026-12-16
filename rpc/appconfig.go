@@ -18,7 +18,6 @@ var (
 	anonConfigReady     bool
 )
 
-
 func nativeToJSONValue(v interface{}) tg.JSONValueClass {
 	switch x := v.(type) {
 	case nil:
@@ -56,7 +55,6 @@ func nativeToJSONValue(v interface{}) tg.JSONValueClass {
 	}
 }
 
-
 func computeConfigHash(v interface{}) int {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -67,8 +65,7 @@ func computeConfigHash(v interface{}) int {
 	return int(int32(h.Sum32()))
 }
 
-
-//SetMapboxToken fills tdesktop_config_map placeholders with public token.
+// SetMapboxToken fills tdesktop_config_map placeholders with public token.
 func SetMapboxToken(token string) {
 	if token == "" {
 		return
@@ -90,7 +87,7 @@ func InitAnonAppConfig() {
 	appConfigMu.Unlock()
 }
 
-//registerAppConfigHandler wires help.getAppConfig for unauthenticated clients
+// registerAppConfigHandler wires help.getAppConfig for unauthenticated clients
 func registerAppConfigHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymHelpGetAppConfig, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.HelpGetAppConfigRequest)

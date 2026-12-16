@@ -12,39 +12,71 @@ import (
 
 var ErrRandomIDDuplicate = errors.New("random id duplicate")
 
+type MessageForward struct {
+	FromID            int64
+	FromName          string
+	Date              int
+	SavedFromID       int64
+	SavedFromMsgID    int64
+	SavedOut          bool
+	SavedFromUserID   int64
+	SavedFromUserName string
+	SavedDate         int
+}
+
+func (f MessageForward) Empty() bool {
+	return f.FromID == 0 && f.FromName == "" && f.Date == 0 && f.SavedFromID == 0 && f.SavedFromMsgID == 0 && !f.SavedOut && f.SavedFromUserID == 0 && f.SavedFromUserName == "" && f.SavedDate == 0
+}
+
+func (f MessageForward) Equal(o MessageForward) bool {
+	return f == o
+}
+
 type Message struct {
-	ID            int64
-	FromID        int64
-	ToID          int64
-	Text          string
-	Date          int
-	Silent        bool
-	RandomID      int64
-	ServiceAction int
-	ActionInt     int32
-	ActionLong    int64
-	Reply         ReplyInfo
-	MediaKind     string
-	MediaID       int64
-	MediaFlags    int
-	GroupedID     int64
-	Entities      []byte
-	EditDate      int
+	ID                   int64
+	FromID               int64
+	ToID                 int64
+	Text                 string
+	Date                 int
+	Silent               bool
+	RandomID             int64
+	ServiceAction        int
+	ActionInt            int32
+	ActionLong           int64
+	Reply                ReplyInfo
+	Forward              MessageForward
+	ForwardSourceID      int64
+	ForwardSourcePeerID  int64
+	ForwardDropCaptions  bool
+	ForwardDropAuthor    bool
+	ForwardSourceGroupID int64
+	MediaKind            string
+	MediaID              int64
+	MediaFlags           int
+	GroupedID            int64
+	Entities             []byte
+	EditDate             int
 }
 
 type SendMessageRequest struct {
-	FromID     int64
-	ToID       int64
-	Text       string
-	Date       int
-	Silent     bool
-	Reply      ReplyInfo
-	RandomID   int64
-	MediaKind  string
-	MediaID    int64
-	MediaFlags int
-	GroupedID  int64
-	Entities   []byte
+	FromID               int64
+	ToID                 int64
+	Text                 string
+	Date                 int
+	Silent               bool
+	Reply                ReplyInfo
+	Forward              MessageForward
+	ForwardSourceID      int64
+	ForwardSourcePeerID  int64
+	ForwardDropCaptions  bool
+	ForwardDropAuthor    bool
+	ForwardSourceGroupID int64
+	RandomID             int64
+	MediaKind            string
+	MediaID              int64
+	MediaFlags           int
+	GroupedID            int64
+	Entities             []byte
 }
 
 func (s *Store) SendMessage(ctx context.Context, fromID, toID int64, text string, date int) (*Message, error) {
@@ -83,13 +115,19 @@ func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (from_id, to_id, text, date, silent, reply_to_id, reply_peer_id, reply_story_id,
 			quote_text, quote_entities, quote_offset, reply_external, reply_media_kind, reply_media_id, reply_media_flags,
-			random_id, media_kind, media_id, media_flags, grouped_id, entities)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			random_id, media_kind, media_id, media_flags, grouped_id, entities,
+			fwd_from_id, fwd_from_name, fwd_date, fwd_saved_from_id, fwd_saved_from_msg_id, fwd_saved_out, fwd_source_id,
+			fwd_saved_from_uid, fwd_saved_from_name, fwd_saved_date,
+			fwd_source_peer_id, fwd_drop_captions, fwd_drop_author, fwd_source_group_id)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		req.FromID, req.ToID, req.Text, req.Date, req.Silent,
 		req.Reply.MsgID, req.Reply.PeerID, req.Reply.StoryID,
 		nullableText(req.Reply.QuoteText), req.Reply.QuoteEntities, req.Reply.QuoteOffset, req.Reply.External,
 		req.Reply.MediaKind, req.Reply.MediaID, req.Reply.MediaFlags,
-		randomArg, req.MediaKind, req.MediaID, req.MediaFlags, req.GroupedID, req.Entities)
+		randomArg, req.MediaKind, req.MediaID, req.MediaFlags, req.GroupedID, req.Entities,
+		req.Forward.FromID, req.Forward.FromName, req.Forward.Date, req.Forward.SavedFromID, req.Forward.SavedFromMsgID, req.Forward.SavedOut, req.ForwardSourceID,
+		req.Forward.SavedFromUserID, req.Forward.SavedFromUserName, req.Forward.SavedDate,
+		req.ForwardSourcePeerID, req.ForwardDropCaptions, req.ForwardDropAuthor, req.ForwardSourceGroupID)
 	if err != nil {
 		_ = tx.Rollback()
 		var me *mysql.MySQLError
@@ -143,15 +181,22 @@ func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*
 	}
 	return &Message{
 		ID: id, FromID: req.FromID, ToID: req.ToID, Text: req.Text,
-		Date: req.Date, Silent: req.Silent, RandomID: req.RandomID, Reply: req.Reply,
-		MediaKind: req.MediaKind, MediaID: req.MediaID, MediaFlags: req.MediaFlags, GroupedID: req.GroupedID,
+		Date: req.Date, Silent: req.Silent, RandomID: req.RandomID, Reply: req.Reply, Forward: req.Forward,
+		ForwardSourceID:      req.ForwardSourceID,
+		ForwardSourcePeerID:  req.ForwardSourcePeerID,
+		ForwardDropCaptions:  req.ForwardDropCaptions,
+		ForwardDropAuthor:    req.ForwardDropAuthor,
+		ForwardSourceGroupID: req.ForwardSourceGroupID,
+		MediaKind:            req.MediaKind, MediaID: req.MediaID, MediaFlags: req.MediaFlags, GroupedID: req.GroupedID,
 		Entities: req.Entities,
 	}, false, senderPts, peerPts, nil
 }
 
 func sameSendRequest(m *Message, req SendMessageRequest) bool {
 	return m.ToID == req.ToID && m.Text == req.Text && m.Silent == req.Silent &&
-		m.Reply.Equal(req.Reply) &&
+		m.Reply.Equal(req.Reply) && m.Forward.Equal(req.Forward) && m.ForwardSourceID == req.ForwardSourceID &&
+		m.ForwardSourcePeerID == req.ForwardSourcePeerID && m.ForwardDropCaptions == req.ForwardDropCaptions &&
+		m.ForwardDropAuthor == req.ForwardDropAuthor && m.ForwardSourceGroupID == req.ForwardSourceGroupID &&
 		m.MediaKind == req.MediaKind &&
 		m.MediaID == req.MediaID && m.MediaFlags == req.MediaFlags && m.GroupedID == req.GroupedID &&
 		bytes.Equal(m.Entities, req.Entities)
@@ -168,6 +213,19 @@ func (s *Store) messageByRandomID(ctx context.Context, fromID, randomID int64) (
 		return nil, false, err
 	}
 	return m, true, nil
+}
+
+func (s *Store) MessageHiddenFor(ctx context.Context, userID, msgID int64) (bool, error) {
+	var found int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT 1 FROM message_hidden WHERE user_id=? AND message_id=? LIMIT 1`, userID, msgID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) FindMessageByRandomID(ctx context.Context, fromID, randomID int64) (*Message, bool, error) {
@@ -327,6 +385,7 @@ func scanMessage(scanner interface{ Scan(...any) error }) (*Message, error) {
 	var m Message
 	var rid sql.NullInt64
 	var quote sql.NullString
+	var savedOut, dropCaptions, dropAuthor int
 	if err := scanner.Scan(
 		&m.ID, &m.FromID, &m.ToID, &m.Text, &m.Date, &m.ServiceAction,
 		&m.ActionInt, &m.ActionLong,
@@ -334,11 +393,17 @@ func scanMessage(scanner interface{ Scan(...any) error }) (*Message, error) {
 		&quote, &m.Reply.QuoteEntities, &m.Reply.QuoteOffset, &m.Reply.External,
 		&m.Reply.MediaKind, &m.Reply.MediaID, &m.Reply.MediaFlags,
 		&m.Silent, &rid, &m.MediaKind, &m.MediaID, &m.MediaFlags, &m.GroupedID, &m.Entities, &m.EditDate,
+		&m.Forward.FromID, &m.Forward.FromName, &m.Forward.Date, &m.Forward.SavedFromID, &m.Forward.SavedFromMsgID, &savedOut, &m.ForwardSourceID,
+		&m.Forward.SavedFromUserID, &m.Forward.SavedFromUserName, &m.Forward.SavedDate,
+		&m.ForwardSourcePeerID, &dropCaptions, &dropAuthor, &m.ForwardSourceGroupID,
 	); err != nil {
 		return nil, err
 	}
 	m.RandomID = rid.Int64
 	m.Reply.QuoteText = quote.String
+	m.Forward.SavedOut = savedOut != 0
+	m.ForwardDropCaptions = dropCaptions != 0
+	m.ForwardDropAuthor = dropAuthor != 0
 	return &m, nil
 }
 

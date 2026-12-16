@@ -42,6 +42,10 @@ func (d *Dispatcher) authorizationLabels(a database.Authorization) (device, loca
 
 func newAuthorizationUpdate(a database.Authorization, device, location string, unconfirmed bool) *tg.UpdateNewAuthorization {
 	upd := &tg.UpdateNewAuthorization{Hash: a.Hash, Unconfirmed: unconfirmed}
+	//fix: date/device/location 和 unconfirmed 共用 flags.0, confirmed update 只能带 hash
+	if !unconfirmed {
+		return upd
+	}
 	upd.SetDate(int(a.CreatedAt.Unix()))
 	if device != "" {
 		upd.SetDevice(device)
@@ -95,8 +99,23 @@ func (d *Dispatcher) registerNewAuthorization(ctx context.Context, st *database.
 	d.log.Debug("rpc: new authorization awaiting confirmation", "user_id", userID, "hash", row.Hash, "notified", len(keys))
 }
 
-// confirmAuthorization broadcasts that a session is no longer unconfirmed.
-func (d *Dispatcher) broadcastAuthorizationConfirmed(userID int64, target database.Authorization) {
-	device, location := d.authorizationLabels(target)
-	d.pushNewAuthorization(userID, nil, newAuthorizationUpdate(target, device, location, false))
+// confirmAuthorization tells other sessions that a fresh login is confirmed.
+func (d *Dispatcher) broadcastAuthorizationConfirmed(ctx context.Context, st *database.Store, userID int64, target database.Authorization) {
+	targetKey := normalizeKeyHex(target.AuthKeyID)
+	items, err := st.ListAuthorizations(ctx, userID, 1000)
+	if err != nil {
+		d.log.Warn("rpc: load authorizations for confirm push", "user_id", userID, "err", err)
+		return
+	}
+	keys := make([]string, 0, len(items))
+	for _, a := range items {
+		//fix: 新登录端自己不收确认广播
+		if key := normalizeKeyHex(a.AuthKeyID); key != "" && key != targetKey {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	d.pushNewAuthorization(userID, keys, newAuthorizationUpdate(target, "", "", false))
 }

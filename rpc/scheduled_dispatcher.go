@@ -120,8 +120,26 @@ func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, i
 	if !d.replyStillAllowed(ctx, st, item.OwnerID, reply) {
 		reply = database.ReplyInfo{}
 	}
+	if err := d.recheckScheduledForward(ctx, st, item.OwnerID, &item); err != nil {
+		if voicePrivacyForbidden(err) {
+			if _, derr := st.DeleteScheduledMessages(ctx, item.OwnerID, item.PeerID, []int{item.ID}, now); derr == nil {
+				del := deleteScheduledUpdate(&tg.PeerUser{UserID: item.PeerID}, []int{item.ID}, nil, now)
+				d.pushToUser(item.OwnerID, del)
+			} else {
+				_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, derr.Error(), now)
+			}
+			d.log.Info("scheduled: dropped voice message forbidden by privacy", "owner", item.OwnerID, "id", item.ID)
+			return
+		}
+		_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, err.Error(), now)
+		d.log.Warn("scheduled: recheck forward", "owner", item.OwnerID, "id", item.ID, "err", err)
+		return
+	}
 	msg, _, _, err := d.sendPrivateMessage(ctx, st, item.OwnerID, peer, privateSend{
 		text: item.Text, silent: item.Silent, reply: reply,
+		forward: item.Forward, forwardSourceID: item.ForwardSourceID,
+		forwardSourcePeerID: item.ForwardSourcePeerID, forwardDropCaptions: item.ForwardDropCaptions,
+		forwardDropAuthor: item.ForwardDropAuthor, forwardSourceGroupID: item.ForwardSourceGroupID,
 		randomID: item.RandomID, date: now,
 		mediaKind: item.MediaKind, mediaID: item.MediaID, mediaFlags: item.MediaFlags,
 		groupedID: item.GroupedID, entities: item.Entities,

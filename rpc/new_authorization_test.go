@@ -11,6 +11,19 @@ import (
 	"github.com/Monster-Box/Baigram/database"
 )
 
+func decodeUpdateNewAuthorization(t *testing.T, upd *tg.UpdateNewAuthorization) *tg.UpdateNewAuthorization {
+	t.Helper()
+	var b bin.Buffer
+	if err := upd.Encode(&b); err != nil {
+		t.Fatalf("encode updateNewAuthorization: %v", err)
+	}
+	var out tg.UpdateNewAuthorization
+	if err := out.Decode(&b); err != nil {
+		t.Fatalf("decode updateNewAuthorization: %v", err)
+	}
+	return &out
+}
+
 func seedAuthorization(t *testing.T, st *database.Store, userID int64, keyHex, device string, ageHours int, unconfirmed bool) database.Authorization {
 	t.Helper()
 	ctx := context.Background()
@@ -80,6 +93,10 @@ func TestNewLoginRequestsConfirmation(t *testing.T) {
 	if gotUpdate.Hash != newRow.Hash {
 		t.Fatalf("update hash %d, want %d", gotUpdate.Hash, newRow.Hash)
 	}
+	decoded := decodeUpdateNewAuthorization(t, gotUpdate)
+	if !decoded.Unconfirmed || decoded.Date == 0 || decoded.Device == "" || decoded.Location == "" {
+		t.Fatalf("decoded unconfirmed update %#v, want unconfirmed with details", decoded)
+	}
 }
 
 func TestChangeAuthorizationSettingsConfirms(t *testing.T) {
@@ -95,10 +112,14 @@ func TestChangeAuthorizationSettingsConfirms(t *testing.T) {
 	seedAuthorization(t, st, user.ID, oldKey, "Old Phone", 25, false)
 	newRow := seedAuthorization(t, st, user.ID, newKey, "New Phone", 0, true)
 
+	var gotKeys []string
 	var gotUpdate *tg.UpdateNewAuthorization
-	d.SetPusher(func(userID int64, obj bin.Object) int {
-		if upd, ok := obj.(*tg.Updates); ok && len(upd.Updates) == 1 {
-			gotUpdate, _ = upd.Updates[0].(*tg.UpdateNewAuthorization)
+	d.SetKeyPusher(func(userID int64, keys []string, obj bin.Object) int {
+		if gotUpdate == nil {
+			gotKeys = append([]string(nil), keys...)
+			if upd, ok := obj.(*tg.Updates); ok && len(upd.Updates) == 1 {
+				gotUpdate, _ = upd.Updates[0].(*tg.UpdateNewAuthorization)
+			}
 		}
 		return 1
 	})
@@ -118,6 +139,24 @@ func TestChangeAuthorizationSettingsConfirms(t *testing.T) {
 	}
 	if gotUpdate == nil || gotUpdate.Unconfirmed {
 		t.Fatalf("broadcast update %#v, want unconfirmed=false", gotUpdate)
+	}
+	for _, key := range gotKeys {
+		if key == newKey {
+			t.Fatalf("confirm broadcast included new session key: %v", gotKeys)
+		}
+	}
+	if len(gotKeys) != 1 || gotKeys[0] != oldKey {
+		t.Fatalf("confirm broadcast keys %v, want [%s]", gotKeys, oldKey)
+	}
+	if gotUpdate.Flags.Has(0) || gotUpdate.Date != 0 || gotUpdate.Device != "" || gotUpdate.Location != "" {
+		t.Fatalf("confirmed update carries unconfirmed-only fields: %#v", gotUpdate)
+	}
+	decoded := decodeUpdateNewAuthorization(t, gotUpdate)
+	if decoded.Unconfirmed || decoded.Date != 0 || decoded.Device != "" || decoded.Location != "" {
+		t.Fatalf("decoded confirmed update %#v, want hash only", decoded)
+	}
+	if decoded.Hash != newRow.Hash {
+		t.Fatalf("decoded hash %d, want %d", decoded.Hash, newRow.Hash)
 	}
 
 	freshSess := newAuthTestSession(t)

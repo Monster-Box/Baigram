@@ -285,6 +285,13 @@ func main() {
 		}
 	}
 	dispatcher.SetMedia(ms)
+	officialCtx, cancelOfficial := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := dispatcher.SeedOfficialAccount(officialCtx, get("OFFICIAL_AVATAR", "view/baigram.png")); err != nil {
+		slog.Warn("official account seed", "err", err)
+	} else {
+		slog.Info("official account ready", "user_id", rpc.OfficialUserID)
+	}
+	cancelOfficial()
 	if thumbnailer, err := media.NewFFmpegThumbnailerFromPATH(2); err == nil {
 		dispatcher.SetThumbnailer(thumbnailer)
 		slog.Info("media: video thumbnails enabled")

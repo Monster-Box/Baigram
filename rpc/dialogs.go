@@ -95,6 +95,9 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 				for _, id := range replyUserIDs(msg.Reply) {
 					seen[id] = true
 				}
+				for _, id := range forwardUserIDs(*msg, viewerID) {
+					seen[id] = true
+				}
 				if id := d.contactCardUserID(ctx, st, msg.MediaKind, msg.MediaID); id != 0 {
 					seen[id] = true
 				}
@@ -108,6 +111,9 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 				seen[msg.FromID] = true
 				seen[msg.ToID] = true
 				for _, id := range replyUserIDs(msg.Reply) {
+					seen[id] = true
+				}
+				for _, id := range forwardUserIDs(*msg, viewerID) {
 					seen[id] = true
 				}
 				if id := d.contactCardUserID(ctx, st, msg.MediaKind, msg.MediaID); id != 0 {

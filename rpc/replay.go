@@ -99,6 +99,9 @@ func sameSentMessage(m *database.Message, fp sendFingerprint) bool {
 	if m.ToID != fp.peerID || m.Text != fp.text || m.Silent != fp.silent || !bytes.Equal(m.Entities, fp.entities) {
 		return false
 	}
+	if !m.Forward.Empty() || m.ForwardSourceID != 0 {
+		return false
+	}
 	if !sameReplyInput(fp.viewerID, fp.convPeerID, fp.reply, m.Reply) {
 		return false
 	}
@@ -126,6 +129,9 @@ func sameScheduledMessage(m database.ScheduledMessage, fp sendFingerprint, sched
 
 func sameScheduledContent(m database.ScheduledMessage, fp sendFingerprint) bool {
 	if m.PeerID != fp.peerID || m.Text != fp.text || m.Silent != fp.silent || !bytes.Equal(m.Entities, fp.entities) {
+		return false
+	}
+	if !m.Forward.Empty() || m.ForwardSourceID != 0 {
 		return false
 	}
 	if !sameReplyInput(fp.viewerID, fp.convPeerID, fp.reply, m.Reply) {
@@ -237,12 +243,17 @@ func (d *Dispatcher) replaySentMessage(ctx context.Context, st *database.Store, 
 	}
 	if ok {
 		if !sameSentMessage(existing, fp) {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
+		}
+		if hidden, err := st.MessageHiddenFor(ctx, viewerID, existing.ID); err != nil {
+			return nil, false, err
+		} else if hidden {
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		if same, err := d.sameUploadedMedia(ctx, st, viewerID, fp, existing.MediaID); err != nil {
 			return nil, false, err
 		} else if !same {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		upd, err := d.replayMessageUpdates(ctx, st, viewerID, existing)
 		if err != nil {
@@ -258,12 +269,12 @@ func (d *Dispatcher) replaySentMessage(ctx context.Context, st *database.Store, 
 		return nil, false, nil
 	}
 	if !sameScheduledContent(scheduled, fp) {
-		return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 	}
 	if same, err := d.sameUploadedMedia(ctx, st, viewerID, fp, scheduled.MediaID); err != nil {
 		return nil, false, err
 	} else if !same {
-		return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 	}
 	upd, err := d.scheduledMessageUpdates(ctx, st, viewerID, scheduled, randomID, int(time.Now().Unix()))
 	if err != nil {
@@ -282,12 +293,12 @@ func (d *Dispatcher) replayScheduled(ctx context.Context, st *database.Store, vi
 	}
 	if ok {
 		if !sameScheduledMessage(existing, fp, scheduleDate) {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		if same, err := d.sameUploadedMedia(ctx, st, viewerID, fp, existing.MediaID); err != nil {
 			return nil, false, err
 		} else if !same {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		upd, err := d.scheduledMessageUpdates(ctx, st, viewerID, existing, randomID, int(time.Now().Unix()))
 		if err != nil {
@@ -303,12 +314,17 @@ func (d *Dispatcher) replayScheduled(ctx context.Context, st *database.Store, vi
 		return nil, false, nil
 	}
 	if !sameSentMessage(delivered, fp) {
-		return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
+	}
+	if hidden, err := st.MessageHiddenFor(ctx, viewerID, delivered.ID); err != nil {
+		return nil, false, err
+	} else if hidden {
+		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 	}
 	if same, err := d.sameUploadedMedia(ctx, st, viewerID, fp, delivered.MediaID); err != nil {
 		return nil, false, err
 	} else if !same {
-		return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 	}
 	upd, err := d.replayMessageUpdates(ctx, st, viewerID, delivered)
 	if err != nil {
@@ -335,6 +351,7 @@ func (d *Dispatcher) replayMessageUpdates(ctx context.Context, st *database.Stor
 		updates = append(updates, &tg.UpdateMessageID{ID: int(msg.ID), RandomID: msg.RandomID})
 	}
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: pts, PtsCount: 1})
+	users = d.appendForwardUsers(ctx, st, users, viewerID, *msg)
 	users = d.appendContactUsers(ctx, st, users, viewerID, *msg)
 	return &tg.Updates{
 		Updates: updates,
@@ -387,15 +404,20 @@ func (d *Dispatcher) albumMessageReplay(ctx context.Context, st *database.Store,
 	for i, randomID := range randomIDs {
 		msg := found[randomID]
 		if msg == nil || !sameSentMessage(msg, items[i]) {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
+		}
+		if hidden, err := st.MessageHiddenFor(ctx, viewerID, msg.ID); err != nil {
+			return nil, false, err
+		} else if hidden {
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		if same, err := d.sameUploadedMedia(ctx, st, viewerID, items[i], msg.MediaID); err != nil {
 			return nil, false, err
 		} else if !same {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		if msg.GroupedID == 0 || (groupedID != 0 && groupedID != msg.GroupedID) {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		groupedID = msg.GroupedID
 		msgs = append(msgs, msg)
@@ -431,15 +453,15 @@ func (d *Dispatcher) albumScheduledReplay(ctx context.Context, st *database.Stor
 	for i, randomID := range randomIDs {
 		msg, ok := found[randomID]
 		if !ok || !sameScheduledMessage(msg, items[i], scheduleDate) {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		if same, err := d.sameUploadedMedia(ctx, st, viewerID, items[i], msg.MediaID); err != nil {
 			return nil, false, err
 		} else if !same {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		if msg.GroupedID == 0 || (groupedID != 0 && groupedID != msg.GroupedID) {
-			return nil, false, authErr(400, "RANDOM_ID_DUPLICATE")
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		groupedID = msg.GroupedID
 		msgs = append(msgs, msg)
@@ -471,6 +493,7 @@ func (d *Dispatcher) scheduledMessageUpdates(ctx context.Context, st *database.S
 		aliases := d.contactAliasMap(ctx, st, viewerID)
 		users = append(users, d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID))
 	}
+	users = d.appendForwardUsers(ctx, st, users, viewerID, database.Message{FromID: msg.OwnerID, ToID: msg.PeerID, Forward: msg.Forward})
 	users = d.appendContactUser(ctx, st, users, viewerID, msg.MediaKind, msg.MediaID)
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{

@@ -369,6 +369,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	if err := s.ensureReplySchema(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureForwardSchema(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureLangSchema(ctx); err != nil {
 		return err
 	}

@@ -165,6 +165,10 @@ func EvaluatePrivacy(rules []PrivacyRule, ownerID, viewerID int64, viewerIsConta
 	if ownerID != 0 && ownerID == viewerID {
 		return true
 	}
+	return EvaluatePrivacyRules(rules, viewerID, viewerIsContact)
+}
+
+func EvaluatePrivacyRules(rules []PrivacyRule, viewerID int64, viewerIsContact bool) bool {
 	if len(rules) == 0 {
 		return true
 	}
