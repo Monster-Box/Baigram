@@ -20,6 +20,7 @@ type permissionModule struct {
 var permissionModules = []permissionModule{
 	{Key: "users", Label: "用户与设备"},//管理用户
 	{Key: "apps", Label: "应用凭据"},
+	{Key: "calls", Label: "通话评价"},//用calls 没有all calls
 }
 
 var adminUsernamePattern = regexp.MustCompile(`^[A-Za-z0-9_.@-]{3,64}$`)

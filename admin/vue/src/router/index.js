@@ -7,6 +7,7 @@ import Home from '../views/Home.vue'
 import Admins from '../views/Admins.vue'
 import Applications from '../views/Applications.vue'
 import Users from '../views/Users.vue'
+import CallRatings from '../views/CallRatings.vue'
 
 const routes = [
   { path: '/', redirect: '/home' },
@@ -39,6 +40,12 @@ const routes = [
     name: 'users',
     component: Users,
     meta: { title: '用户与设备', permission: 'users' },
+  },
+  {
+    path: '/calls',
+    name: 'calls',
+    component: CallRatings,
+    meta: { title: '通话评价', permission: 'calls' },
   },
   { path: '/:pathMatch(.*)*', redirect: '/home' },
 ]

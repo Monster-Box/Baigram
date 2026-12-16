@@ -60,6 +60,10 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		respond(w, M{"items": []adminUserItem{}, "has_more": false})
+		return
+	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	if limit <= 0 || limit > 100 {
@@ -67,6 +71,10 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	if offset < 0 {
 		offset = 0
+	}
+	if offset > maxAdminListOffset {
+		respond(w, M{"items": []adminUserItem{}, "has_more": false})
+		return
 	}
 	//多取一条判断是否还有下一页
 	users, err := s.data.AdminSearchUsers(r.Context(), q, limit+1, offset)
@@ -360,7 +368,7 @@ func (s *Server) recordRevokeAudit(r *http.Request, userID int64, action, detail
 	}
 }
 
-//去掉控制字符并限长
+// 去掉控制字符并限长
 func sanitizeAuditText(s string, limit int) string {
 	s = strings.TrimSpace(s)
 	var b strings.Builder

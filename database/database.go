@@ -378,6 +378,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	if err := s.ensureDeveloperAppsSchema(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureCallsSchema(ctx); err != nil {
+		return err
+	}
 	if err := s.SeedDeveloperApps(ctx); err != nil {
 		return err
 	}

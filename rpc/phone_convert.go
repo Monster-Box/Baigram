@@ -121,8 +121,9 @@ func phoneCallWaitingView(call phone.Call) *tg.PhoneCallWaiting {
 
 func tgPhoneCallDiscarded(call phone.Call) *tg.PhoneCallDiscarded {
 	out := &tg.PhoneCallDiscarded{
-		Video: call.Video,
-		ID:    call.ID,
+		NeedRating: call.StartDate > 0,
+		Video:      call.Video,
+		ID:         call.ID,
 	}
 	if reason := tgPhoneCallDiscardReason(call.DiscardReason); reason != nil {
 		out.SetReason(reason)

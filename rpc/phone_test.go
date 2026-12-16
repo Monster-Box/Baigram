@@ -461,8 +461,8 @@ func TestPhoneCallHappyPath(t *testing.T) {
 	if d, _ := discarded.GetDuration(); d != 42 {
 		t.Fatalf("discard duration=%d", d)
 	}
-	if discarded.NeedRating || discarded.NeedDebug {
-		t.Fatalf("discard need flags must be false: %+v", discarded)
+	if !discarded.NeedRating || discarded.NeedDebug {
+		t.Fatalf("answered discard need flags=%v/%v", discarded.NeedRating, discarded.NeedDebug)
 	}
 	exceptPushes = env.log.exceptPushes()
 	if len(exceptPushes) != 2 || exceptPushes[0].userID != env.caller.ID || exceptPushes[1].userID != env.callee.ID {
@@ -935,12 +935,10 @@ func TestPhoneDhConfigSignalingLimitAndMisc(t *testing.T) {
 	if _, ok := out.(*tg.BoolTrue); !ok {
 		t.Fatalf("saveCallDebug=%T", out)
 	}
-	out = mustPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+	_, err := callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
 		Peer: tg.InputPhoneCall{ID: 1, AccessHash: 2}, Rating: 5,
 	})
-	if _, ok := out.(*tg.Updates); !ok {
-		t.Fatalf("setCallRating=%T", out)
-	}
+	requirePhoneRPCError(t, err, 400, "CALL_PEER_INVALID")
 
 	_, gaHash := phoneTestGA(31)
 	gb := phoneTestGB(8)
@@ -950,7 +948,7 @@ func TestPhoneDhConfigSignalingLimitAndMisc(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.d.SetCallSignalingMaxBytes(8)
-	_, err := callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSendSignalingDataRequest{
+	_, err = callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSendSignalingDataRequest{
 		Peer: peer, Data: []byte("123456789"),
 	})
 	requirePhoneRPCError(t, err, 400, "DATA_INVALID")
@@ -1368,10 +1366,202 @@ func TestPhoneMiscHandlersThroughHandle(t *testing.T) {
 	if _, ok := out.(*tg.BoolTrue); !ok {
 		t.Fatalf("handle saveCallDebug=%T", out)
 	}
+	peer, _ := establishPhoneCall(t, env, 502)
+	if _, err := callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneDiscardCallRequest{
+		Peer: peer, Reason: &tg.PhoneCallDiscardReasonHangup{},
+	}); err != nil {
+		t.Fatalf("handle discardCall: %v", err)
+	}
 	out = callPhoneHandle(t, env.d, env.callerSess, phoneTestCallerSession, layerx.SymPhoneSetCallRating, &tg.PhoneSetCallRatingRequest{
-		Peer: tg.InputPhoneCall{ID: 1, AccessHash: 2}, Rating: 5,
+		Peer: peer, Rating: 5,
 	})
 	if _, ok := out.(*tg.Updates); !ok {
 		t.Fatalf("handle setCallRating=%T", out)
+	}
+}
+
+func TestPhoneSetCallRatingPersistsAndAuthorizes(t *testing.T) {
+	env := newPhoneTestEnv(t)
+	ctx := context.Background()
+
+	_, waitHash := phoneTestGA(99)
+	waiting := env.request(env.callerSess, phoneTestCallerSession, env.callee, 500, waitHash, false)
+	waitPeer := tg.InputPhoneCall{ID: waiting.ID, AccessHash: waiting.AccessHash}
+	waitDiscard, err := callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneDiscardCallRequest{
+		Peer: waitPeer, Reason: &tg.PhoneCallDiscardReasonHangup{},
+	})
+	if err != nil {
+		t.Fatalf("discard unanswered: %v", err)
+	}
+	waitUpdates, ok := waitDiscard.(*tg.Updates)
+	if !ok || len(waitUpdates.Updates) != 1 {
+		t.Fatalf("unanswered discard=%T", waitDiscard)
+	}
+	waitDiscarded, ok := waitUpdates.Updates[0].(*tg.UpdatePhoneCall).PhoneCall.(*tg.PhoneCallDiscarded)
+	if !ok || waitDiscarded.NeedRating || waitDiscarded.NeedDebug {
+		t.Fatalf("unanswered discard payload=%T need=%v", waitUpdates.Updates[0], waitDiscarded != nil && waitDiscarded.NeedRating)
+	}
+	_, err = callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+		Peer: waitPeer, Rating: 5, Comment: "never answered",
+	})
+	requirePhoneRPCError(t, err, 400, "CALL_PEER_INVALID")
+
+	peer, _ := establishPhoneCall(t, env, 501)
+
+	_, err = callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+		Peer: peer, Rating: 5, Comment: "too early",
+	})
+	requirePhoneRPCError(t, err, 400, "CALL_PEER_INVALID")
+
+	if _, err := callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneDiscardCallRequest{
+		Peer: peer, Duration: 42, Reason: &tg.PhoneCallDiscardReasonHangup{},
+	}); err != nil {
+		t.Fatalf("discard: %v", err)
+	}
+
+	_, err = callPhoneRPC(t, env.d, env.otherSess, phoneTestOtherSession, &tg.PhoneSetCallRatingRequest{
+		Peer: peer, Rating: 5, Comment: "not mine",
+	})
+	requirePhoneRPCError(t, err, 400, "CALL_PEER_INVALID")
+
+	_, err = callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+		Peer: tg.InputPhoneCall{ID: peer.ID, AccessHash: peer.AccessHash + 1}, Rating: 5,
+	})
+	requirePhoneRPCError(t, err, 400, "CALL_PEER_INVALID")
+
+	for _, bad := range []int{0, 6} {
+		_, err = callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+			Peer: peer, Rating: bad,
+		})
+		requirePhoneRPCError(t, err, 400, "BAD_REQUEST")
+	}
+	_, err = callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+		Peer: peer, Rating: 5, Comment: strings.Repeat("x", 1001),
+	})
+	requirePhoneRPCError(t, err, 400, "BAD_REQUEST")
+	for _, badComment := range []string{
+		"bad\x01char", "bad\u0085char", "bad\x7fchar", "bad‮char",
+		"bad⁦char", "bad\ufeffchar", "bad char", string([]byte{0xff, 0xfe}),
+	} {
+		_, err = callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+			Peer: peer, Rating: 5, Comment: badComment,
+		})
+		requirePhoneRPCError(t, err, 400, "BAD_REQUEST")
+	}
+
+	out, err := callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+		Peer: peer, Rating: 5, Comment: "great #test",
+	})
+	if err != nil {
+		t.Fatalf("caller rating: %v", err)
+	}
+	if _, ok := out.(*tg.Updates); !ok {
+		t.Fatalf("setCallRating=%T", out)
+	}
+	var rating, peerID, duration int64
+	var comment string
+	if err := env.st.DB.QueryRowContext(ctx,
+		`SELECT rating, comment, peer_id, duration FROM call_ratings WHERE call_id=? AND user_id=?`,
+		peer.ID, env.caller.ID,
+	).Scan(&rating, &comment, &peerID, &duration); err != nil {
+		t.Fatalf("query caller rating: %v", err)
+	}
+	if rating != 5 || comment != "great #test" || peerID != env.callee.ID || duration != 42 {
+		t.Fatalf("caller rating row=%d %q peer=%d dur=%d", rating, comment, peerID, duration)
+	}
+
+	if _, err := callPhoneRPC(t, env.d, env.calleeSess, phoneTestCalleeSession, &tg.PhoneSetCallRatingRequest{
+		Peer: peer, Rating: 4, Comment: "ok 👍\U0001F468‍\U0001F469‍\U0001F467",
+	}); err != nil {
+		t.Fatalf("callee rating: %v", err)
+	}
+	if err := env.st.DB.QueryRowContext(ctx,
+		`SELECT peer_id FROM call_ratings WHERE call_id=? AND user_id=?`, peer.ID, env.callee.ID,
+	).Scan(&peerID); err != nil {
+		t.Fatalf("query callee rating: %v", err)
+	}
+	if peerID != env.caller.ID {
+		t.Fatalf("callee rating peer=%d", peerID)
+	}
+
+	if _, err := callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+		Peer: peer, Rating: 2, Comment: "update",
+	}); err != nil {
+		t.Fatalf("caller re-rating: %v", err)
+	}
+	var count int
+	if err := env.st.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*), MAX(rating), MAX(comment) FROM call_ratings WHERE call_id=? AND user_id=?`,
+		peer.ID, env.caller.ID,
+	).Scan(&count, &rating, &comment); err != nil {
+		t.Fatalf("query re-rating: %v", err)
+	}
+	if count != 1 || rating != 2 || comment != "update" {
+		t.Fatalf("re-rating count=%d rating=%d comment=%q", count, rating, comment)
+	}
+
+	env.d.SetPhoneService(phone.NewCallService(phone.Config{}))
+	_, err = callPhoneRPC(t, env.d, env.otherSess, phoneTestOtherSession, &tg.PhoneSetCallRatingRequest{
+		Peer: peer, Rating: 5, Comment: "db fallback not mine",
+	})
+	requirePhoneRPCError(t, err, 400, "CALL_PEER_INVALID")
+	_, err = callPhoneRPC(t, env.d, env.calleeSess, phoneTestCalleeSession, &tg.PhoneSetCallRatingRequest{
+		Peer: tg.InputPhoneCall{ID: peer.ID, AccessHash: peer.AccessHash + 1}, Rating: 5,
+	})
+	requirePhoneRPCError(t, err, 400, "CALL_PEER_INVALID")
+	unansweredID := time.Now().UnixNano()
+	if _, err := env.st.DB.ExecContext(ctx, `
+		INSERT INTO call_records (call_id, access_hash, caller_id, callee_id, video, duration, date, start_date, ended_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		unansweredID, 777, env.caller.ID, env.callee.ID, 0, 0, 1700000000, 0, 1700000010); err != nil {
+		t.Fatalf("insert unanswered call record: %v", err)
+	}
+	_, err = callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneSetCallRatingRequest{
+		Peer: tg.InputPhoneCall{ID: unansweredID, AccessHash: 777}, Rating: 5,
+	})
+	requirePhoneRPCError(t, err, 400, "CALL_PEER_INVALID")
+	if _, err := callPhoneRPC(t, env.d, env.calleeSess, phoneTestCalleeSession, &tg.PhoneSetCallRatingRequest{
+		Peer: peer, Rating: 3, Comment: "after restart",
+	}); err != nil {
+		t.Fatalf("rating after memory reset: %v", err)
+	}
+	if err := env.st.DB.QueryRowContext(ctx,
+		`SELECT rating, comment FROM call_ratings WHERE call_id=? AND user_id=?`, peer.ID, env.callee.ID,
+	).Scan(&rating, &comment); err != nil {
+		t.Fatalf("query fallback rating: %v", err)
+	}
+	if rating != 3 || comment != "after restart" {
+		t.Fatalf("fallback rating=%d %q", rating, comment)
+	}
+}
+
+func TestPhoneHangupDurationClamped(t *testing.T) {
+	env := newPhoneTestEnv(t)
+	peer, _ := establishPhoneCall(t, env, 601)
+	out, err := callPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.PhoneDiscardCallRequest{
+		Peer: peer, Duration: 9999999, Reason: &tg.PhoneCallDiscardReasonHangup{},
+	})
+	if err != nil {
+		t.Fatalf("discard: %v", err)
+	}
+	upd, ok := out.(*tg.Updates)
+	if !ok || len(upd.Updates) != 1 {
+		t.Fatalf("discard result=%T", out)
+	}
+	discarded, ok := upd.Updates[0].(*tg.UpdatePhoneCall).PhoneCall.(*tg.PhoneCallDiscarded)
+	if !ok {
+		t.Fatalf("discard payload=%T", upd.Updates[0])
+	}
+	if d, _ := discarded.GetDuration(); d != 21600 {
+		t.Fatalf("clamped duration=%d", d)
+	}
+	var stored int
+	if err := env.st.DB.QueryRowContext(context.Background(),
+		`SELECT duration FROM call_records WHERE call_id=?`, peer.ID,
+	).Scan(&stored); err != nil {
+		t.Fatalf("query call record: %v", err)
+	}
+	if stored != 21600 {
+		t.Fatalf("stored duration=%d", stored)
 	}
 }

@@ -70,6 +70,10 @@ export const usersApi = {
   revoke: (id, data) => http.post(`users/${id}/authorizations/revoke`, data),
 }
 
+export const callsApi = {
+  ratings: (params) => http.get('call-ratings', { params }),
+}
+
 export function apiError(e, fallback) {
   return e?.response?.data?.error || e?.message || fallback || '请求失败'
 }

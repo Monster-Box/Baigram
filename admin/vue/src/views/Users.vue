@@ -8,6 +8,7 @@ import { can } from '../permissions'
 
 const loading = ref(false)
 const q = ref('')
+const searchedQ = ref('')
 const users = ref([])
 const page = ref(0)
 const pageSize = 50
@@ -22,6 +23,9 @@ let listSeq = 0
 
 const writable = computed(() => can('users', true))
 const hasNext = computed(() => hasMore.value)
+const emptyText = computed(() =>
+  searchedQ.value ? t('没有匹配的用户') : t('请输入 ID / 用户名 / 名字 / 姓氏 / 手机号 搜索用户'),
+)
 const drawerSize = ref(window.innerWidth < 768 ? '100%' : '70%')
 
 function syncDrawerSize() {
@@ -29,14 +33,19 @@ function syncDrawerSize() {
 }
 
 async function loadUsers(targetPage = page.value) {
-  if (loading.value) {
+  if (!searchedQ.value) {
+    listSeq++
+    loading.value = false
+    users.value = []
+    hasMore.value = false
+    page.value = 0
     return
   }
   const seq = ++listSeq
   loading.value = true
   try {
     const { data } = await usersApi.list({
-      q: q.value.trim(),
+      q: searchedQ.value,
       limit: pageSize,
       offset: targetPage * pageSize,
     })
@@ -58,10 +67,7 @@ async function loadUsers(targetPage = page.value) {
 }
 
 function search() {
-  if (loading.value) {
-    return
-  }
-  page.value = 0
+  searchedQ.value = q.value.trim()
   loadUsers(0)
 }
 
@@ -179,7 +185,6 @@ async function revokeOthers(keep) {
 onMounted(() => {
   syncDrawerSize()
   window.addEventListener('resize', syncDrawerSize)
-  loadUsers()
 })
 
 onBeforeUnmount(() => {
@@ -193,13 +198,13 @@ onBeforeUnmount(() => {
       <el-form-item :label="$t('用户')">
         <el-input
           v-model="q"
-          :placeholder="$t('手机号 / 用户名 / ID')"
+          :placeholder="$t('ID / 用户名 / 名字 / 姓氏 / 手机号')"
           clearable
           style="max-width: 320px"
         />
       </el-form-item>
       <el-form-item>
-        <el-button type="primary" :icon="Search" native-type="submit" :disabled="loading">
+        <el-button type="primary" :icon="Search" native-type="submit">
           {{ $t('搜索') }}
         </el-button>
         <el-button :icon="Refresh" :loading="loading" @click="loadUsers()">
@@ -211,6 +216,7 @@ onBeforeUnmount(() => {
     <el-table
       v-loading="loading"
       :data="users"
+      :empty-text="emptyText"
       stripe
       border
       @row-click="openUser"
@@ -223,7 +229,7 @@ onBeforeUnmount(() => {
       <el-table-column prop="created_at" :label="$t('注册时间')" width="180" />
     </el-table>
 
-    <div class="pager">
+    <div v-if="searchedQ" class="pager">
       <el-button size="small" :disabled="loading || page === 0" @click="prevPage">
         {{ $t('上一页') }}
       </el-button>

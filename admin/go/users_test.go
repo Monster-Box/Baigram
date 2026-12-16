@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -137,7 +138,9 @@ func TestUsersListAndDetail(t *testing.T) {
 	ctx := context.Background()
 
 	phone := randomPhone(t, "+86159")
-	u, err := st.CreateUser(ctx, phone, "Admin", "Target")
+	firstName := "F" + randomKeyHex(t)[:6]
+	lastName := "L" + randomKeyHex(t)[:6]
+	u, err := st.CreateUser(ctx, phone, firstName, lastName)
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
@@ -155,15 +158,50 @@ func TestUsersListAndDetail(t *testing.T) {
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM users WHERE id=?`, u.ID)
 	})
 
-	rec := getJSON(t, s, "/admin/api/v1/users?q="+phone, super)
+	rec := getJSON(t, s, "/admin/api/v1/users", super)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("list status = %d body = %s", rec.Code, rec.Body.String())
+		t.Fatalf("empty list status = %d body = %s", rec.Code, rec.Body.String())
 	}
-	var list struct {
-		Items []adminUserItem `json:"items"`
+	var emptyList struct {
+		Items   []adminUserItem `json:"items"`
+		HasMore bool            `json:"has_more"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list.Items) != 1 || list.Items[0].ID != u.ID {
-		t.Fatalf("list body = %s", rec.Body.String())
+	if err := json.Unmarshal(rec.Body.Bytes(), &emptyList); err != nil || len(emptyList.Items) != 0 || emptyList.HasMore {
+		t.Fatalf("empty list body = %s", rec.Body.String())
+	}
+
+	for _, query := range []string{phone, fmt.Sprintf("%d", u.ID), firstName, lastName} {
+		rec = getJSON(t, s, "/admin/api/v1/users?q="+url.QueryEscape(query), super)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list q=%s status = %d body = %s", query, rec.Code, rec.Body.String())
+		}
+		var list struct {
+			Items []adminUserItem `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+			t.Fatalf("list q=%s json: %v", query, err)
+		}
+		found := false
+		for _, it := range list.Items {
+			if it.ID == u.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("list q=%s body = %s", query, rec.Body.String())
+		}
+	}
+	rec = getJSON(t, s, "/admin/api/v1/users?q="+url.QueryEscape(phone)+"&offset=100001", super)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("offset cap status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var capList struct {
+		Items   []adminUserItem `json:"items"`
+		HasMore bool            `json:"has_more"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &capList); err != nil || len(capList.Items) != 0 || capList.HasMore {
+		t.Fatalf("offset cap body = %s", rec.Body.String())
 	}
 
 	rec = getJSON(t, s, fmt.Sprintf("/admin/api/v1/users/%d", u.ID), super)

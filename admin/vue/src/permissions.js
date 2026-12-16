@@ -12,6 +12,12 @@ export const navigation = [
     permission: 'users',
   },
   {
+    path: '/calls',
+    title: '通话评价',
+    icon: 'Phone',
+    permission: 'calls',
+  },
+  {
     path: '/admins',
     title: '后台账号',
     icon: 'Setting',

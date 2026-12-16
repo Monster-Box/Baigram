@@ -69,6 +69,8 @@ func newTestUser(t *testing.T, st *database.Store, tag string) *database.User {
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM revoked_auth_keys WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM authorizations WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM auth_keys WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM call_ratings WHERE user_id=? OR peer_id=?`, u.ID, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM call_records WHERE caller_id=? OR callee_id=?`, u.ID, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM users WHERE id=?`, u.ID)
 	})
 	return u

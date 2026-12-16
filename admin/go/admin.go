@@ -153,6 +153,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/admin/api/v1/apps/", s.guard("apps", s.handleAppByID))
 	s.mux.HandleFunc("/admin/api/v1/users", s.guard("users", s.handleUsers))
 	s.mux.HandleFunc("/admin/api/v1/users/", s.guard("users", s.handleUserByID))
+	s.mux.HandleFunc("/admin/api/v1/call-ratings", s.guard("calls", s.handleCallRatings))//calls路由
 	s.mux.HandleFunc("/admin/api/v1/permissions", s.guard("admins", s.handlePermissionModules))
 	s.mux.HandleFunc("/admin/api/", func(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusNotFound, "not found")

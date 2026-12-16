@@ -495,6 +495,8 @@ func (s *Service) Hangup(ctx context.Context, userID, callID, accessHash int64, 
 	}
 	if e.snap.StartDate == 0 || duration < 0 {
 		duration = 0
+	} else if maxDur := int(s.cfg.CallDurationLimit / time.Second); maxDur > 0 && duration > maxDur {
+		duration = maxDur
 	}
 	s.book.closeRecordLocked(e, reason, duration, int(s.clockNow().Unix()))
 	return e.snap, false, nil

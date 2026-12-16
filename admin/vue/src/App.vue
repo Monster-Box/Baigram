@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { House, Key, Moon, Setting, Sunny, User } from '@element-plus/icons-vue'
+import { House, Key, Moon, Phone, Setting, Sunny, User } from '@element-plus/icons-vue'
 import { authApi, clearToken } from './api'
 import { account, can, navigation } from './permissions'
 import { isDark, toggleTheme } from './theme'
@@ -10,7 +10,7 @@ import { isDark, toggleTheme } from './theme'
 const route = useRoute()
 const router = useRouter()
 const isLogin = computed(() => route.path === '/login')
-const icons = { House, Key, Setting, User }
+const icons = { House, Key, Phone, Setting, User }
 const menus = computed(() =>
   navigation.filter((item) => !item.permission || can(item.permission)),
 )

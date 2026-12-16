@@ -2,16 +2,17 @@ package database
 
 import (
 	"context"
-	"strings"
 )
 
 func (s *Store) AdminSearchUsers(ctx context.Context, q string, limit, offset int) ([]User, error) {
-	q = strings.TrimSpace(q)
-	if limit <= 0 || limit > 100 {
-		limit = 50
+	q = normalizeAdminSearchQ(q)
+	limit = normalizeAdminLimit(limit)
+	offset = normalizeAdminOffset(offset)
+	if q == "" {
+		return []User{}, nil
 	}
-	if offset < 0 {
-		offset = 0
+	if offset > maxAdminOffset {
+		return []User{}, nil
 	}
 	like := "%" + escapeLike(q) + "%"
 	rows, err := s.DB.QueryContext(ctx, `
@@ -19,12 +20,13 @@ func (s *Store) AdminSearchUsers(ctx context.Context, q string, limit, offset in
 		       birthday_day, birthday_month, birthday_year, profile_photo_id,
 		       profile_photo_dc, profile_photo_thumb, last_seen_at, created_at
 		FROM users
-		WHERE ? = ''
+		WHERE CAST(id AS CHAR) = ?
 		   OR phone LIKE ?
 		   OR COALESCE(username,'') LIKE ?
-		   OR CAST(id AS CHAR) = ?
+		   OR first_name LIKE ?
+		   OR last_name LIKE ?
 		ORDER BY id DESC
-		LIMIT ? OFFSET ?`, q, like, like, q, limit, offset)
+		LIMIT ? OFFSET ?`, q, like, like, like, like, limit, offset)
 	if err != nil {
 		return nil, err
 	}

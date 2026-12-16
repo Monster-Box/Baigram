@@ -90,6 +90,31 @@ func (d *Dispatcher) sendPhoneCallServiceMessage(ctx context.Context, st *databa
 	if st == nil || !call.Ended() || call.AdminID == 0 || call.ParticipantID == 0 {
 		return
 	}
+	rec := database.CallRecord{
+		CallID:     call.ID,
+		AccessHash: call.AccessHash,
+		CallerID:   call.AdminID,
+		CalleeID:   call.ParticipantID,
+		Video:      call.Video,
+		Duration:   call.Duration,
+		Date:       call.Date,
+		StartDate:  call.StartDate,
+		EndedAt:    int64(call.DiscardedAt),
+	}
+	saveCtx := context.WithoutCancel(ctx)
+	var recErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		recErr = st.SaveCallRecord(saveCtx, rec)
+		if recErr == nil {
+			break
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * 25 * time.Millisecond)
+		}
+	}
+	if recErr != nil {
+		d.log.Error("phone call record", "call_id", call.ID, "err", recErr)
+	}
 	msg, senderPts, receiverPts, err := st.AddServiceMessageEx(ctx, database.ServiceMessageRequest{
 		FromID:     call.AdminID,
 		ToID:       call.ParticipantID,

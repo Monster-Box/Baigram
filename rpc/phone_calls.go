@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
@@ -288,7 +291,31 @@ func registerPhoneHandlers(d *Dispatcher) {
 		if !ok || req == nil {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
-		if _, err := requireUser(ctx); err != nil {
+		userID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		if req.Rating < 1 || req.Rating > 5 {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		comment := strings.TrimSpace(req.Comment)
+		if !utf8.ValidString(comment) || utf8.RuneCountInString(comment) > 1000 {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		for _, r := range comment {
+			if r == '\n' || r == '\r' || r == '\t' {
+				continue
+			}
+			if unicode.IsControl(r) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) ||
+				r == 0x200e || r == 0x200f || r == 0x061c || r == 0x2028 || r == 0x2029 || r == 0xfeff {
+				return nil, authErr(400, "BAD_REQUEST")
+			}
+		}
+		if err := d.recordCallRating(ctx, st, userID, req.Peer.ID, req.Peer.AccessHash, req.Rating, comment, req.UserInitiative); err != nil {
 			return nil, err
 		}
 		return &tg.Updates{
