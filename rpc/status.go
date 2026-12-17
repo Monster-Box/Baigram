@@ -77,6 +77,18 @@ func registerStatusHandlers(d *Dispatcher) {
 		}
 		status, _ := d.setPresenceFromContext(ctx, st, userID, req.Offline, presencePersistSync)
 		d.pushUserStatus(ctx, st, userID, status)
+		if !req.Offline {
+			d.goPresence(func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						d.log.Error("rpc: push peer presence panic", "user_id", userID, "panic", rec)
+					}
+				}()
+				pushCtx, cancel := presenceBackgroundContext(ctx, 10*time.Second)
+				defer cancel()
+				d.pushOnlinePeerStatusesToCurrentSession(pushCtx, userID)
+			})
+		}
 		return &tg.BoolTrue{}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register account.updateStatus", "err", err)

@@ -220,6 +220,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerSearchMessagesHandler(d)
 	registerStatusHandlers(d)
 	registerTypingHandlers(d)
+	registerEmojiSetHandlers(d)
 	registerPrivacyHandlers(d)
 	registerUsernameHandler(d)
 	registerCheckUsernameHandler(d)
@@ -364,9 +365,6 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 			return mtp.RPCResult(msgID, mtp.RPCError(401, "AUTH_KEY_UNREGISTERED")), nil
 		}
 		d.touchAuthorization(ctx, sess)
-		if !skipPresenceAnnounce(sym) {
-			d.announceSessionOnline(ctx, sess.UserID())
-		}
 	}
 
 	//capture layer from invokeWithLayer wrapper if present

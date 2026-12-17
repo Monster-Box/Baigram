@@ -234,7 +234,7 @@ func TestPresenceSweeperExpiresOnline(t *testing.T) {
 	}
 }
 
-func TestPresenceAnnouncePerRPCAndDedup(t *testing.T) {
+func TestOrdinaryRPCDoesNotAnnounceOnline(t *testing.T) {
 	st := openTestStore(t)
 	d := newPresenceDispatcher(t, st)
 	alice := newTestUser(t, st, "PAA")
@@ -242,7 +242,6 @@ func TestPresenceAnnouncePerRPCAndDedup(t *testing.T) {
 	if _, err := st.SendMessage(context.Background(), alice.ID, bob.ID, "hi", int(time.Now().Unix())); err != nil {
 		t.Fatalf("send message: %v", err)
 	}
-
 	callRPCAs(t, d, authorizedTestSession(t, d, bob.ID), &tg.AccountUpdateStatusRequest{Offline: false})
 
 	var mu sync.Mutex
@@ -255,67 +254,63 @@ func TestPresenceAnnouncePerRPCAndDedup(t *testing.T) {
 		}
 		return 1
 	})
+
+	sess := authorizedTestSession(t, d, alice.ID)
+	callHandle(t, d, sess, layerx.SymUsersGetUsers, &tg.UsersGetUsersRequest{
+		ID: []tg.InputUserClass{&tg.InputUser{UserID: alice.ID, AccessHash: alice.AccessHash}},
+	})
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	online := onlineStatusPushes(pushesToBob)
+	mu.Unlock()
+	if online != 0 {
+		t.Fatalf("ordinary RPC announced online %d times", online)
+	}
+	if status, ok := d.presence.statusFor(alice.ID, int(time.Now().Unix())); ok {
+		t.Fatalf("ordinary RPC created presence entry: %+v", status)
+	}
+}
+
+func TestConnectedSessionWithoutPresenceNotOnline(t *testing.T) {
+	st := openTestStore(t)
+	d := newPresenceDispatcher(t, st)
+	alice := newTestUser(t, st, "PCA")
+	bob := newTestUser(t, st, "PCB")
+	if _, err := st.SendMessage(context.Background(), alice.ID, bob.ID, "hi", int(time.Now().Unix())); err != nil {
+		t.Fatalf("send message: %v", err)
+	}
+	d.SetLiveConn(func(userID int64) bool { return userID == bob.ID })
+	if _, ok := userStatusOf(t, d, alice, bob).(*tg.UserStatusOnline); ok {
+		t.Fatal("live connection without explicit status rendered online")
+	}
+
 	var sessMu sync.Mutex
 	var sessionPushes []bin.Object
 	d.SetSessionPusher(func(userID int64, authKeyHex string, sessionID int64, obj bin.Object) int {
-		if userID == alice.ID {
-			sessMu.Lock()
-			sessionPushes = append(sessionPushes, obj)
-			sessMu.Unlock()
-		}
+		sessMu.Lock()
+		sessionPushes = append(sessionPushes, obj)
+		sessMu.Unlock()
 		return 1
 	})
-
-	sess := authorizedTestSession(t, d, alice.ID)
-	callHandleAs := func() {
-		ctor, ok := layerx.Ctor(layerx.L228, layerx.SymUsersGetUsers)
+	aliceSess := authorizedTestSession(t, d, alice.ID)
+	ctx := withRPCSession(withPresenceSession(context.Background(), aliceSess, &mtp.Envelope{SessionID: 21}), aliceSess)
+	d.pushOnlinePeerStatusesToCurrentSession(ctx, alice.ID)
+	sessMu.Lock()
+	defer sessMu.Unlock()
+	for _, obj := range sessionPushes {
+		ups, ok := obj.(*tg.Updates)
 		if !ok {
-			t.Fatal("no ctor")
+			continue
 		}
-		var b bin.Buffer
-		if err := (&tg.UsersGetUsersRequest{ID: []tg.InputUserClass{&tg.InputUser{UserID: alice.ID, AccessHash: alice.AccessHash}}}).Encode(&b); err != nil {
-			t.Fatalf("encode: %v", err)
-		}
-		if _, err := d.Handle(context.Background(), sess, &mtp.Envelope{SessionID: 77}, 1, ctor, b.Buf); err != nil {
-			t.Fatalf("handle: %v", err)
-		}
-	}
-
-	callHandleAs()
-	waitForCondition(t, 2*time.Second, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return onlineStatusPushes(pushesToBob) >= 1
-	})
-	waitForCondition(t, 2*time.Second, func() bool {
-		sessMu.Lock()
-		defer sessMu.Unlock()
-		for _, obj := range sessionPushes {
-			updates, ok := obj.(*tg.Updates)
-			if !ok {
+		for _, u := range ups.Updates {
+			st, ok := u.(*tg.UpdateUserStatus)
+			if !ok || st.UserID != bob.ID {
 				continue
 			}
-			for _, u := range updates.Updates {
-				if st, ok := u.(*tg.UpdateUserStatus); ok && st.UserID == bob.ID {
-					if _, online := st.Status.(*tg.UserStatusOnline); online {
-						return true
-					}
-				}
+			if _, online := st.Status.(*tg.UserStatusOnline); online {
+				t.Fatalf("connected session without presence pushed as online: %#v", ups)
 			}
 		}
-		return false
-	})
-
-	mu.Lock()
-	before := onlineStatusPushes(pushesToBob)
-	mu.Unlock()
-	callHandleAs()
-	time.Sleep(80 * time.Millisecond)
-	mu.Lock()
-	after := onlineStatusPushes(pushesToBob)
-	mu.Unlock()
-	if after != before {
-		t.Fatalf("online renewal pushed again within dedup window: before=%d after=%d", before, after)
 	}
 }
 
@@ -620,7 +615,7 @@ func TestFlushLastSeenFailureRequeuesWithBackoff(t *testing.T) {
 	}
 }
 
-func TestHandleUpdateStatusOfflineSkipsOnlineAnnounce(t *testing.T) {
+func TestHandleUpdateStatusOfflineNotOverriddenByRPC(t *testing.T) {
 	st := openTestStore(t)
 	d := newPresenceDispatcher(t, st)
 	alice := newTestUser(t, st, "PUO")
@@ -639,18 +634,25 @@ func TestHandleUpdateStatusOfflineSkipsOnlineAnnounce(t *testing.T) {
 		return 1
 	})
 	sess := authorizedTestSession(t, d, alice.ID)
-	ctor, ok := layerx.Ctor(layerx.L228, layerx.SymAccountUpdateStatus)
-	if !ok {
-		t.Fatal("no ctor")
+	callWithSession := func(sym layerx.Sym, req bin.Object, msgID int64) {
+		t.Helper()
+		ctor, ok := layerx.Ctor(layerx.L228, sym)
+		if !ok {
+			t.Fatalf("no ctor for %s", layerx.SymName(sym))
+		}
+		var b bin.Buffer
+		if err := req.Encode(&b); err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		if _, err := d.Handle(context.Background(), sess, &mtp.Envelope{SessionID: 8}, msgID, ctor, b.Buf); err != nil {
+			t.Fatalf("handle: %v", err)
+		}
 	}
-	var b bin.Buffer
-	if err := (&tg.AccountUpdateStatusRequest{Offline: true}).Encode(&b); err != nil {
-		t.Fatalf("encode: %v", err)
-	}
-	if _, err := d.Handle(context.Background(), sess, &mtp.Envelope{SessionID: 8}, 1, ctor, b.Buf); err != nil {
-		t.Fatalf("handle: %v", err)
-	}
-	time.Sleep(60 * time.Millisecond)
+	callWithSession(layerx.SymAccountUpdateStatus, &tg.AccountUpdateStatusRequest{Offline: true}, 1)
+	callWithSession(layerx.SymUsersGetUsers, &tg.UsersGetUsersRequest{
+		ID: []tg.InputUserClass{&tg.InputUser{UserID: alice.ID, AccessHash: alice.AccessHash}},
+	}, 2)
+	time.Sleep(80 * time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
 	if len(bobPushes) == 0 {
@@ -664,10 +666,13 @@ func TestHandleUpdateStatusOfflineSkipsOnlineAnnounce(t *testing.T) {
 		for _, u := range updates.Updates {
 			if st, ok := u.(*tg.UpdateUserStatus); ok {
 				if _, online := st.Status.(*tg.UserStatusOnline); online {
-					t.Fatalf("updateStatus(offline) pushed online: %#v", updates)
+					t.Fatalf("offline user flipped online after ordinary RPC: %#v", updates)
 				}
 			}
 		}
+	}
+	if status, ok := d.presence.statusFor(alice.ID, int(time.Now().Unix())); !ok || status.Kind != presenceOffline {
+		t.Fatalf("presence after ordinary RPC = %+v ok=%v, want offline", status, ok)
 	}
 }
 

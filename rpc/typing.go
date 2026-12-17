@@ -2,6 +2,8 @@ package rpc
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/gotd/td/layerx"
@@ -34,7 +36,17 @@ func registerTypingHandlers(d *Dispatcher) {
 		if action == nil {
 			action = &tg.SendMessageTypingAction{}
 		}
-		d.log.Debug("rpc: setTyping", "peer", peer.ID, "action", action.TypeName())
+		if interaction, ok := action.(*tg.SendMessageEmojiInteraction); ok && interaction != nil {
+			if interaction.MsgID <= 0 {
+				return nil, authErr(400, "MESSAGE_ID_INVALID")
+			}
+			if _, err := st.GetMessageInConv(ctx, viewerID, peer.ID, int64(interaction.MsgID)); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil, authErr(400, "MESSAGE_ID_INVALID")
+				}
+				return nil, err
+			}
+		}
 		upd := &tg.Updates{
 			Updates: []tg.UpdateClass{
 				&tg.UpdateUserTyping{UserID: viewerID, Action: action},
@@ -44,7 +56,19 @@ func registerTypingHandlers(d *Dispatcher) {
 			Date:  int(time.Now().Unix()),
 			Seq:   0,
 		}
-		d.pushToUser(peer.ID, upd)
+		pushed := d.pushToUser(peer.ID, upd)
+		//fix: click animation debugging
+		switch a := action.(type) {
+		case *tg.SendMessageEmojiInteraction:
+			d.log.Debug("rpc: setTyping emojiInteraction",
+				"from", viewerID, "peer", peer.ID, "pushed", pushed,
+				"msg_id", a.MsgID, "emoticon", a.Emoticon, "interaction", a.Interaction.Data)
+		case *tg.SendMessageEmojiInteractionSeen:
+			d.log.Debug("rpc: setTyping emojiInteractionSeen",
+				"from", viewerID, "peer", peer.ID, "pushed", pushed, "emoticon", a.Emoticon)
+		default:
+			d.log.Debug("rpc: setTyping", "peer", peer.ID, "action", action.TypeName(), "pushed", pushed)
+		}
 		return &tg.BoolTrue{}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register setTyping", "err", err)

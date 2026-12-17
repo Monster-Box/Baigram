@@ -17,6 +17,8 @@ baigram.exe
 #login appconfig 
 /data/appconfig.json
 
+# emoji data
+/data/emoji/
 #logs
 baigram.err.log
 baigram.out.log
@@ -27,9 +29,14 @@ baigram.out.log
 #langpacks
 /data/langs
 
+#session
+/tools/*.session
+
 #vue产物
 /admin/vue/node_modules
 /admin/vue/dist
 
 #geoip本地库
 /data/geoip
+
+

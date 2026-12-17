@@ -313,6 +313,9 @@ func main() {
 	if err := rpc.LoadLangPacks(get("LANGPACK_DIR", "data/langs")); err != nil {
 		slog.Warn("load langpacks", "err", err)
 	}
+	if err := rpc.LoadEmojiSets(get("EMOJI_DIR", "data/emoji")); err != nil {
+		slog.Warn("load emoji sets", "err", err)
+	}
 	go watchLangPacks(get("LANGPACK_DIR", "data/langs"))
 	rpc.SetTranslateKey(get("TRANSLATE_API_KEY", ""))
 	rpc.SetTranslateEnabled(get("TRANSLATE_ENABLED", "true") != "false")

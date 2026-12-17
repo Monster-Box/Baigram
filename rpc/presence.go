@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/gotd/td/bin"
-	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
 
 	"github.com/Monster-Box/Baigram/database"
@@ -525,9 +524,7 @@ func (d *Dispatcher) userPresenceStatus(u *database.User) userStatus {
 	if st, ok := d.presence.statusFor(u.ID, now); ok {
 		return st
 	}
-	if d.liveConn != nil && d.liveConn(u.ID) {
-		return userStatus{Kind: presenceOnline, Expires: now + int(userOnlineTTL/time.Second), WasOnline: now}
-	}
+	//fix: connection alone is not online - 只信 explicit updateStatus / login presence
 	if u.LastSeenAt > 0 {
 		return userStatus{Kind: presenceOffline, WasOnline: int(u.LastSeenAt)}
 	}
@@ -553,14 +550,6 @@ func (d *Dispatcher) setPresenceFromContext(ctx context.Context, st *database.St
 		}
 	}
 	return d.userPresenceStatus(&database.User{ID: userID, LastSeenAt: int64(now)}), notify
-}
-
-func skipPresenceAnnounce(sym layerx.Sym) bool {
-	switch sym {
-	case layerx.SymAccountUpdateStatus, layerx.SymAuthLogOut:
-		return true
-	}
-	return false
 }
 
 func (d *Dispatcher) announceSessionOnline(ctx context.Context, userID int64) {
@@ -753,11 +742,7 @@ func (d *Dispatcher) pushOnlinePeerStatusesToCurrentSession(ctx context.Context,
 		}
 		status, ok := d.presence.statusFor(peerID, now)
 		if !ok || status.Kind != presenceOnline {
-			if d.liveConn != nil && d.liveConn(peerID) {
-				status = userStatus{Kind: presenceOnline, Expires: now + int(userOnlineTTL/time.Second), WasOnline: now}
-			} else {
-				continue
-			}
+			continue
 		}
 		updates = append(updates, &tg.UpdateUserStatus{UserID: peerID, Status: userStatusTL(status)})
 	}
