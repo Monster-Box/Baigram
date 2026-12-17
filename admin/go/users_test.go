@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -56,11 +57,7 @@ func (f *fakeRevoker) AdminRevokeAuthorizationsExcept(ctx context.Context, userI
 
 func openAdminTestStore(t *testing.T) *database.Store {
 	t.Helper()
-	st, err := database.Open(database.Config{
-		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram_test",
-		RedisHost:     "127.0.0.1", RedisPort: 6380, RedisDB: 9,
-	})
+	st, err := database.Open(testStoreConfig())
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}
@@ -330,5 +327,38 @@ func TestRevokeAuthorizationValidationAndCalls(t *testing.T) {
 	}
 	if audits != 4 {
 		t.Fatalf("audit rows = %d, want 4", audits)
+	}
+}
+
+func testEnv(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func testEnvInt(name string, fallback int) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func testStoreConfig() database.Config {
+	return database.Config{
+		MySQLHost:     testEnv("MYSQL_HOST", "127.0.0.1"),
+		MySQLPort:     testEnvInt("MYSQL_PORT", 3306),
+		MySQLUser:     testEnv("MYSQL_USER", "root"),
+		MySQLPassword: os.Getenv("MYSQL_PASSWORD"),
+		MySQLDatabase: testEnv("MYSQL_TEST_DATABASE", testEnv("MYSQL_DATABASE", "baigram_test")),
+		RedisHost:     testEnv("REDIS_HOST", "127.0.0.1"),
+		RedisPort:     testEnvInt("REDIS_PORT", 6380),
+		RedisPassword: os.Getenv("REDIS_PASSWORD"),
+		RedisDB:       testEnvInt("REDIS_DB", 9),
 	}
 }

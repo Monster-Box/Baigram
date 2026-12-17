@@ -10,11 +10,11 @@ import (
 
 func TestAllowSendCodeFlood(t *testing.T) {
 	ctx := context.Background()
-	st, err := Open(Config{
-		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram_test", RedisHost: "127.0.0.1", RedisPort: 6380, RedisDB: 9,
-		SendCodeCooldown: 60 * time.Second, MaxSendCodePerIP: 2, MaxSendCodeGlobal: 4,
-	})
+	cfg := testStoreConfig()
+	cfg.SendCodeCooldown = 60 * time.Second
+	cfg.MaxSendCodePerIP = 2
+	cfg.MaxSendCodeGlobal = 4
+	st, err := Open(cfg)
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}
@@ -50,10 +50,7 @@ func TestAllowSendCodeFlood(t *testing.T) {
 
 func TestVerifyCodeAttemptLimit(t *testing.T) {
 	ctx := context.Background()
-	st, err := Open(Config{
-		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram_test", RedisHost: "127.0.0.1", RedisPort: 6380, RedisDB: 9,
-	})
+	st, err := Open(testStoreConfig())
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}

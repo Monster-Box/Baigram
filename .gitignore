@@ -40,3 +40,5 @@ baigram.out.log
 /data/geoip
 
 
+#临时日志输出目录与临时构建产物存放地
+/runtime/

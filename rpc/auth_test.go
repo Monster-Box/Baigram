@@ -64,11 +64,7 @@ func callRPCAs(t *testing.T, d *Dispatcher, sess *mtp.Session, req bin.Object) l
 }
 
 func TestAuthCodeFlow(t *testing.T) {
-	st, err := database.Open(database.Config{
-		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram_test",
-		RedisHost:     "127.0.0.1", RedisPort: 6380, RedisDB: 9,
-	})
+	st, err := database.Open(testStoreConfig())
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}
@@ -148,11 +144,7 @@ func TestAuthCodeFlow(t *testing.T) {
 
 // fix: desktop sends a normalized phone on signIn/signUp, hash must stay the identity
 func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
-	st, err := database.Open(database.Config{
-		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram_test",
-		RedisHost:     "127.0.0.1", RedisPort: 6380, RedisDB: 9,
-	})
+	st, err := database.Open(testStoreConfig())
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}

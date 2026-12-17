@@ -9,10 +9,7 @@ import (
 
 func TestUserLanguageRoundTrip(t *testing.T) {
 	ctx := context.Background()
-	st, err := Open(Config{
-		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram_test", RedisHost: "127.0.0.1", RedisPort: 6380, RedisDB: 9,
-	})
+	st, err := Open(testStoreConfig())
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}

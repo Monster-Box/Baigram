@@ -3,6 +3,9 @@ package rpc
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -19,9 +22,99 @@ import (
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
+func writeEmojiTestFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	sets := []struct {
+		name       string
+		shortName  string
+		id         int64
+		accessHash int64
+		count      int
+		hash       int
+	}{
+		{"AnimatedEmojies", "AnimatedEmojies", 1258816259751983, 6156437904436995071, 599, 101},
+		{"EmojiAnimations", "EmojiAnimations", 1258816259751996, -4127991908967610353, 121, 102},
+		{"EmojiGenericAnimations", "EmojiGenericAnimations", 2964141614563343, 7846218038678533022, 6, 103},
+	}
+	manifest := make([]emojiManifestEntry, 0, len(sets))
+	for _, set := range sets {
+		manifest = append(manifest, emojiManifestEntry{Name: set.name})
+		setDir := filepath.Join(dir, set.name)
+		tgsDir := filepath.Join(setDir, "tgs")
+		if err := os.MkdirAll(tgsDir, 0o755); err != nil {
+			t.Fatalf("create emoji fixture dir: %v", err)
+		}
+		file := emojiSetJSON{
+			Set: emojiSetMetaJSON{
+				ID:         set.id,
+				AccessHash: set.accessHash,
+				Title:      set.shortName,
+				ShortName:  set.shortName,
+				Count:      set.count,
+				Hash:       set.hash,
+				Official:   true,
+				Emojis:     true,
+			},
+			Packs:     make([]emojiPackJSON, 0, 1),
+			Documents: make([]emojiDocJSON, 0, set.count),
+		}
+		packDocs := make([]int64, 0, set.count)
+		for i := 0; i < set.count; i++ {
+			id := set.id + int64(i)
+			accessHash := set.accessHash + int64(i) + 1
+			body := bytes.Repeat([]byte{byte(i%251 + 1)}, 96+(i%4)*48)
+			tgsPath := filepath.Join(tgsDir, fmt.Sprintf("%d.tgs", id))
+			if err := os.WriteFile(tgsPath, body, 0o644); err != nil {
+				t.Fatalf("write emoji tgs fixture: %v", err)
+			}
+			ref := []byte(fmt.Sprintf("emoji-fixture-%s-%d", set.name, i))
+			alt := "🙂"
+			if i == 0 {
+				alt = "😀"
+			}
+			file.Documents = append(file.Documents, emojiDocJSON{
+				ID:            id,
+				AccessHash:    accessHash,
+				FileReference: emojiJSONBytes{Base64: base64.StdEncoding.EncodeToString(ref)},
+				Date:          1700000000 + i,
+				MimeType:      "application/x-tgsticker",
+				Size:          int64(len(body)),
+				DCID:          serverDC,
+				Attributes: []emojiAttrJSON{{
+					Kind: "DocumentAttributeSticker",
+					Alt:  alt,
+					Stickerset: &emojiInputSetJSON{
+						Kind:       "InputStickerSetID",
+						ID:         set.id,
+						AccessHash: set.accessHash,
+					},
+				}},
+			})
+			packDocs = append(packDocs, id)
+		}
+		file.Packs = append(file.Packs, emojiPackJSON{Emoticon: "😀", Documents: packDocs})
+		body, err := json.Marshal(file)
+		if err != nil {
+			t.Fatalf("marshal emoji set fixture: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(setDir, "set.json"), body, 0o644); err != nil {
+			t.Fatalf("write emoji set fixture: %v", err)
+		}
+	}
+	body, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("marshal emoji manifest fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), body, 0o644); err != nil {
+		t.Fatalf("write emoji manifest fixture: %v", err)
+	}
+	return dir
+}
+
 func loadTestEmojiSets(t *testing.T) {
 	t.Helper()
-	if err := LoadEmojiSets(filepath.Join("..", "data", "emoji")); err != nil {
+	if err := LoadEmojiSets(writeEmojiTestFixture(t)); err != nil {
 		t.Fatalf("load emoji sets: %v", err)
 	}
 }

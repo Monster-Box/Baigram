@@ -34,10 +34,7 @@ func servePhotoRPC(t *testing.T, d *Dispatcher, sess *mtp.Session, req bin.Objec
 }
 
 func TestPhotoCrossUserDenied(t *testing.T) {
-	st, err := database.Open(database.Config{
-		MySQLHost: "127.0.0.1", MySQLPort: 3306, MySQLUser: "root",
-		MySQLDatabase: "baigram_test", RedisHost: "127.0.0.1", RedisPort: 6380, RedisDB: 9,
-	})
+	st, err := database.Open(testStoreConfig())
 	if err != nil {
 		t.Skipf("local mysql/redis not available: %v", err)
 	}
