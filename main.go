@@ -296,7 +296,7 @@ func main() {
 		slog.Info("official account ready", "user_id", rpc.OfficialUserID)
 	}
 	cancelOfficial()
-	ffmpegPath := get("FFMPEG_PATH")
+	ffmpegPath := get("FFMPEG_PATH", "")
 	if thumbnailer, err := media.NewFFmpegThumbnailer(ffmpegPath, 0, 2); err == nil {
 		dispatcher.SetThumbnailer(thumbnailer)
 		slog.Info("media: video thumbnails enabled")
