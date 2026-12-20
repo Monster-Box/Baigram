@@ -237,8 +237,8 @@ func TestContactAvatarOverridePerViewer(t *testing.T) {
 		UserID: &tg.InputUser{UserID: bob.ID, AccessHash: bob.AccessHash},
 		Video:  &tg.InputFile{ID: 1, Parts: 1, Name: "v.mp4"},
 	})
-	if !errors.As(err, &rpcErr) || rpcErr.Message != "PHOTO_INVALID" {
-		t.Fatalf("video-only save err = %v", err)
+	if !errors.As(err, &rpcErr) || rpcErr.Message != "FILE_PARTS_INVALID" {
+		t.Fatalf("video-only save missing upload err = %v", err)
 	}
 
 	_, err = callRPCAsErr(t, d, &mtp.Session{}, &tg.PhotosUploadContactProfilePhotoRequest{

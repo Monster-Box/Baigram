@@ -192,30 +192,73 @@ func (s *Store) SetProfilePhoto(ctx context.Context, ownerID, photoID, accessHas
 	return s.GetLivePhoto(ctx, photoID)
 }
 
-func (s *Store) ClearProfilePhoto(ctx context.Context, ownerID int64) (*User, error) {
+
+func (s *Store) DeleteCurrentProfilePhoto(ctx context.Context, ownerID int64) (int64, *User, *Photo, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return 0, nil, nil, err
 	}
 	defer tx.Rollback()
 
 	var current sql.NullInt64
 	err = tx.QueryRowContext(ctx, `SELECT profile_photo_id FROM users WHERE id=? FOR UPDATE`, ownerID).Scan(&current)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, sql.ErrNoRows
+		return 0, nil, nil, sql.ErrNoRows
 	}
 	if err != nil {
-		return nil, err
+		return 0, nil, nil, err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE users SET profile_photo_id=0, profile_photo_dc=0, profile_photo_thumb=NULL WHERE id=?`, ownerID); err != nil {
-		return nil, err
+
+	var removedID int64
+	var nextID int64
+	if current.Valid && current.Int64 != 0 {
+		removedID = current.Int64
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE photos SET deleted_at=NOW() WHERE id=? AND owner_id=? AND deleted_at IS NULL`,
+			removedID, ownerID); err != nil {
+			return 0, nil, nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM contact_avatars WHERE photo_id=?`, removedID); err != nil {
+			return 0, nil, nil, err
+		}
+		var nextDC int
+		var nextThumb []byte
+		err := tx.QueryRowContext(ctx,
+			`SELECT id, dc_id, thumb FROM photos WHERE owner_id=? AND deleted_at IS NULL AND file_id <> 0 ORDER BY date DESC, id DESC LIMIT 1 FOR UPDATE`,
+			ownerID).Scan(&nextID, &nextDC, &nextThumb)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE users SET profile_photo_id=0, profile_photo_dc=0, profile_photo_thumb=NULL WHERE id=?`, ownerID); err != nil {
+				return 0, nil, nil, err
+			}
+		case err != nil:
+			return 0, nil, nil, err
+		default:
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE users SET profile_photo_id=?, profile_photo_dc=?, profile_photo_thumb=? WHERE id=?`,
+				nextID, nextDC, nextThumb, ownerID); err != nil {
+				return 0, nil, nil, err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return 0, nil, nil, err
 	}
-	return s.GetUserByID(ctx, ownerID)
+	u, err := s.GetUserByID(ctx, ownerID)
+	if err != nil {
+		return removedID, nil, nil, err
+	}
+	var next *Photo
+	if nextID != 0 {
+		next, err = s.GetLivePhoto(ctx, nextID)
+		if err != nil {
+			return removedID, u, nil, err
+		}
+	}
+	return removedID, u, next, nil
 }
+
 
 func (s *Store) DeletePhotos(ctx context.Context, ownerID int64, refs []PhotoRef) ([]int64, error) {
 	if len(refs) == 0 {
@@ -224,16 +267,16 @@ func (s *Store) DeletePhotos(ctx context.Context, ownerID int64, refs []PhotoRef
 	if len(refs) > 1000 {
 		refs = refs[:1000]
 	}
-	access := make(map[int64]int64, len(refs))
+	seen := make(map[int64]struct{}, len(refs))
 	ids := make([]any, 0, len(refs))
 	for _, r := range refs {
 		if r.ID == 0 {
 			continue
 		}
-		if _, ok := access[r.ID]; ok {
+		if _, ok := seen[r.ID]; ok {
 			continue
 		}
-		access[r.ID] = r.AccessHash
+		seen[r.ID] = struct{}{}
 		ids = append(ids, r.ID)
 	}
 	if len(ids) == 0 {
@@ -248,21 +291,19 @@ func (s *Store) DeletePhotos(ctx context.Context, ownerID int64, refs []PhotoRef
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
 	args := append([]any{ownerID}, ids...)
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, access_hash FROM photos WHERE owner_id=? AND deleted_at IS NULL AND id IN (`+placeholders+`) FOR UPDATE`,
+		`SELECT id FROM photos WHERE owner_id=? AND deleted_at IS NULL AND id IN (`+placeholders+`) FOR UPDATE`,
 		args...)
 	if err != nil {
 		return nil, err
 	}
 	var deleted []int64
 	for rows.Next() {
-		var id, ah int64
-		if err := rows.Scan(&id, &ah); err != nil {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		if want, ok := access[id]; ok && want == ah {
-			deleted = append(deleted, id)
-		}
+		deleted = append(deleted, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -303,7 +344,7 @@ func (s *Store) DeletePhotos(ctx context.Context, ownerID int64, refs []PhotoRef
 			var nextDC int
 			var nextThumb []byte
 			err := tx.QueryRowContext(ctx,
-				`SELECT id, dc_id, thumb FROM photos WHERE owner_id=? AND deleted_at IS NULL ORDER BY date DESC, id DESC LIMIT 1 FOR UPDATE`,
+				`SELECT id, dc_id, thumb FROM photos WHERE owner_id=? AND deleted_at IS NULL AND file_id <> 0 ORDER BY date DESC, id DESC LIMIT 1 FOR UPDATE`,
 				ownerID).Scan(&nextID, &nextDC, &nextThumb)
 			switch {
 			case errors.Is(err, sql.ErrNoRows):
@@ -334,16 +375,28 @@ func (s *Store) ListPhotos(ctx context.Context, ownerID int64, offset int, maxID
 		`SELECT COUNT(*) FROM photos WHERE owner_id=? AND deleted_at IS NULL AND file_id <> 0`, ownerID).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	q := `SELECT id, owner_id, file_id, access_hash, file_reference, date, dc_id, width, height, size, sizes, thumb
-		FROM photos WHERE owner_id=? AND deleted_at IS NULL AND file_id <> 0`
-	args := []any{ownerID}
-	if maxID > 0 {
-		q += ` AND id < ?`
-		args = append(args, maxID)
+	var rows *sql.Rows
+	var err error
+	if offset < 0 && maxID > 0 {
+		rows, err = s.DB.QueryContext(ctx,
+			`SELECT id, owner_id, file_id, access_hash, file_reference, date, dc_id, width, height, size, sizes, thumb
+			 FROM photos WHERE owner_id=? AND deleted_at IS NULL AND file_id <> 0 AND id=? LIMIT ?`,
+			ownerID, maxID, limit)
+	} else {
+		if offset < 0 {
+			offset = 0
+		}
+		q := `SELECT id, owner_id, file_id, access_hash, file_reference, date, dc_id, width, height, size, sizes, thumb
+			FROM photos WHERE owner_id=? AND deleted_at IS NULL AND file_id <> 0`
+		args := []any{ownerID}
+		if maxID > 0 {
+			q += ` AND id < ?`
+			args = append(args, maxID)
+		}
+		q += ` ORDER BY date DESC, id DESC LIMIT ? OFFSET ?`
+		args = append(args, limit, offset)
+		rows, err = s.DB.QueryContext(ctx, q, args...)
 	}
-	q += ` ORDER BY date DESC, id DESC LIMIT ? OFFSET ?`
-	args = append(args, limit, offset)
-	rows, err := s.DB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, 0, err
 	}

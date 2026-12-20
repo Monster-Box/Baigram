@@ -66,20 +66,24 @@ type Dispatcher struct {
 	pushKeys          func(userID int64, keys []string, obj bin.Object) int
 	sessionPush       func(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int
 	sessionPushExcept func(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int
-	userBinder        func(userID int64, authKeyIDHex string, sessionID int64) int
-	pushLanes         []chan func()
-	liveConn          func(userID int64) bool
-	onlineUsers       func(candidateIDs []int64, limit int) []int64
-	presence          *presenceTracker
-	candidateMu       sync.Mutex
-	candidateCache    map[int64]presenceCandidateEntry
-	lastSeenMu        sync.Mutex
-	lastSeenStamp     map[int64]int64
-	lastSeenPending   map[int64]int
-	lastSeenWake      chan struct{}
-	lastSeenFailUntil time.Time
-	onlineSweepMu     sync.Mutex
-	onlineSweepCursor int64
+	// selfPhotoEchoPushDelay delays echoing avatar updates back to the current session so DrKLO's
+	// RPC response callback cannot overwrite the pushed has_video/stripped_thumb projection.
+	// <= 0 pushes synchronously (used by tests).
+	selfPhotoEchoPushDelay time.Duration
+	userBinder             func(userID int64, authKeyIDHex string, sessionID int64) int
+	pushLanes              []chan func()
+	liveConn               func(userID int64) bool
+	onlineUsers            func(candidateIDs []int64, limit int) []int64
+	presence               *presenceTracker
+	candidateMu            sync.Mutex
+	candidateCache         map[int64]presenceCandidateEntry
+	lastSeenMu             sync.Mutex
+	lastSeenStamp          map[int64]int64
+	lastSeenPending        map[int64]int
+	lastSeenWake           chan struct{}
+	lastSeenFailUntil      time.Time
+	onlineSweepMu          sync.Mutex
+	onlineSweepCursor      int64
 
 	//业务 rpc 的准入门：perm key hex -> 授权行
 	authzMu    sync.RWMutex
@@ -202,6 +206,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		callRate:               make(map[int64]callRateWindow),
 		callRequestLimit:       defaultCallRequestLimit,
 		callRequestWindow:      defaultCallRequestWindow,
+		selfPhotoEchoPushDelay: defaultSelfPhotoEchoPushDelay,
 	}
 	d.timerCtx, d.timerCancel = context.WithCancel(context.Background())
 	registerAuthHandlers(d)

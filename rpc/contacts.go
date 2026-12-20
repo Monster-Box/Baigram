@@ -395,6 +395,9 @@ func registerContactsHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if ids == nil {
+			ids = []int64{}
+		}
 		return longVector(ids), nil
 	}); err != nil {
 		d.log.Warn("rpc: register contacts.getContactIDs", "err", err)

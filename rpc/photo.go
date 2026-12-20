@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -44,15 +45,28 @@ func registerPhotoHandlers(d *Dispatcher) {
 		}
 		switch id := req.ID.(type) {
 		case *tg.InputPhotoEmpty:
-			u, err := st.ClearProfilePhoto(ctx, userID)
+			// DrKLO Android removes the current avatar through updateProfilePhoto(InputPhotoEmpty)
+			// and does not call photos.deletePhotos. Remove the current photo from the album and
+			// promote the newest remaining profile photo, then push the result to every session.
+			removedID, u, next, err := st.DeleteCurrentProfilePhoto(ctx, userID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, authErr(401, "AUTH_KEY_UNREGISTERED")
 			}
 			if err != nil {
 				return nil, err
 			}
+			if removedID != 0 {
+				d.photos.invalidate(removedID)
+			}
 			d.userPhotos.invalidate(userID)
-			return &tg.PhotosPhoto{Photo: &tg.PhotoEmpty{}, Users: []tg.UserClass{d.userTLFor(ctx, st, u, userID)}}, nil
+			var photo tg.PhotoClass = &tg.PhotoEmpty{}
+			if next != nil {
+				d.photos.invalidate(next.ID)
+				photo = photoTL(next)
+			}
+			self := d.userTLFor(ctx, st, u, userID)
+			d.pushSelfPhotoUpdate(ctx, st, userID)
+			return &tg.PhotosPhoto{Photo: photo, Users: []tg.UserClass{self}}, nil
 		case *tg.InputPhoto:
 			p, err := st.SetProfilePhoto(ctx, userID, id.ID, id.AccessHash)
 			if errors.Is(err, database.ErrPhotoNotFound) {
@@ -79,7 +93,9 @@ func registerPhotoHandlers(d *Dispatcher) {
 			}
 			d.photos.invalidate(id.ID)
 			d.userPhotos.invalidate(userID)
-			return &tg.PhotosPhoto{Photo: photoTL(p), Users: []tg.UserClass{d.userTLFor(ctx, st, u, userID)}}, nil
+			self := d.userTLFor(ctx, st, u, userID)
+			d.pushSelfPhotoUpdate(ctx, st, userID)
+			return &tg.PhotosPhoto{Photo: photoTL(p), Users: []tg.UserClass{self}}, nil
 		default:
 			return nil, authErr(400, "PHOTO_ID_INVALID")
 		}
@@ -100,94 +116,110 @@ func registerPhotoHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		file, ok := req.GetFile()
-		if !ok {
-			return nil, authErr(400, "PHOTO_FILE_MISSING")
-		}
-		var clientID int64
-		var parts int
-		var checksum string
-		switch f := file.(type) {
-		case *tg.InputFile:
-			clientID, parts, checksum = f.ID, f.Parts, f.MD5Checksum
-		case *tg.InputFileBig:
-			clientID, parts = f.ID, f.Parts
-		default:
-			return nil, authErr(400, "PHOTO_FILE_MISSING")
-		}
-		if parts <= 0 || parts > maxFileParts {
-			return nil, authErr(400, "FILE_PARTS_INVALID")
-		}
-		up, err := st.GetUpload(ctx, userID, clientID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, authErr(400, "PHOTO_FILE_MISSING")
-		}
+		sel, err := parseAvatarUploadRequest(req)
 		if err != nil {
 			return nil, err
 		}
-		if up.Status != 0 {
+		if !sel.hasMedia() {
 			return nil, authErr(400, "PHOTO_FILE_MISSING")
-		}
-		if up.Parts > 0 && up.Parts != parts {
-			return nil, authErr(400, "FILE_PARTS_INVALID")
-		}
-		ms, err := d.mediaStore()
-		if err != nil {
-			return nil, err
-		}
-		data, err := ms.Commit(ctx, userID, clientID, parts, maxPhotoBytes)
-		if errors.Is(err, media.ErrParts) {
-			return nil, authErr(400, "FILE_PARTS_INVALID")
-		}
-		if errors.Is(err, media.ErrTooLarge) {
-			return nil, authErr(400, "PHOTO_INVALID")
-		}
-		if err != nil {
-			return nil, err
-		}
-		if w, h, ok := media.Dimensions(data); !ok {
-			return nil, authErr(400, "PHOTO_INVALID")
-		} else if int64(w)*int64(h) > maxPhotoPixels {
-			return nil, authErr(400, "PHOTO_INVALID")
-		}
-		sum := md5.Sum(data)
-		sumHex := hex.EncodeToString(sum[:])
-		if checksum != "" && !strings.EqualFold(checksum, sumHex) {
-			return nil, authErr(400, "MD5_CHECKSUM_INVALID")
-		}
-		accessHash, fileRef, err := photoSecrets()
-		if err != nil {
-			return nil, err
 		}
 		var p *database.Photo
-		for attempt := 0; attempt < 3 && p == nil; attempt++ {
-			photoID, err := randomPhotoID()
+		if sel.hasVideo {
+			p, err = d.createSelfVideoAvatarFromUpload(ctx, st, userID, sel)
 			if err != nil {
 				return nil, err
 			}
-			sizes, thumb, err := ms.WritePhoto(ctx, photoID, data)
-			if err != nil {
-				return nil, err
+		} else if sel.hasFile {
+			file := sel.file
+			var clientID int64
+			var parts int
+			var checksum string
+			switch f := file.(type) {
+			case *tg.InputFile:
+				clientID, parts, checksum = f.ID, f.Parts, f.MD5Checksum
+			case *tg.InputFileBig:
+				clientID, parts = f.ID, f.Parts
+			default:
+				return nil, authErr(400, "PHOTO_FILE_MISSING")
 			}
-			sizesJSON, err := json.Marshal(sizes)
-			if err != nil {
-				ms.DeletePhoto(photoID, nil)
-				return nil, err
+			if parts <= 0 || parts > maxFileParts {
+				return nil, authErr(400, "FILE_PARTS_INVALID")
 			}
-			original := sizes[len(sizes)-1]
-			p, err = st.CreatePhotoFromUpload(ctx, photoID, userID, clientID, parts, int64(len(data)), sumHex,
-				accessHash, fileRef, int(time.Now().Unix()), photoDC, original.W, original.H, sizesJSON, thumb)
-			if errors.Is(err, database.ErrPhotoIDConflict) {
-				ms.DeletePhoto(photoID, sizesJSON)
-				p = nil
-				continue
-			}
-			if errors.Is(err, database.ErrUploadNotFound) {
-				ms.DeletePhoto(photoID, sizesJSON)
+			up, err := st.GetUpload(ctx, userID, clientID)
+			if errors.Is(err, sql.ErrNoRows) {
 				return nil, authErr(400, "PHOTO_FILE_MISSING")
 			}
 			if err != nil {
-				ms.DeletePhoto(photoID, sizesJSON)
+				return nil, err
+			}
+			if up.Status != 0 {
+				return nil, authErr(400, "PHOTO_FILE_MISSING")
+			}
+			if up.Parts > 0 && up.Parts != parts {
+				return nil, authErr(400, "FILE_PARTS_INVALID")
+			}
+			ms, err := d.mediaStore()
+			if err != nil {
+				return nil, err
+			}
+			data, err := ms.Commit(ctx, userID, clientID, parts, maxPhotoBytes)
+			if errors.Is(err, media.ErrParts) {
+				return nil, authErr(400, "FILE_PARTS_INVALID")
+			}
+			if errors.Is(err, media.ErrTooLarge) {
+				return nil, authErr(400, "PHOTO_INVALID")
+			}
+			if err != nil {
+				return nil, err
+			}
+			if w, h, ok := media.Dimensions(data); !ok {
+				return nil, authErr(400, "PHOTO_INVALID")
+			} else if int64(w)*int64(h) > maxPhotoPixels {
+				return nil, authErr(400, "PHOTO_INVALID")
+			}
+			sum := md5.Sum(data)
+			sumHex := hex.EncodeToString(sum[:])
+			if checksum != "" && !strings.EqualFold(checksum, sumHex) {
+				return nil, authErr(400, "MD5_CHECKSUM_INVALID")
+			}
+			accessHash, fileRef, err := photoSecrets()
+			if err != nil {
+				return nil, err
+			}
+			for attempt := 0; attempt < 3 && p == nil; attempt++ {
+				photoID, err := randomPhotoID()
+				if err != nil {
+					return nil, err
+				}
+				sizes, thumb, err := ms.WritePhoto(ctx, photoID, data)
+				if err != nil {
+					return nil, err
+				}
+				sizesJSON, err := json.Marshal(sizes)
+				if err != nil {
+					ms.DeletePhoto(photoID, nil)
+					return nil, err
+				}
+				original := sizes[len(sizes)-1]
+				p, err = st.CreatePhotoFromUpload(ctx, photoID, userID, clientID, parts, int64(len(data)), sumHex,
+					accessHash, fileRef, int(time.Now().Unix()), photoDC, original.W, original.H, sizesJSON, thumb)
+				if errors.Is(err, database.ErrPhotoIDConflict) {
+					ms.DeletePhoto(photoID, sizesJSON)
+					p = nil
+					continue
+				}
+				if errors.Is(err, database.ErrUploadNotFound) {
+					ms.DeletePhoto(photoID, sizesJSON)
+					return nil, authErr(400, "PHOTO_FILE_MISSING")
+				}
+				if err != nil {
+					ms.DeletePhoto(photoID, sizesJSON)
+					return nil, err
+				}
+			}
+		} else {
+			p, err = d.createSelfMarkupAvatar(ctx, st, userID, *sel.spec.markup)
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -203,7 +235,9 @@ func registerPhotoHandlers(d *Dispatcher) {
 		}
 		d.photos.invalidate(p.ID)
 		d.userPhotos.invalidate(userID)
-		return &tg.PhotosPhoto{Photo: photoTL(p), Users: []tg.UserClass{d.userTLFor(ctx, st, u, userID)}}, nil
+		self := d.userTLFor(ctx, st, u, userID)
+		d.pushSelfPhotoUpdate(ctx, st, userID)
+		return &tg.PhotosPhoto{Photo: photoTL(p), Users: []tg.UserClass{self}}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register uploadProfilePhoto", "err", err)
 	}
@@ -235,15 +269,11 @@ func registerPhotoHandlers(d *Dispatcher) {
 		if !member {
 			return nil, authErr(400, "CONTACT_MISSING")
 		}
-		if _, ok := req.GetVideo(); ok {
-			return nil, authErr(400, "PHOTO_INVALID")
+		sel, err := parseAvatarUploadRequest(req)
+		if err != nil {
+			return nil, err
 		}
-		if _, ok := req.GetVideoEmojiMarkup(); ok {
-			return nil, authErr(400, "PHOTO_INVALID")
-		}
-
-		file, hasFile := req.GetFile()
-		if !hasFile {
+		if !sel.hasMedia() {
 			if !req.Save {
 				return nil, authErr(400, "NEED_ACTION_MISSING")
 			}
@@ -259,17 +289,18 @@ func registerPhotoHandlers(d *Dispatcher) {
 			}, nil
 		}
 
-		var fileID int64
-		var parts int
-		switch f := file.(type) {
-		case *tg.InputFile:
-			fileID, parts = f.ID, f.Parts
-		case *tg.InputFileBig:
-			fileID, parts = f.ID, f.Parts
-		default:
-			return nil, authErr(400, "PHOTO_INVALID")
+		var photo *database.Photo
+		if sel.hasVideo {
+			photo, err = d.createContactVideoAvatarFromUpload(ctx, st, viewerID, sel)
+		} else if sel.hasFile {
+			fileID, parts, _, ok := avatarInputFileRef(sel.file)
+			if !ok {
+				return nil, authErr(400, "PHOTO_INVALID")
+			}
+			photo, err = d.createContactPhotoFromUpload(ctx, st, viewerID, fileID, parts)
+		} else {
+			photo, err = d.createContactMarkupAvatar(ctx, st, viewerID, *sel.spec.markup)
 		}
-		photo, err := d.createContactPhotoFromUpload(ctx, st, viewerID, fileID, parts)
 		if err != nil {
 			return nil, err
 		}
@@ -322,8 +353,8 @@ func registerPhotoHandlers(d *Dispatcher) {
 		}
 		refs := make([]database.PhotoRef, 0, len(req.ID))
 		for _, v := range req.ID {
-			if p, ok := v.(*tg.InputPhoto); ok {
-				refs = append(refs, database.PhotoRef{ID: p.ID, AccessHash: p.AccessHash})
+			if p, ok := v.(*tg.InputPhoto); ok && p != nil && p.ID != 0 {
+				refs = append(refs, database.PhotoRef{ID: p.ID})
 			}
 		}
 		if len(refs) > maxPhotoDelete {
@@ -337,6 +368,12 @@ func registerPhotoHandlers(d *Dispatcher) {
 		d.invalidateContacts(userID)
 		for _, id := range deleted {
 			d.photos.invalidate(id)
+		}
+		if len(deleted) > 0 {
+			d.pushSelfPhotoUpdate(ctx, st, userID)
+		}
+		if deleted == nil {
+			deleted = []int64{}
 		}
 		return longVector(deleted), nil
 	}); err != nil {
@@ -378,7 +415,10 @@ func registerPhotoHandlers(d *Dispatcher) {
 			limit = maxPhotoList
 		}
 		offset := req.Offset
-		if offset < 0 {
+		if offset < -1 {
+			offset = -1
+		}
+		if offset < 0 && req.MaxID <= 0 {
 			offset = 0
 		}
 		photos, total, err := st.ListPhotos(ctx, target, offset, req.MaxID, limit)
@@ -389,7 +429,11 @@ func registerPhotoHandlers(d *Dispatcher) {
 		for i := range photos {
 			list = append(list, photoTL(&photos[i]))
 		}
-		if total > offset+len(photos) {
+		countOffset := offset
+		if countOffset < 0 {
+			countOffset = 0
+		}
+		if total > countOffset+len(photos) {
 			return &tg.PhotosPhotosSlice{Count: total, Photos: list, Users: users}, nil
 		}
 		return &tg.PhotosPhotos{Photos: list, Users: users}, nil
@@ -457,16 +501,22 @@ func photoSecrets() (int64, []byte, error) {
 	return int64(binary.LittleEndian.Uint64(buf[:8])), ref, nil
 }
 
+var lastPhotoID atomic.Int64
+
+// randomPhotoID returns a time-ordered 63-bit ID. Profile photo history is ordered by
+// (date DESC, id DESC) and paginated by id, so monotonic IDs keep upload order stable even when
+// multiple avatars are uploaded within the same Unix second (date only has second precision).
 func randomPhotoID() (int64, error) {
-	var buf [8]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return 0, err
+	for {
+		now := time.Now().UnixNano()
+		last := lastPhotoID.Load()
+		if now <= last {
+			now = last + 1
+		}
+		if lastPhotoID.CompareAndSwap(last, now) {
+			return now, nil
+		}
 	}
-	id := int64(binary.LittleEndian.Uint64(buf[:]) & 0x7fffffffffffffff)
-	if id == 0 {
-		id = 1
-	}
-	return id, nil
 }
 
 func photoTL(p *database.Photo) *tg.Photo {
@@ -474,20 +524,74 @@ func photoTL(p *database.Photo) *tg.Photo {
 	if len(p.Sizes) > 0 {
 		_ = json.Unmarshal(p.Sizes, &sizes)
 	}
-	if len(sizes) == 0 {
-		sizes = []media.Size{{Type: "c", W: p.Width, H: p.Height, Size: int(p.Size)}}
-	}
 	list := make([]tg.PhotoSizeClass, 0, len(sizes))
+	var videos []tg.VideoSizeClass
 	for _, size := range sizes {
-		list = append(list, &tg.PhotoSize{Type: size.Type, W: size.W, H: size.H, Size: size.Size})
+		switch size.Kind {
+		case media.SizeKindVideo:
+			v := &tg.VideoSize{Type: size.Type, W: size.W, H: size.H, Size: size.Size}
+			if size.VideoStartTs != 0 {
+				v.SetVideoStartTs(size.VideoStartTs)
+			}
+			videos = append(videos, v)
+		case media.SizeKindVideoEmojiMarkup:
+			videos = append(videos, &tg.VideoSizeEmojiMarkup{
+				EmojiID:          size.EmojiID,
+				BackgroundColors: append([]int(nil), size.BackgroundColors...),
+			})
+		case media.SizeKindVideoStickerMarkup:
+			videos = append(videos, &tg.VideoSizeStickerMarkup{
+				Stickerset:       avatarStickerSetTL(size),
+				StickerID:        size.StickerID,
+				BackgroundColors: append([]int(nil), size.BackgroundColors...),
+			})
+		default:
+			list = append(list, &tg.PhotoSize{Type: size.Type, W: size.W, H: size.H, Size: size.Size})
+		}
 	}
-	return &tg.Photo{
+	if len(list) == 0 {
+		w, h := p.Width, p.Height
+		if w == 0 && h == 0 {
+			w, h = avatarVideoSide, avatarVideoSide
+		}
+		list = append(list, &tg.PhotoSize{Type: "c", W: w, H: h, Size: int(p.Size)})
+	}
+	out := &tg.Photo{
 		ID:            p.ID,
 		AccessHash:    p.AccessHash,
 		FileReference: currentFileReference(p.FileReference),
 		Date:          p.Date,
 		Sizes:         list,
 		DCID:          p.DCID,
+	}
+	if len(videos) > 0 {
+		out.VideoSizes = videos
+	}
+	return out
+}
+
+func avatarStickerSetTL(size media.Size) tg.InputStickerSetClass {
+	if size.StickerSetID != 0 {
+		return &tg.InputStickerSetID{ID: size.StickerSetID, AccessHash: size.StickerSetAccessHash}
+	}
+	if size.StickerSetShortName != "" {
+		return &tg.InputStickerSetShortName{ShortName: size.StickerSetShortName}
+	}
+	switch size.StickerSetSystemKey {
+	case "animated_emoji":
+		return &tg.InputStickerSetAnimatedEmoji{}
+	case "animated_emoji_animations":
+		return &tg.InputStickerSetAnimatedEmojiAnimations{}
+	case "emoji_generic_animations":
+		return &tg.InputStickerSetEmojiGenericAnimations{}
+	case "emoji_default_statuses":
+		return &tg.InputStickerSetEmojiDefaultStatuses{}
+	case "emoji_default_topic_icons":
+		return &tg.InputStickerSetEmojiDefaultTopicIcons{}
+	case "premium_gifts":
+		return &tg.InputStickerSetPremiumGifts{}
+	default:
+		return &tg.InputStickerSetEmpty{}
 	}
 }
 

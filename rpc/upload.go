@@ -193,26 +193,6 @@ func registerUploadHandlers(d *Dispatcher) {
 			if err != nil {
 				return nil, err
 			}
-			if !hasOverride || overrideID != loc.PhotoID {
-				showPhoto, err := d.canViewProfilePhoto(ctx, st, peer.ID, caller)
-				if err != nil {
-					return nil, err
-				}
-				if !showPhoto {
-					mediaStats.downloadsDenied.Add(1)
-					return nil, authErr(400, "FILE_ID_INVALID")
-				}
-				current, err := d.userPhotos.get(ctx, st, peer.ID)
-				if errors.Is(err, sql.ErrNoRows) {
-					return nil, authErr(400, "PEER_ID_INVALID")
-				}
-				if err != nil {
-					return nil, err
-				}
-				if current == 0 || current != loc.PhotoID {
-					return nil, authErr(400, "FILE_ID_INVALID")
-				}
-			}
 			p, err := d.photos.get(ctx, st, loc.PhotoID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, authErr(400, "FILE_ID_INVALID")
@@ -220,11 +200,95 @@ func registerUploadHandlers(d *Dispatcher) {
 			if err != nil {
 				return nil, err
 			}
+			if hasOverride && overrideID == loc.PhotoID {
+				if p.OwnerID != caller {
+					mediaStats.downloadsDenied.Add(1)
+					return nil, authErr(400, "FILE_ID_INVALID")
+				}
+			} else {
+				showPhoto, err := d.canViewProfilePhoto(ctx, st, peer.ID, caller)
+				if err != nil {
+					return nil, err
+				}
+				if !showPhoto || p.OwnerID != peer.ID || p.FileID == 0 {
+					mediaStats.downloadsDenied.Add(1)
+					return nil, authErr(400, "FILE_ID_INVALID")
+				}
+			}
 			photo = p
 			sizeType = "a"
 			if loc.Big {
 				sizeType = "c"
 			}
+		case *tg.InputFileLocation:
+			if loc.VolumeID >= 0 {
+				return nil, authErr(400, "LOCATION_INVALID")
+			}
+			photoID := -loc.VolumeID
+			if photoID <= 0 {
+				return nil, authErr(400, "LOCATION_INVALID")
+			}
+			letter, ok := legacyPhotoSizeLetter(loc.LocalID)
+			if !ok {
+				return nil, authErr(400, "LOCATION_INVALID")
+			}
+			p, err := d.photos.get(ctx, st, photoID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			if err != nil {
+				return nil, err
+			}
+			if len(loc.FileReference) > 0 {
+				if err := checkFileReference(p.FileReference, loc.FileReference); err != nil {
+					return nil, err
+				}
+			}
+			showPhoto, err := d.canViewPhoto(ctx, st, caller, p)
+			if err != nil {
+				return nil, err
+			}
+			if !showPhoto {
+				mediaStats.downloadsDenied.Add(1)
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			photo = p
+			sizeType = letter
+		case *tg.InputPhotoLegacyFileLocation:
+			photoID := loc.ID
+			if photoID == 0 && loc.VolumeID < 0 {
+				photoID = -loc.VolumeID
+			}
+			if photoID <= 0 {
+				return nil, authErr(400, "LOCATION_INVALID")
+			}
+			letter, ok := legacyPhotoSizeLetter(loc.LocalID)
+			if !ok {
+				return nil, authErr(400, "LOCATION_INVALID")
+			}
+			p, err := d.photos.get(ctx, st, photoID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			if err != nil {
+				return nil, err
+			}
+			if p.AccessHash != loc.AccessHash {
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			if err := checkFileReference(p.FileReference, loc.FileReference); err != nil {
+				return nil, err
+			}
+			showPhoto, err := d.canViewPhoto(ctx, st, caller, p)
+			if err != nil {
+				return nil, err
+			}
+			if !showPhoto {
+				mediaStats.downloadsDenied.Add(1)
+				return nil, authErr(400, "FILE_ID_INVALID")
+			}
+			photo = p
+			sizeType = letter
 		default:
 			return nil, authErr(400, "LOCATION_INVALID")
 		}
@@ -251,6 +315,17 @@ func registerUploadHandlers(d *Dispatcher) {
 	}
 }
 
+func legacyPhotoSizeLetter(localID int) (string, bool) {
+	if localID < 1 || localID > 127 {
+		return "", false
+	}
+	ch := byte(localID)
+	if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+		return string(ch), true
+	}
+	return "", false
+}
+
 type emptyVector struct{}
 
 func (emptyVector) Encode(b *bin.Buffer) error { b.PutVectorHeader(0); return nil }
@@ -266,21 +341,21 @@ func resolvePeerUser(ctx context.Context, st *database.Store, v tg.InputPeerClas
 		id = self
 	case *tg.InputPeerUser:
 		if p.UserID <= 0 {
-			return nil, authErr(400, "PEER_ID_INVALID")//改rpc错误
+			return nil, authErr(400, "PEER_ID_INVALID") //改rpc错误
 		}
 		id, access = p.UserID, p.AccessHash
 	default:
-		return nil, authErr(400, "PEER_ID_INVALID")//改rpc错误
+		return nil, authErr(400, "PEER_ID_INVALID") //改rpc错误
 	}
 	u, err := st.GetUserByID(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, authErr(400, "PEER_ID_INVALID")//改rpc错误
+		return nil, authErr(400, "PEER_ID_INVALID") //改rpc错误
 	}
 	if err != nil {
 		return nil, err
 	}
 	if id != self && (access == 0 || u.AccessHash == 0 || u.AccessHash != access) {
-		return nil, authErr(400, "PEER_ID_INVALID")//改rpc错误
+		return nil, authErr(400, "PEER_ID_INVALID") //改rpc错误
 	}
 	return u, nil
 }

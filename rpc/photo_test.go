@@ -3,6 +3,7 @@ package rpc
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"image"
@@ -189,7 +190,7 @@ func TestPhotoCrossUserDenied(t *testing.T) {
 	if err != nil || me.ProfilePhotoID != 0 {
 		t.Fatalf("cleared photo = %d", me.ProfilePhotoID)
 	}
-	if _, err := st.GetLivePhoto(ctx, ph.ID); err != nil {
-		t.Fatalf("clear removed album photo: %v", err)
+	if _, err := st.GetLivePhoto(ctx, ph.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("clear kept album photo: err=%v", err)
 	}
 }

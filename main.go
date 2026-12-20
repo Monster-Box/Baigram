@@ -296,13 +296,14 @@ func main() {
 		slog.Info("official account ready", "user_id", rpc.OfficialUserID)
 	}
 	cancelOfficial()
-	if thumbnailer, err := media.NewFFmpegThumbnailerFromPATH(2); err == nil {
+	ffmpegPath := get("FFMPEG_PATH")
+	if thumbnailer, err := media.NewFFmpegThumbnailer(ffmpegPath, 0, 2); err == nil {
 		dispatcher.SetThumbnailer(thumbnailer)
 		slog.Info("media: video thumbnails enabled")
 	} else {
 		slog.Info("media: video thumbnails disabled", "err", err)
 	}
-	if gifTranscoder, err := media.NewFFmpegGIFTranscoder(); err == nil {
+	if gifTranscoder, err := media.NewFFmpegGIFTranscoderAt(ffmpegPath); err == nil {
 		dispatcher.SetGIFTranscoder(gifTranscoder)
 		slog.Info("media: gif transcode enabled")
 	} else {

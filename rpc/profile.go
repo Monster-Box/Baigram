@@ -11,6 +11,7 @@ import (
 	"github.com/gotd/td/tg"
 
 	"github.com/Monster-Box/Baigram/database"
+	"github.com/Monster-Box/Baigram/media"
 )
 
 const maxBioLength = 70
@@ -134,6 +135,7 @@ func (d *Dispatcher) userTLFor(ctx context.Context, st *database.Store, u *datab
 	if override != nil {
 		markPersonalPhoto(user)
 	}
+	d.setUserPhotoHasVideo(ctx, st, user, showPhoto, u.ProfilePhotoID)
 	user.SetStatus(d.statusForUser(ctx, st, u, viewerID))
 	applySelfLangCode(ctx, user, u.ID == viewerID)
 	return user
@@ -162,9 +164,34 @@ func (d *Dispatcher) userTLVisibleFor(ctx context.Context, st *database.Store, u
 	if override != nil {
 		markPersonalPhoto(user)
 	}
+	d.setUserPhotoHasVideo(ctx, st, user, showPhoto, u.ProfilePhotoID)
 	user.SetStatus(d.statusForUser(ctx, st, u, viewerID))
 	applySelfLangCode(ctx, user, u.ID == viewerID)
 	return user
+}
+
+func (d *Dispatcher) profilePhotoHasVideo(ctx context.Context, st *database.Store, photoID int64) bool {
+	if photoID == 0 {
+		return false
+	}
+	p, err := d.photos.get(ctx, st, photoID)
+	if err != nil || p == nil {
+		return false
+	}
+	return media.PhotoHasVideo(p.Sizes)
+}
+
+func (d *Dispatcher) setUserPhotoHasVideo(ctx context.Context, st *database.Store, user *tg.User, showPhoto bool, photoID int64) {
+	if !showPhoto || user == nil || photoID == 0 {
+		return
+	}
+	pp, ok := user.Photo.(*tg.UserProfilePhoto)
+	if !ok || pp == nil {
+		return
+	}
+	if d.profilePhotoHasVideo(ctx, st, photoID) {
+		pp.SetHasVideo(true)
+	}
 }
 
 func userTLVisible(u *database.User, self, showPhoto bool, vc *viewerContacts) *tg.User {

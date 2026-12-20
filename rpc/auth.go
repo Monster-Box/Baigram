@@ -35,13 +35,14 @@ func authStore(d *Dispatcher) (*database.Store, error) {
 	return d.store, nil
 }
 
+
 func normalizePhone(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	var b strings.Builder
 	for i, r := range raw {
 		switch {
 		case r == '+' && i == 0:
-			b.WriteRune(r)
+			// leading international prefix is optional and stripped from the canonical form
 		case r >= '0' && r <= '9':
 			b.WriteRune(r)
 		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '\t':
@@ -50,12 +51,11 @@ func normalizePhone(raw string) (string, bool) {
 			return "", false
 		}
 	}
-	s := b.String()
-	digits := strings.TrimPrefix(s, "+")
+	digits := b.String()
 	if len(digits) < 5 || len(digits) > 20 {
 		return "", false
 	}
-	return s, true
+	return digits, true
 }
 
 func validName(s string) bool {
@@ -98,11 +98,8 @@ func registerSendCodeHandler(d *Dispatcher) {
 		if !d.apiAllowed(ctx, req.APIID, req.APIHash) {
 			return nil, authErr(400, "API_ID_INVALID")
 		}
-		phone := strings.TrimSpace(req.PhoneNumber)
-		if len(phone) > 32 {
-			return nil, authErr(400, "PHONE_NUMBER_INVALID")
-		}
-		if _, ok := normalizePhone(phone); !ok {
+		phone, ok := normalizePhone(req.PhoneNumber)
+		if !ok {
 			return nil, authErr(400, "PHONE_NUMBER_INVALID")
 		}
 
@@ -149,8 +146,7 @@ func registerSignInHandler(d *Dispatcher) {
 		if !ok {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
-		phone, ok := normalizePhone(req.PhoneNumber)
-		if !ok {
+		if _, ok := normalizePhone(req.PhoneNumber); !ok {
 			return nil, authErr(400, "PHONE_NUMBER_INVALID")
 		}
 		hash := req.PhoneCodeHash
@@ -173,8 +169,11 @@ func registerSignInHandler(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		//fix: desktop normalizes phone between sendCode and signIn, hash is the identity
-		_ = phone
+		// The verified hash remains the identity between sendCode and signIn; normalize its stored
+		// value so codes issued before canonicalization still resolve the same account.
+		if canonical, ok := normalizePhone(storedPhone); ok {
+			storedPhone = canonical
+		}
 		if err := st.VerifyCode(ctx, hash, code); err != nil {
 			switch {
 			case errors.Is(err, database.ErrCodeTooManyAttempts):
@@ -186,7 +185,7 @@ func registerSignInHandler(d *Dispatcher) {
 			}
 		}
 
-		u, err := st.GetUserByPhone(ctx, storedPhone)
+		u, err := st.FindUserByPhone(ctx, storedPhone)
 		if errors.Is(err, sql.ErrNoRows) {
 			//fix: let signUp prove the verified hash, no long-lived session state
 			if err := st.MarkPendingSignup(ctx, hash, storedPhone); err != nil {
@@ -219,10 +218,9 @@ func registerSignUpHandler(d *Dispatcher) {
 	}
 }
 
-//shared by canonical auth.signUp and the d android private alia
+// shared by canonical auth.signUp and the d android private alia
 func (d *Dispatcher) handleSignUp(ctx context.Context, phoneNumber, phoneCodeHash, firstName, lastName string) (layerx.Out, error) {
-	phone, ok := normalizePhone(phoneNumber)
-	if !ok {
+	if _, ok := normalizePhone(phoneNumber); !ok {
 		return nil, authErr(400, "PHONE_NUMBER_INVALID")
 	}
 	first := strings.TrimSpace(firstName)
@@ -248,9 +246,12 @@ func (d *Dispatcher) handleSignUp(ctx context.Context, phoneNumber, phoneCodeHas
 	if err != nil {
 		return nil, err
 	}
-	//fix: signUp may carry a differently formatted phone, trust the verified hash
-	_ = phone
-	u, err := st.GetUserByPhone(ctx, pending)
+	// signUp may carry a differently formatted phone; the verified hash phone is canonicalized
+	// before lookup/creation so formatting variants cannot create duplicate accounts.
+	if canonical, ok := normalizePhone(pending); ok {
+		pending = canonical
+	}
+	u, err := st.FindUserByPhone(ctx, pending)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}

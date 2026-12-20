@@ -28,6 +28,7 @@ type Thumbnailer interface {
 
 type FFmpegThumbnailer struct {
 	path    string
+	probe   string
 	timeout time.Duration
 	slots   chan struct{}
 }
@@ -43,13 +44,25 @@ func NewFFmpegThumbnailer(path string, timeout time.Duration, concurrency int) (
 	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}
+	probeName := "ffprobe"
+	if ext := filepath.Ext(path); ext != "" {
+		probeName += ext
+	}
+	probe := filepath.Join(filepath.Dir(path), probeName)
+	if _, err := os.Stat(probe); err != nil {
+		if found, lookErr := exec.LookPath("ffprobe"); lookErr == nil {
+			probe = found
+		} else {
+			probe = ""
+		}
+	}
 	if timeout <= 0 {
 		timeout = ThumbnailTimeout
 	}
 	if concurrency <= 0 {
 		concurrency = 2
 	}
-	return &FFmpegThumbnailer{path: path, timeout: timeout, slots: make(chan struct{}, concurrency)}, nil
+	return &FFmpegThumbnailer{path: path, probe: probe, timeout: timeout, slots: make(chan struct{}, concurrency)}, nil
 }
 
 func NewFFmpegThumbnailerFromPATH(concurrency int) (*FFmpegThumbnailer, error) {
@@ -57,6 +70,14 @@ func NewFFmpegThumbnailerFromPATH(concurrency int) (*FFmpegThumbnailer, error) {
 }
 
 func (t *FFmpegThumbnailer) Extract(ctx context.Context, data []byte, mimeType string) ([]byte, error) {
+	return t.extract(ctx, data, mimeType, thumbnailMaxSide)
+}
+
+func (t *FFmpegThumbnailer) ExtractAvatar(ctx context.Context, data []byte, mimeType string) ([]byte, error) {
+	return t.extract(ctx, data, mimeType, avatarStillSize)
+}
+
+func (t *FFmpegThumbnailer) extract(ctx context.Context, data []byte, mimeType string, maxSide int) ([]byte, error) {
 	if t == nil || t.path == "" {
 		return nil, errors.New("media: thumbnailer unavailable")
 	}
@@ -106,10 +127,56 @@ func (t *FFmpegThumbnailer) Extract(ctx context.Context, data []byte, mimeType s
 	if len(frame) == 0 {
 		return nil, errors.New("media: empty thumbnail")
 	}
-	return normalizeThumbnail(frame), nil
+	return normalizeThumbnail(frame, maxSide), nil
 }
 
-func normalizeThumbnail(frame []byte) []byte {
+// Probe returns the video stream dimensions when ffprobe is available.
+func (t *FFmpegThumbnailer) Probe(ctx context.Context, data []byte, mimeType string) (int, int, bool) {
+	if t == nil || t.probe == "" || len(data) == 0 || len(data) > ThumbnailMaxInputBytes {
+		return 0, 0, false
+	}
+	select {
+	case t.slots <- struct{}{}:
+		defer func() { <-t.slots }()
+	case <-ctx.Done():
+		return 0, 0, false
+	}
+	runCtx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
+	dir, err := os.MkdirTemp("", "baigram-probe-*")
+	if err != nil {
+		return 0, 0, false
+	}
+	defer os.RemoveAll(dir)
+	input := filepath.Join(dir, "input"+videoExtension(mimeType))
+	if err := os.WriteFile(input, data, 0o600); err != nil {
+		return 0, 0, false
+	}
+	cmd := exec.CommandContext(runCtx, t.probe,
+		"-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", input)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return 0, 0, false
+	}
+	parts := strings.Split(strings.TrimSpace(string(out)), "x")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	var w, h int
+	if _, err := fmt.Sscanf(parts[0], "%d", &w); err != nil {
+		return 0, 0, false
+	}
+	if _, err := fmt.Sscanf(parts[1], "%d", &h); err != nil {
+		return 0, 0, false
+	}
+	if w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func normalizeThumbnail(frame []byte, maxSide int) []byte {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(frame))
 	if err != nil {
 		return frame
@@ -122,7 +189,10 @@ func normalizeThumbnail(frame []byte) []byte {
 	if err != nil {
 		return frame
 	}
-	w, h := fitWithin(src.Bounds().Dx(), src.Bounds().Dy(), thumbnailMaxSide)
+	if maxSide <= 0 {
+		maxSide = thumbnailMaxSide
+	}
+	w, h := fitWithin(src.Bounds().Dx(), src.Bounds().Dy(), maxSide)
 	buf, err := encodeImage(scaleImage(src, w, h), "jpeg")
 	if err != nil {
 		return frame

@@ -38,7 +38,15 @@ type FFmpegGIFTranscoder struct {
 }
 
 func NewFFmpegGIFTranscoder() (*FFmpegGIFTranscoder, error) {
+	return NewFFmpegGIFTranscoderAt("")
+}
+
+
+func NewFFmpegGIFTranscoderAt(path string) (*FFmpegGIFTranscoder, error) {
 	ffmpeg, err := exec.LookPath("ffmpeg")
+	if path != "" {
+		ffmpeg, err = path, nil
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -24,14 +24,21 @@ func (d *Dispatcher) canViewPhoto(ctx context.Context, st *database.Store, calle
 	if referenced {
 		return true, nil
 	}
+	// Profile photos keep a positive file_id (uploaded avatar's file row or the standalone
+	// avatar photo id); message photos use file_id=0 and are only reachable through their
+	// message reference above. Any live profile photo in the owner's history is viewable,
+	// not only the current one.
+	if p.FileID == 0 {
+		return false, nil
+	}
 	owner, err := st.GetUserByID(ctx, p.OwnerID)
 	if err != nil {
 		return false, err
 	}
-	if owner == nil || owner.ProfilePhotoID != p.ID {
+	if owner == nil {
 		return false, nil
 	}
-	return d.canViewProfilePhoto(ctx, st, p.OwnerID, caller)
+	return d.canViewProfilePhoto(ctx, st, owner.ID, caller)
 }
 
 func (d *Dispatcher) canReuseDocument(ctx context.Context, st *database.Store, caller int64, doc *database.Document) (bool, error) {

@@ -58,6 +58,29 @@ func (s *Store) GetUserByPhone(ctx context.Context, phone string) (*User, error)
 	return &u, nil
 }
 
+
+func (s *Store) FindUserByPhone(ctx context.Context, phone string) (*User, error) {
+	u, err := s.GetUserByPhone(ctx, phone)
+	if err == nil || !errors.Is(err, sql.ErrNoRows) {
+		return u, err
+	}
+	digits := digitsOf(phone)
+	if digits == "" {
+		return nil, sql.ErrNoRows
+	}
+	var legacy User
+	err = s.DB.QueryRowContext(ctx,
+		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at
+		 FROM users
+		 WHERE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone,' ',''),'-',''),'(',''),')',''),'+','')=?
+		 ORDER BY id DESC LIMIT 1`, digits,
+	).Scan(&legacy.ID, &legacy.Phone, &legacy.Username, &legacy.AccessHash, &legacy.FirstName, &legacy.LastName, &legacy.Bio, &legacy.BirthdayDay, &legacy.BirthdayMonth, &legacy.BirthdayYear, &legacy.ProfilePhotoID, &legacy.ProfilePhotoDC, &legacy.ProfilePhotoThumb, &legacy.LastSeenAt, &legacy.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &legacy, nil
+}
+
 func (s *Store) GetUserPhotoID(ctx context.Context, id int64) (int64, error) {
 	var photoID int64
 	err := s.DB.QueryRowContext(ctx, `SELECT profile_photo_id FROM users WHERE id=?`, id).Scan(&photoID)

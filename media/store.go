@@ -19,11 +19,27 @@ var (
 
 const maxParts = 20000
 
+const (
+	SizeKindVideo              = "video"
+	SizeKindVideoEmojiMarkup   = "video_emoji_markup"
+	SizeKindVideoStickerMarkup = "video_sticker_markup"
+)
+
 type Size struct {
 	Type string `json:"t"`
 	W    int    `json:"w"`
 	H    int    `json:"h"`
 	Size int    `json:"s"`
+
+	Kind                 string  `json:"k,omitempty"`
+	VideoStartTs         float64 `json:"vts,omitempty"`
+	EmojiID              int64   `json:"eid,omitempty"`
+	BackgroundColors     []int   `json:"bg,omitempty"`
+	StickerID            int64   `json:"sid,omitempty"`
+	StickerSetID         int64   `json:"ssid,omitempty"`
+	StickerSetAccessHash int64   `json:"ssh,omitempty"`
+	StickerSetShortName  string  `json:"ssn,omitempty"`
+	StickerSetSystemKey  string  `json:"ssk,omitempty"`
 }
 
 type Config struct {
@@ -35,11 +51,11 @@ type Config struct {
 }
 
 type Store struct {
-	partsDir string
-	blobs    Storage
+	partsDir    string
+	blobs       Storage
 	backendName string
 	guard       SpaceGuard
-	sem      chan struct{}
+	sem         chan struct{}
 }
 
 func New(cfg Config) (*Store, error) {
@@ -174,6 +190,20 @@ func (s *Store) WritePhoto(ctx context.Context, photoID int64, data []byte) ([]S
 	return sizes, blobs[0], nil
 }
 
+func (s *Store) WritePhotoPart(ctx context.Context, photoID int64, sizeType string, data []byte) error {
+	if photoID == 0 || sizeType == "" || len(data) == 0 {
+		return ErrPhoto
+	}
+	if err := s.checkSpace(int64(len(data))); err != nil {
+		return err
+	}
+	if err := s.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.release()
+	return s.blobs.Write(PhotoKey(photoID, sizeType), data)
+}
+
 func (s *Store) ReadPhoto(photoID int64, sizeType string, offset int64, limit int) ([]byte, bool) {
 	return s.blobs.Read(PhotoKey(photoID, sizeType), offset, limit)
 }
@@ -198,6 +228,9 @@ func (s *Store) DeletePhoto(photoID int64, sizesJSON []byte) {
 		sizes = []Size{{Type: "s"}, {Type: "a"}, {Type: "c"}}
 	}
 	for _, size := range sizes {
+		if size.Type == "" {
+			continue
+		}
 		_ = s.blobs.Delete(PhotoKey(photoID, size.Type))
 	}
 }

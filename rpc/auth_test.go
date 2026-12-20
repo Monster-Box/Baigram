@@ -78,10 +78,15 @@ func TestAuthCodeFlow(t *testing.T) {
 	SetConfigOverride("127.0.0.1", 9442, true)
 
 	phone := fmt.Sprintf("+86139%08d", randomPhoneSuffix(t))
-	defer st.DB.ExecContext(context.Background(), `DELETE FROM users WHERE phone=?`, phone)
+	canonical, ok := normalizePhone(phone)
+	if !ok {
+		t.Fatalf("normalizePhone(%q)", phone)
+	}
+	defer st.DB.ExecContext(context.Background(), `DELETE FROM users WHERE phone IN (?,?)`, phone, canonical)
 	defer func() {
 		_ = st.Redis.Del(context.Background(),
-			"auth:sendcode:phone:"+phone, "auth:sendcode:ip:unknown", "auth:sendcode:global").Err()
+			"auth:sendcode:phone:"+phone, "auth:sendcode:phone:"+canonical,
+			"auth:sendcode:ip:unknown", "auth:sendcode:global").Err()
 	}()
 
 	sent, ok := callAuthRPC(t, d, &tg.AuthSendCodeRequest{
@@ -161,7 +166,7 @@ func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 	normalized := strings.NewReplacer(" ", "", "+", "").Replace(phone)
 	defer st.DB.ExecContext(ctx, `DELETE FROM users WHERE phone IN (?,?)`, phone, normalized)
 	defer func() {
-		_ = st.Redis.Del(ctx, "auth:sendcode:phone:"+phone,
+		_ = st.Redis.Del(ctx, "auth:sendcode:phone:"+phone, "auth:sendcode:phone:"+normalized,
 			"auth:sendcode:ip:unknown", "auth:sendcode:global").Err()
 	}()
 
@@ -194,10 +199,13 @@ func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM authorizations WHERE user_id=?`, user.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM auth_keys WHERE user_id=?`, user.ID)
 	})
-	// account must be stored under the phone bound to the hash, not the client's variant
-	got, err := st.GetUserByPhone(ctx, phone)
+	// Account must be stored under the canonical digits phone regardless of the client's variant.
+	got, err := st.GetUserByPhone(ctx, normalized)
 	if err != nil || got.ID != user.ID {
 		t.Fatalf("canonical phone lookup: got=%v err=%v want id=%d", got, err, user.ID)
+	}
+	if raw, err := st.GetUserByPhone(ctx, phone); err == nil {
+		t.Fatalf("formatted phone alias should not create a separate row: %+v", raw)
 	}
 
 	_, secondHash, err := st.SaveCode(ctx, phone, true)
@@ -213,5 +221,15 @@ func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 	user2, ok := again.User.(*tg.User)
 	if !ok || user2.ID != user.ID {
 		t.Fatalf("login user id = %#v, want %d", again.User, user.ID)
+	}
+	var rows int
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM users
+		 WHERE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone,' ',''),'-',''),'(',''),')',''),'+','')=?`,
+		normalized).Scan(&rows); err != nil {
+		t.Fatalf("count phone variants: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("phone variants created %d accounts, want 1", rows)
 	}
 }
