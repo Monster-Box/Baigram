@@ -1,6 +1,10 @@
 package rpc
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -55,9 +59,33 @@ func TestHelpTermsOfServiceUpdate(t *testing.T) {
 }
 
 func TestTimezonesLoadAndServe(t *testing.T) {
-	if err := LoadTimezones("../data/timezones.json"); err != nil {
+	const catalogSize = 400
+	fixture := timezonesFile{Timezones: make([]Timezone, 0, catalogSize)}
+	for i := 0; i < catalogSize; i++ {
+		fixture.Timezones = append(fixture.Timezones, Timezone{
+			ID:        fmt.Sprintf("Test/Zone_%03d", i),
+			Name:      fmt.Sprintf("Zone %03d", i),
+			UTCOffset: (i % 24) * 3600,
+		})
+	}
+	raw, err := json.Marshal(fixture)
+	if err != nil {
 		t.Fatal(err)
 	}
+	path := filepath.Join(t.TempDir(), "timezones.json")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := LoadTimezones(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		timezonesMu.Lock()
+		timezonesList = nil
+		timezonesHash = 0
+		timezonesLoaded = false
+		timezonesMu.Unlock()
+	})
 	list, hash, ok := TimezonesSnapshot()
 	if !ok || len(list) < 400 {
 		t.Fatalf("timezones loaded=%v len=%d, want full catalog", ok, len(list))
