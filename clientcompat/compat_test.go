@@ -23,8 +23,7 @@ func TestProfileFromSession(t *testing.T) {
 		{"desktop", 2040, FamilyDesktop},
 		{"macos", 10840, FamilyMacOS},
 		{"web", 2496, FamilyWeb},
-		{"unknown", 114514 //114514
-		, FamilyUnknown},
+		{"unknown", 114514, FamilyUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
