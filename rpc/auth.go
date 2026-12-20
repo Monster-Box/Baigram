@@ -20,6 +20,7 @@ func registerAuthHandlers(d *Dispatcher) {
 	registerCountriesHandler(d) //国家列表
 	registerConfigHandler(d)    //help.getConfig
 	registerAppConfigHandler(d) //help.getAppConfig
+	registerHelpHandlers(d)     //help.getNearestDC/getTermsOfServiceUpdate/getTimezonesList
 	registerSendCodeHandler(d)  //auth.sendCode
 	registerSignInHandler(d)    //auth.signIn
 	registerSignUpHandler(d)    //auth.signUp
@@ -212,52 +213,57 @@ func registerSignUpHandler(d *Dispatcher) {
 		if !ok {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
-		phone, ok := normalizePhone(req.PhoneNumber)
-		if !ok {
-			return nil, authErr(400, "PHONE_NUMBER_INVALID")
-		}
-		first := strings.TrimSpace(req.FirstName)
-		if !validName(first) {
-			return nil, authErr(400, "FIRSTNAME_INVALID")
-		}
-		last := strings.TrimSpace(req.LastName)
-		if last != "" && !validName(last) {
-			return nil, authErr(400, "LASTNAME_INVALID")
-		}
-		if !validCodeHash(req.PhoneCodeHash) {
-			return nil, authErr(400, "BAD_REQUEST")
-		}
-
-		st, err := authStore(d)
-		if err != nil {
-			return nil, err
-		}
-		pending, err := st.TakePendingSignup(ctx, req.PhoneCodeHash)
-		if errors.Is(err, database.ErrCodeNotFound) {
-			return nil, authErr(400, "PHONE_CODE_EXPIRED")
-		}
-		if err != nil {
-			return nil, err
-		}
-		//fix: signUp may carry a differently formatted phone, trust the verified hash
-		_ = phone
-		u, err := st.GetUserByPhone(ctx, pending)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		if u == nil {
-			u, err = st.CreateUser(ctx, pending, first, last)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if err := d.bindSessionUser(ctx, st, u); err != nil {
-			return nil, err
-		}
-		return d.authorizationFor(ctx, st, u), nil
+		return d.handleSignUp(ctx, req.PhoneNumber, req.PhoneCodeHash, req.FirstName, req.LastName)
 	}); err != nil {
 		d.log.Warn("rpc: register signUp", "err", err)
 	}
+}
+
+//shared by canonical auth.signUp and the d android private alia
+func (d *Dispatcher) handleSignUp(ctx context.Context, phoneNumber, phoneCodeHash, firstName, lastName string) (layerx.Out, error) {
+	phone, ok := normalizePhone(phoneNumber)
+	if !ok {
+		return nil, authErr(400, "PHONE_NUMBER_INVALID")
+	}
+	first := strings.TrimSpace(firstName)
+	if !validName(first) {
+		return nil, authErr(400, "FIRSTNAME_INVALID")
+	}
+	last := strings.TrimSpace(lastName)
+	if last != "" && !validName(last) {
+		return nil, authErr(400, "LASTNAME_INVALID")
+	}
+	if !validCodeHash(phoneCodeHash) {
+		return nil, authErr(400, "BAD_REQUEST")
+	}
+
+	st, err := authStore(d)
+	if err != nil {
+		return nil, err
+	}
+	pending, err := st.TakePendingSignup(ctx, phoneCodeHash)
+	if errors.Is(err, database.ErrCodeNotFound) {
+		return nil, authErr(400, "PHONE_CODE_EXPIRED")
+	}
+	if err != nil {
+		return nil, err
+	}
+	//fix: signUp may carry a differently formatted phone, trust the verified hash
+	_ = phone
+	u, err := st.GetUserByPhone(ctx, pending)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if u == nil {
+		u, err = st.CreateUser(ctx, pending, first, last)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := d.bindSessionUser(ctx, st, u); err != nil {
+		return nil, err
+	}
+	return d.authorizationFor(ctx, st, u), nil
 }
 
 // bind the auth key on this session to the user and remember who logged in

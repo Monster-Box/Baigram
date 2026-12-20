@@ -91,6 +91,25 @@ func registerFullUserHandler(d *Dispatcher) {
 				full.SetTranslationsDisabled(true)
 			}
 		}
+		//在这里必须按照隐私来声明对方支持打电话 不然安卓会丢弃来电通知
+		//而且还不显示电话按钮。。。
+		if !self {
+			callsAllowed, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, database.PrivacyKeyPhoneCall)
+			if err != nil {
+				return nil, err
+			}
+			p2pAllowed, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, database.PrivacyKeyPhoneP2P)
+			if err != nil {
+				return nil, err
+			}
+			if callsAllowed {
+				full.SetPhoneCallsAvailable(true)// 语音
+				full.SetVideoCallsAvailable(true)// 视频
+			}
+			if !p2pAllowed {
+				full.SetPhoneCallsPrivate(true)
+			}
+		}
 		if showBirthday && u.BirthdayDay != 0 && u.BirthdayMonth != 0 {
 			b := tg.Birthday{Day: u.BirthdayDay, Month: u.BirthdayMonth}
 			if u.BirthdayYear != 0 {

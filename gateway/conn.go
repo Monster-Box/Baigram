@@ -189,6 +189,8 @@ type Conn struct {
 	hsDH    atomic.Int32
 	//fix: set_client_DH_params also spends CPU
 	hsDHFin atomic.Int32
+	//bounded client compat handshake frame
+	hsCompat atomic.Int32
 	//cap successful handshakes per connection
 	hsDone atomic.Int32
 

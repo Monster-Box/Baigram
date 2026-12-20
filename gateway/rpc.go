@@ -11,13 +11,25 @@ import (
 type rpcJob struct {
 	sess  *mtp.Session
 	env   *mtp.Envelope
+	layer int32
 	msgID int64
 	ctor  uint32
 	body  []byte
 }
 
+func dispatchRPC(ctx context.Context, r RPCDispatcher, sess *mtp.Session, layer int32, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error) {
+	if lr, ok := r.(layeredRPCDispatcher); ok {
+		return lr.HandleAtLayer(ctx, sess, layer, env, msgID, ctor, body)
+	}
+	return r.Handle(ctx, sess, env, msgID, ctor, body)
+}
+
 func (d *v1Dispatch) enqueueRPC(c *Conn, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) error {
-	job := rpcJob{sess: sess, env: env, msgID: msgID, ctor: ctor, body: body}
+	var layer int32
+	if sess != nil {
+		layer = sess.Layer()
+	}
+	job := rpcJob{sess: sess, env: env, layer: layer, msgID: msgID, ctor: ctor, body: body}
 	n := int64(len(body))
 	c.setScheduler(d.sched)
 	if !d.sched.reserveBytes(n) {
@@ -56,7 +68,7 @@ func (d *v1Dispatch) runRPC(ctx context.Context, c *Conn, job rpcJob) {
 			d.sendRPCResult(c, job, mtp.RPCResult(job.msgID, mtp.RPCError(500, "INTERNAL")))
 		}
 	}()
-	result, err := d.rpc.Handle(ctx, job.sess, job.env, job.msgID, job.ctor, job.body)
+	result, err := dispatchRPC(ctx, d.rpc, job.sess, job.layer, job.env, job.msgID, job.ctor, job.body)
 	if err != nil {
 		d.metrics.RPCFailed.Add(1)
 		job.sess.AbortRPC(job.env.SessionID, job.msgID)

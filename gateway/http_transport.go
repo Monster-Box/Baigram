@@ -14,6 +14,7 @@ import (
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/mt"
 
+	"github.com/Monster-Box/Baigram/clientcompat"
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
@@ -64,6 +65,14 @@ func (d *v1Dispatch) httpUnencrypted(body []byte) ([]byte, error) {
 		return nil, errors.New("gateway: short plaintext body")
 	}
 	ctor := binary.LittleEndian.Uint32(frame.Body)
+	ignored, err := d.handleHandshakeCompat(ctor, clientcompat.TransportHTTP, false)
+	if err != nil {
+		return nil, err
+	}
+	if ignored {
+		d.log.Debug("http: handshake frame ignored by client compat", "ctor", fmt.Sprintf("0x%08x", ctor))
+		return nil, nil
+	}
 
 	switch ctor {
 	case mt.ReqPqMultiRequestTypeID, mt.ReqPqRequestTypeID:
@@ -339,7 +348,11 @@ func (d *v1Dispatch) httpHandleBody(
 			}
 			return nil
 		}
-		result, err := d.rpc.Handle(d.ctx, sess, env, msgID, ctor, body)
+		var layer int32
+		if sess != nil {
+			layer = sess.Layer()
+		}
+		result, err := dispatchRPC(d.ctx, d.rpc, sess, layer, env, msgID, ctor, body)
 		if err != nil {
 			d.metrics.RPCFailed.Add(1)
 			sess.AbortRPC(env.SessionID, msgID)

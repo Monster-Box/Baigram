@@ -20,6 +20,7 @@ import (
 	"github.com/gotd/td/bin"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Monster-Box/Baigram/clientcompat"
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
@@ -55,8 +56,9 @@ type Config struct {
 	TLSKeyFile              string
 	OutboundQueue           int
 	Logger                  *slog.Logger
-	RPC                     RPCDispatcher //optional layerx-backed rpc layer
-	Redis                   *redis.Client //optional shared connection limiter
+	RPC                     RPCDispatcher        //optional layerx-backed rpc layer
+	Compat                  *clientcompat.Engine //optional shared client compatibility engine
+	Redis                   *redis.Client        //optional shared connection limiter
 	RedisLimitPrefix        string
 }
 
@@ -144,6 +146,9 @@ func New(cfg Config, keyring *mtp.Keyring) *Server {
 	if vd, ok := s.dispatch.(*v1Dispatch); ok {
 		s.v1 = vd
 		vd.metrics = s.metrics
+		if cfg.Compat != nil {
+			vd.compat = cfg.Compat
+		}
 	}
 	return s
 }
@@ -210,7 +215,7 @@ func (s *Server) HasUserConn(userID int64) bool {
 	return s.v1.hasUserConn(userID)
 }
 
-//close every live connection whose session uses
+// close every live connection whose session uses
 func (s *Server) CloseConnsForKeyIDs(keys []string) int {
 	if len(keys) == 0 {
 		return 0

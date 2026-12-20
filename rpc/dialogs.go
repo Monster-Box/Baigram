@@ -49,109 +49,113 @@ func registerEmptyDialogsHandlers(d *Dispatcher) {
 		if !ok {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
-		viewerID, err := requireUser(ctx)
-		if err != nil {
-			return nil, err
-		}
-		st, err := authStore(d)
-		if err != nil {
-			return nil, err
-		}
-		pts, _, date, err := st.GetUserState(ctx, viewerID)
-		if err != nil {
-			return nil, err
-		}
-		if date == 0 {
-			date = int(time.Now().Unix())
-		}
-		if req.Pts >= pts {
-			return &tg.UpdatesDifferenceEmpty{Date: date, Seq: 0}, nil
-		}
-		if int64(pts)-int64(req.Pts) > 10000 {
-			return &tg.UpdatesDifferenceTooLong{Pts: pts}, nil
-		}
-		rows, err := st.UpdatesSince(ctx, viewerID, int64(req.Pts), maxPageSize)
-		if err != nil {
-			return nil, err
-		}
-		newMessages := make([]tg.MessageClass, 0, len(rows))
-		otherUpdates := make([]tg.UpdateClass, 0, len(rows))
-		seen := map[int64]bool{viewerID: true}
-		lastPts := pts
-		for i := range rows {
-			r := &rows[i]
-			lastPts = int(r.Pts)
-			seen[r.PeerID] = true
-			switch r.Kind {
-			case database.UpdateKindNewMessage:
-				msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
-				if gerr != nil {
-					otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
-					continue
-				}
-				newMessages = append(newMessages, d.messageTL(ctx, st, msg, viewerID))
-				seen[msg.FromID] = true
-				seen[msg.ToID] = true
-				for _, id := range replyUserIDs(msg.Reply) {
-					seen[id] = true
-				}
-				for _, id := range forwardUserIDs(*msg, viewerID) {
-					seen[id] = true
-				}
-				if id := d.contactCardUserID(ctx, st, msg.MediaKind, msg.MediaID); id != 0 {
-					seen[id] = true
-				}
-			case database.UpdateKindEdit:
-				msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
-				if gerr != nil {
-					otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
-					continue
-				}
-				otherUpdates = append(otherUpdates, &tg.UpdateEditMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: int(r.Pts), PtsCount: 1})
-				seen[msg.FromID] = true
-				seen[msg.ToID] = true
-				for _, id := range replyUserIDs(msg.Reply) {
-					seen[id] = true
-				}
-				for _, id := range forwardUserIDs(*msg, viewerID) {
-					seen[id] = true
-				}
-				if id := d.contactCardUserID(ctx, st, msg.MediaKind, msg.MediaID); id != 0 {
-					seen[id] = true
-				}
-			case database.UpdateKindDelete:
-				otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
-			case database.UpdateKindReadInbox:
-				otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), StillUnreadCount: 0, Pts: int(r.Pts), PtsCount: 1})
-			case database.UpdateKindReadOutbox:
-				otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), Pts: int(r.Pts), PtsCount: 1})
-			}
-		}
-		seenIDs := make([]int64, 0, len(seen))
-		for id := range seen {
-			seenIDs = append(seenIDs, id)
-		}
-		d.privacyWarm(ctx, st, seenIDs...)
-		users := make([]tg.UserClass, 0, len(seenIDs))
-		aliases := d.contactAliasMapFor(ctx, st, viewerID, seenIDs...)
-		for _, id := range seenIDs {
-			if u, err := st.GetUserByID(ctx, id); err == nil {
-				users = append(users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
-			}
-		}
-		return &tg.UpdatesDifference{
-			NewMessages:  newMessages,
-			OtherUpdates: otherUpdates,
-			Chats:        []tg.ChatClass{},
-			Users:        users,
-			State:        tg.UpdatesState{Pts: lastPts, Seq: 0, Date: date},
-		}, nil
+		return d.updatesGetDifference(ctx, req.Pts)
 	}); err != nil {
 		d.log.Warn("rpc: register getDifference", "err", err)
 	}
 
-	//fix: tdesktop startup fan-out, empty lists stop the retry loop
+	//tdesktop startup fan-out
 	registerStartupStubs(d)
+}
+
+func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (layerx.Out, error) {
+	viewerID, err := requireUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	st, err := authStore(d)
+	if err != nil {
+		return nil, err
+	}
+	pts, _, date, err := st.GetUserState(ctx, viewerID)
+	if err != nil {
+		return nil, err
+	}
+	if date == 0 {
+		date = int(time.Now().Unix())
+	}
+	if reqPts >= pts {
+		return &tg.UpdatesDifferenceEmpty{Date: date, Seq: 0}, nil
+	}
+	if int64(pts)-int64(reqPts) > 10000 {
+		return &tg.UpdatesDifferenceTooLong{Pts: pts}, nil
+	}
+	rows, err := st.UpdatesSince(ctx, viewerID, int64(reqPts), maxPageSize)
+	if err != nil {
+		return nil, err
+	}
+	newMessages := make([]tg.MessageClass, 0, len(rows))
+	otherUpdates := make([]tg.UpdateClass, 0, len(rows))
+	seen := map[int64]bool{viewerID: true}
+	lastPts := pts
+	for i := range rows {
+		r := &rows[i]
+		lastPts = int(r.Pts)
+		seen[r.PeerID] = true
+		switch r.Kind {
+		case database.UpdateKindNewMessage:
+			msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
+			if gerr != nil {
+				otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
+				continue
+			}
+			newMessages = append(newMessages, d.messageTL(ctx, st, msg, viewerID))
+			seen[msg.FromID] = true
+			seen[msg.ToID] = true
+			for _, id := range replyUserIDs(msg.Reply) {
+				seen[id] = true
+			}
+			for _, id := range forwardUserIDs(*msg, viewerID) {
+				seen[id] = true
+			}
+			if id := d.contactCardUserID(ctx, st, msg.MediaKind, msg.MediaID); id != 0 {
+				seen[id] = true
+			}
+		case database.UpdateKindEdit:
+			msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
+			if gerr != nil {
+				otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
+				continue
+			}
+			otherUpdates = append(otherUpdates, &tg.UpdateEditMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: int(r.Pts), PtsCount: 1})
+			seen[msg.FromID] = true
+			seen[msg.ToID] = true
+			for _, id := range replyUserIDs(msg.Reply) {
+				seen[id] = true
+			}
+			for _, id := range forwardUserIDs(*msg, viewerID) {
+				seen[id] = true
+			}
+			if id := d.contactCardUserID(ctx, st, msg.MediaKind, msg.MediaID); id != 0 {
+				seen[id] = true
+			}
+		case database.UpdateKindDelete:
+			otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
+		case database.UpdateKindReadInbox:
+			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), StillUnreadCount: 0, Pts: int(r.Pts), PtsCount: 1})
+		case database.UpdateKindReadOutbox:
+			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), Pts: int(r.Pts), PtsCount: 1})
+		}
+	}
+	seenIDs := make([]int64, 0, len(seen))
+	for id := range seen {
+		seenIDs = append(seenIDs, id)
+	}
+	d.privacyWarm(ctx, st, seenIDs...)
+	users := make([]tg.UserClass, 0, len(seenIDs))
+	aliases := d.contactAliasMapFor(ctx, st, viewerID, seenIDs...)
+	for _, id := range seenIDs {
+		if u, err := st.GetUserByID(ctx, id); err == nil {
+			users = append(users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
+		}
+	}
+	return &tg.UpdatesDifference{
+		NewMessages:  newMessages,
+		OtherUpdates: otherUpdates,
+		Chats:        []tg.ChatClass{},
+		Users:        users,
+		State:        tg.UpdatesState{Pts: lastPts, Seq: 0, Date: date},
+	}, nil
 }
 
 func registerStartupStubs(d *Dispatcher) {

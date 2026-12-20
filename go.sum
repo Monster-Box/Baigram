@@ -51,6 +51,10 @@ github.com/klauspost/cpuid/v2 v2.2.8 h1:+StwCXwm9PdpiEkPyzBXIy+M9KUb4ODm0Zarf1kS
 github.com/klauspost/cpuid/v2 v2.2.8/go.mod h1:Lcz8mBdAVJIBVzewtcLocK12l3Y+JytZYpaMropDUws=
 github.com/kugua332334554/gobd v0.0.0-20261122034735-6854356b0d04 h1:FYZoxVqeU57QSLxSgghhP9z+oCOf7w02MuPxFC/vA9g=
 github.com/kugua332334554/gobd v0.0.0-20261122034735-6854356b0d04/go.mod h1:vr0d7TO2v0up5+LynubPX0ZvNpLMBLuMITfOtm8T06I=
+github.com/kugua332334554/gobd v0.0.0-20261219134724-32070e318bdd h1:Fl6T3bB6ludHVV2dpmdUVSobWPoa0MMg+GeVMMt9B60=
+github.com/kugua332334554/gobd v0.0.0-20261219134724-32070e318bdd/go.mod h1:vr0d7TO2v0up5+LynubPX0ZvNpLMBLuMITfOtm8T06I=
+github.com/kugua332334554/gobd v0.0.0-20261220045252-606bcc7a383a h1:/LvARquEKjp9Ei2tpWZ/AfhfzNzcOe7LwnUwYaUk/2E=
+github.com/kugua332334554/gobd v0.0.0-20261220045252-606bcc7a383a/go.mod h1:vr0d7TO2v0up5+LynubPX0ZvNpLMBLuMITfOtm8T06I=
 github.com/mattn/go-colorable v0.1.15 h1:+u9SLTRGnXv73cEsnsmoZBom+dMU88B2M0aDcWy0/jY=
 github.com/mattn/go-colorable v0.1.15/go.mod h1:6LmQG8QLFO4G5z1gPvYEzlUgJ2wF+stgPZH1UqBm1s8=
 github.com/mattn/go-isatty v0.0.22 h1:j8l17JJ9i6VGPUFUYoTUKPSgKe/83EYU2zBC7YNKMw4=

@@ -41,6 +41,18 @@ func (v userVector) EncodeVectorAt(b *bin.Buffer, layer layerx.Layer) error {
 	return nil
 }
 
+func (v userVector) ValidateResult(m *layerx.Mark) error {
+	for _, u := range v {
+		if u == nil {
+			return layerx.ErrNil
+		}
+		if err := m.CheckRes(u); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 const (
 	defaultSearchLimit = 20
 	maxSearchLimit     = 50

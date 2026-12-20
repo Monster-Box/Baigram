@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,11 +14,12 @@ const serverDC = 2
 
 // 兜底config
 var (
-	configMu       sync.RWMutex
-	configDCIP     = "127.0.0.1"
-	configDCPort   = 9442
-	configTestMode = false
-	configMePrefix = "https://mepage.tv11.us/"
+	configMu          sync.RWMutex
+	configDCIP        = "127.0.0.1"
+	configDCPort      = 9442
+	configTestMode    = false
+	configMePrefix    = "https://mepage.tv11.us/"
+	configCountryCode = "US"
 )
 
 func SetConfigOverride(ip string, port int, testMode bool) {
@@ -39,6 +41,29 @@ func SetMePrefix(prefix string) {
 		configMePrefix = prefix
 	}
 	configMu.Unlock()
+}
+
+//离你最近的dc 应该没有人要多节点吧 :>
+func SetDefaultCountryCode(raw string) bool {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	if len(code) != 2 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < 'A' || code[i] > 'Z' {
+			return false
+		}
+	}
+	configMu.Lock()
+	configCountryCode = code
+	configMu.Unlock()
+	return true
+}
+
+func defaultCountryCode() string {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return configCountryCode
 }
 
 func testModeEnabled() bool { //test mode deal

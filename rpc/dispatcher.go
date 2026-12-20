@@ -16,6 +16,7 @@ import (
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tgerr"
 
+	"github.com/Monster-Box/Baigram/clientcompat"
 	"github.com/Monster-Box/Baigram/database"
 	"github.com/Monster-Box/Baigram/media"
 	"github.com/Monster-Box/Baigram/mtp"
@@ -34,8 +35,9 @@ const (
 const layerMaxBody = 1 << 20
 
 type Dispatcher struct {
-	table *layerx.Table
-	log   *slog.Logger
+	table  *layerx.Table
+	log    *slog.Logger
+	compat *clientcompat.Engine
 	//apiValid checks api_id/api_hash pair, set by main before Start
 	apiValid func(int32, string) bool
 	//knownApp checks api_id only, set by main before Start
@@ -174,6 +176,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	d := &Dispatcher{
 		table:                  layerx.NewTable(),
 		log:                    log,
+		compat:                 clientcompat.NewDefaultEngine(),
 		tempKeyBindings:        make(map[string]tempKeyBinding),
 		rpcSlots:               make(chan struct{}, maxConcurrentRPCs),
 		photos:                 newPhotoCache(),
@@ -233,6 +236,13 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerPhoneHandlers(d)
 	d.initPushLanes()
 	return d
+}
+
+// replaces the client compatibility engine used for request
+func (d *Dispatcher) SetCompat(e *clientcompat.Engine) {
+	if e != nil {
+		d.compat = e
+	}
 }
 
 // SetStore injects the MySQL/Redis store used by auth handlers.
@@ -305,16 +315,16 @@ func rpcSession(ctx context.Context) *mtp.Session {
 	return s
 }
 
-func sessionLayer(sess *mtp.Session) layerx.Layer {
-	if sess == nil {
+func normalizeSessionLayer(raw int32) layerx.Layer {
+	if raw <= 0 {
 		return defaultLayer
 	}
-	l := layerx.Layer(sess.Layer())
+	if raw > int32(layerx.Canon) {
+		return layerx.Canon
+	}
+	l := layerx.Layer(raw)
 	if layerx.Known(l) {
 		return l
-	}
-	if l > layerx.Canon {
-		return layerx.Canon
 	}
 	return defaultLayer
 }
@@ -338,6 +348,21 @@ func unzipLimited(data []byte) ([]byte, error) {
 // Handle implements gateway.RPCDispatcher.
 // body is already wrapper-stripped by gateway's UnwrapWithBudget; layerx sees the raw ctor.
 func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error) {
+	return d.HandleAtLayer(ctx, sess, rawSessionLayer(sess), env, msgID, ctor, body)
+}
+
+func rawSessionLayer(sess *mtp.Session) int32 {
+	if sess == nil {
+		return 0
+	}
+	return sess.Layer()
+}
+
+func (d *Dispatcher) HandleAtLayer(ctx context.Context, sess *mtp.Session, rawLayer int32, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error) {
+	return d.handleAtLayer(ctx, sess, normalizeSessionLayer(rawLayer), env, msgID, ctor, body)
+}
+
+func (d *Dispatcher) handleAtLayer(ctx context.Context, sess *mtp.Session, layer layerx.Layer, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, rpcHandlerTimeout)
 	defer cancel()
 	ctx = withPresenceSession(ctx, sess, env)
@@ -348,13 +373,44 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 		return nil, ctx.Err()
 	}
 
-	layer := sessionLayer(sess)
 	taken, err := d.table.TakeOpt(layer, &bin.Buffer{Buf: body}, layerx.Opts{Unzip: unzipLimited})
 	if err != nil {
 		//fix: log every take failure so we can see which ctor the client sends
 		d.log.Debug("rpc: take failed", "ctor", fmt.Sprintf("0x%08x", ctor), "layer", layer, "err", err)
-		return nil, nil // not migrated, gateway falls back to 500
+		return nil, nil // not migrated, gateway falls back to 404
 	}
+
+	requestSym := taken.Mark().Sym()
+	profile := clientcompat.ProfileFromSession(sess, layer)
+	compat := d.compat
+	if compat == nil {
+		compat = clientcompat.NewDefaultEngine()
+	}
+	adapted, ok, adaptErr := compat.AdaptRequest(profile, layer, taken, d.table.Has)
+	if adaptErr != nil {
+		if !isPreLogin(requestSym) && (sess == nil || sess.AuthKey == nil || !d.authorizedSession(sess)) {
+			d.log.Debug("rpc: unauthorized", "sym", layerx.SymName(requestSym), "layer", layer)
+			return mtp.RPCResult(msgID, mtp.RPCError(401, "AUTH_KEY_UNREGISTERED")), nil
+		}
+		if sess != nil {
+			for _, w := range taken.Wraps() {
+				if w.Sym == layerx.SymInvokeWithLayer {
+					sess.SetLayer(int32(w.Layer))
+				}
+			}
+		}
+		d.log.Debug("rpc: adapt client-private request failed", "ctor", fmt.Sprintf("0x%08x", ctor), "layer", layer, "err", adaptErr)
+		return mtp.RPCResult(msgID, mtp.RPCError(400, "BAD_REQUEST")), nil
+	}
+	if !ok {
+		d.log.Debug("rpc: unsupported client-private request", "ctor", fmt.Sprintf("0x%08x", ctor), "layer", layer)
+		return nil, nil
+	}
+	if adapted == nil || adapted.Mark() == nil {
+		d.log.Debug("rpc: adapt client-private request returned nil", "ctor", fmt.Sprintf("0x%08x", ctor), "layer", layer)
+		return mtp.RPCResult(msgID, mtp.RPCError(400, "BAD_REQUEST")), nil
+	}
+	taken = adapted
 
 	sym := taken.Mark().Sym()
 	d.log.Debug("rpc: request", "sym", layerx.SymName(sym), "layer", layer, "ctor", ctor)
@@ -368,9 +424,11 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 	}
 
 	//capture layer from invokeWithLayer wrapper if present
-	for _, w := range taken.Wraps() {
-		if w.Sym == layerx.SymInvokeWithLayer {
-			sess.SetLayer(int32(w.Layer))
+	if sess != nil {
+		for _, w := range taken.Wraps() {
+			if w.Sym == layerx.SymInvokeWithLayer {
+				sess.SetLayer(int32(w.Layer))
+			}
 		}
 	}
 
@@ -386,12 +444,27 @@ func (d *Dispatcher) Handle(ctx context.Context, sess *mtp.Session, env *mtp.Env
 	if out == nil {
 		return nil, nil // handler wrote its own response
 	}
+	out, err = compat.AdaptResult(profile, taken.Mark(), out)
+	if err != nil {
+		d.log.Debug("rpc: adapt client result failed", "sym", layerx.SymName(sym), "layer", layer, "err", err)
+		return nil, err
+	}
+	if out == nil {
+		return nil, nil
+	}
 
 	var b bin.Buffer
+	resultLayer := taken.Mark().Layer()
 	if vr, ok := out.(interface {
 		EncodeVectorAt(*bin.Buffer, layerx.Layer) error
 	}); ok {
-		if err := vr.EncodeVectorAt(&b, layer); err != nil {
+		if vv, ok := out.(interface{ ValidateResult(*layerx.Mark) error }); ok {
+			if err := vv.ValidateResult(taken.Mark()); err != nil {
+				d.log.Debug("rpc: invalid vector result", "sym", layerx.SymName(sym), "layer", layer, "err", err)
+				return nil, err
+			}
+		}
+		if err := vr.EncodeVectorAt(&b, resultLayer); err != nil {
 			return nil, err
 		}
 	} else if vr, ok := out.(interface{ EncodeVector(*bin.Buffer) error }); ok {

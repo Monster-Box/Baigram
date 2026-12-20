@@ -23,7 +23,7 @@ func (d *Dispatcher) apiAllowed(ctx context.Context, id int, hash string) bool {
 		return subtle.ConstantTimeCompare(got, want) == 1
 	}
 	if d.apiValid == nil {
-		return false//改为false
+		return false //改为false
 	}
 	if d.knownApp != nil && !d.knownApp(int32(id)) {
 		return false
@@ -44,11 +44,12 @@ func isPreLogin(sym layerx.Sym) bool {
 		layerx.SymHelpGetCountriesList,
 		layerx.SymHelpGetNearestDC,
 		layerx.SymHelpGetTimezonesList,
+		layerx.SymHelpGetTermsOfServiceUpdate, // 客户端一直发这个该死的 妈的测试日志都被污染了
 		layerx.SymAuthSendCode,
 		layerx.SymAuthSignIn,
 		layerx.SymAuthSignUp,
 		layerx.SymAuthBindTempAuthKey,
-		layerx.SymAuthLogOut,//登出加入whitelist里面
+		layerx.SymAuthLogOut, //登出加入whitelist里面
 		layerx.SymLangpackGetLanguages,
 		layerx.SymLangpackGetLanguage,
 		layerx.SymLangpackGetLangPack,

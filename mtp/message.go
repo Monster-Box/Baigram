@@ -358,26 +358,46 @@ func StripInit(body []byte) []byte {
 		return body
 	}
 	r := NewTLReader(body)
-	_, _ = r.ReadUint32() //ctor
-	flags, _ := r.ReadUint32()
-	_, _ = r.ReadInt32() //api_id
+	if _, err := r.ReadUint32(); err != nil { //ctor
+		return nil
+	}
+	flags, err := r.ReadUint32()
+	if err != nil {
+		return nil
+	}
+	if _, err := r.ReadInt32(); err != nil { //api_id
+		return nil
+	}
 	//固定字段 不看 flags
-	_, _ = r.ReadString() //device_model
-	_, _ = r.ReadString() //system_version
-	_, _ = r.ReadString() //app_version
-	_, _ = r.ReadString() //system_lang_code
-	_, _ = r.ReadString() //lang_pack
-	_, _ = r.ReadString() //lang_code
+	for i := 0; i < 6; i++ { // device_model, system_version, app_version, system_lang_code, lang_pack, lang_code
+		if _, err := r.ReadString(); err != nil {
+			return nil
+		}
+	}
 	//bit0 proxy bit1 params
 	if flags&(1<<0) != 0 {
-		_, _ = r.ReadString() //proxy.addr
-		_, _ = r.ReadInt32()  //proxy.port
+		proxyCtor, err := r.ReadUint32() 
+		if err != nil || proxyCtor != tg.InputClientProxyTypeID {
+			return nil
+		}
+		if _, err := r.ReadString(); err != nil { //proxy.addr
+			return nil
+		}
+		if _, err := r.ReadInt32(); err != nil { //proxy.port
+			return nil
+		}
 	}
 	if flags&(1<<1) != 0 {
-		_ = SkipJSON(r) //params
+		if err := SkipJSON(r); err != nil { //params
+			return nil
+		}
+	}
+	off := r.Offset()
+	if off < 0 || off > len(body) {
+		return nil
 	}
 	//后面就是 query
-	return body[r.Offset():]
+	return body[off:]
 }
 
 // initConnection 带的设备信息
@@ -445,7 +465,7 @@ func (d DeviceInfo) ClientAppName() string {
 	}
 }
 
-//app ids
+// app ids
 func IsOfficialAppID(apiID int32) bool {
 	switch apiID {
 	case 4, 5, 6, 24, 1026, 1083, 2458, 2521, 21724,
@@ -500,6 +520,10 @@ func ParseInit(body []byte) (DeviceInfo, bool) {
 	langPack, _ := r.ReadString()
 	langCode, _ := r.ReadString()
 	if flags&(1<<0) != 0 {
+		proxyCtor, err := r.ReadUint32() // InputClientProxy boxed constructor
+		if err != nil || proxyCtor != tg.InputClientProxyTypeID {
+			return DeviceInfo{}, false
+		}
 		_, _ = r.ReadString() //proxy.addr
 		_, _ = r.ReadInt32()  //proxy.port
 	}
@@ -630,19 +654,19 @@ func Unwrap(body []byte) (uint32, []byte, error) {
 	return UnwrapWithBudget(body, &budget)
 }
 
-//maxgzip
+// maxgzip
 func UnwrapWithBudget(body []byte, budget *int64) (uint32, []byte, error) {
 	ctor, _, rest, err := UnwrapWithBudgetLayer(body, budget)
 	return ctor, rest, err
 }
 
-//also reports the declared invokeWithLayer layer
+// also reports the declared invokeWithLayer layer
 func UnwrapWithBudgetLayer(body []byte, budget *int64) (uint32, int32, []byte, error) {
 	ctor, layer, rest, _, _, err := unwrapBody(body, budget, false)
 	return ctor, layer, rest, err
 }
 
-//gzip 只解一次
+// gzip 只解一次
 func UnwrapWithBudgetLayerInit(body []byte, budget *int64) (uint32, int32, []byte, DeviceInfo, bool, error) {
 	return unwrapBody(body, budget, true)
 }

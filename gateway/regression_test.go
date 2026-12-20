@@ -299,6 +299,37 @@ func TestHandshakeFloodLimit(t *testing.T) {
 	}
 }
 
+// TestHandshakeIgnoresPlaintextMsgsAck ensures Android clients can ack resPQ /
+// server_DH_params_ok with an unencrypted msgs_ack mid-handshake.
+func TestHandshakeIgnoresPlaintextMsgsAck(t *testing.T) {
+	kr, err := mtp.GenKeyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := mtp.NewHandshake(kr)
+	d := newV1Dispatch(hs, mtp.NewSessionManager(), mtp.NewConnectionBinding(), nil, context.Background(), nil)
+	c := createConnectionState(context.Background(), 1, stubWire{}, 64)
+	c.setCodec(stubCodec{})
+
+	pqBody := encodeTL(t, &mt.ReqPqMultiRequest{Nonce: bin.Int128{4}})
+	if err := d.OnUnencrypted(c, 1, pqBody); err != nil {
+		t.Fatalf("req_pq: %v", err)
+	}
+	ackBody := encodeTL(t, &mt.MsgsAck{MsgIDs: []int64{1}})
+	if err := d.OnUnencrypted(c, 2, ackBody); err != nil {
+		t.Fatalf("plaintext msgs_ack: %v", err)
+	}
+	if _, ok := hs.State(c.ID()); !ok {
+		t.Fatal("handshake state dropped after plaintext msgs_ack")
+	}
+	// msgs_ack must not consume the req_pq budget.
+	for i := 0; i < maxPqRequestsPerHandshake-1; i++ {
+		if err := d.OnUnencrypted(c, int64(i+3), pqBody); err != nil {
+			t.Fatalf("req_pq %d after msgs_ack: %v", i+2, err)
+		}
+	}
+}
+
 // TestPlaintextAfterHandshakeRejected rejects plaintext once an encrypted frame owns the conn.
 func TestPlaintextAfterHandshakeRejected(t *testing.T) {
 	kr, err := mtp.GenKeyring()

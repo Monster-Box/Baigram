@@ -1565,3 +1565,39 @@ func TestPhoneHangupDurationClamped(t *testing.T) {
 		t.Fatalf("stored duration=%d", stored)
 	}
 }
+
+func TestPhoneUserFullCallFlags(t *testing.T) {
+	env := newPhoneTestEnv(t)
+	ctx := context.Background()
+	getFull := func() *tg.UserFull {
+		t.Helper()
+		out := mustPhoneRPC(t, env.d, env.callerSess, phoneTestCallerSession, &tg.UsersGetFullUserRequest{
+			ID: &tg.InputUser{UserID: env.callee.ID, AccessHash: env.callee.AccessHash},
+		})
+		res, ok := out.(*tg.UsersUserFull)
+		if !ok {
+			t.Fatalf("getFullUser=%T", out)
+		}
+		return &res.FullUser
+	}
+
+	full := getFull()
+	if !full.PhoneCallsAvailable || !full.VideoCallsAvailable || full.PhoneCallsPrivate {
+		t.Fatalf("default call flags = available:%v video:%v private:%v, want true/true/false",
+			full.PhoneCallsAvailable, full.VideoCallsAvailable, full.PhoneCallsPrivate)
+	}
+
+	if err := env.st.SetPrivacyRules(ctx, env.callee.ID, database.PrivacyKeyPhoneCall, []database.PrivacyRule{{Kind: database.PrivacyDisallowAll}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.st.SetPrivacyRules(ctx, env.callee.ID, database.PrivacyKeyPhoneP2P, []database.PrivacyRule{{Kind: database.PrivacyDisallowAll}}); err != nil {
+		t.Fatal(err)
+	}
+	env.d.invalidatePrivacy(env.callee.ID)
+
+	full = getFull()
+	if full.PhoneCallsAvailable || full.VideoCallsAvailable || !full.PhoneCallsPrivate {
+		t.Fatalf("restricted call flags = available:%v video:%v private:%v, want false/false/true",
+			full.PhoneCallsAvailable, full.VideoCallsAvailable, full.PhoneCallsPrivate)
+	}
+}

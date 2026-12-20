@@ -26,13 +26,13 @@ func NewTLReader(b []byte) *TLReader {
 // 剩余字节
 func (r *TLReader) Remaining() int { return len(r.b) - r.off }
 
-//当前读位置
+// 当前读位置
 func (r *TLReader) Offset() int { return r.off }
 
 // 底层buffer
 func (r *TLReader) Bytes() []byte { return r.b }
 
-//跳过n字节
+// 跳过n字节
 func (r *TLReader) Skip(n int) error {
 	if r.Remaining() < n {
 		return ErrShortBuffer
@@ -41,7 +41,7 @@ func (r *TLReader) Skip(n int) error {
 	return nil
 }
 
-//uint32 tl int
+// uint32 tl int
 func (r *TLReader) ReadUint32() (uint32, error) {
 	if r.Remaining() < 4 {
 		return 0, ErrShortBuffer
@@ -51,7 +51,7 @@ func (r *TLReader) ReadUint32() (uint32, error) {
 	return v, nil
 }
 
-//int32
+// int32
 func (r *TLReader) ReadInt32() (int32, error) {
 	v, err := r.ReadUint32()
 	return int32(v), err
@@ -130,6 +130,9 @@ func (r *TLReader) ReadBytes() ([]byte, error) {
 		r.off += l
 		//跳过 padding
 		pad := (4 - ((1 + l) % 4)) % 4
+		if r.Remaining() < pad {
+			return nil, ErrShortBuffer
+		}
 		r.off += pad
 		return v, nil
 	}
@@ -147,6 +150,9 @@ func (r *TLReader) ReadBytes() ([]byte, error) {
 	copy(v, r.b[r.off:r.off+l])
 	r.off += l
 	pad := (4 - (l % 4)) % 4
+	if r.Remaining() < pad {
+		return nil, ErrShortBuffer
+	}
 	r.off += pad
 	return v, nil
 }
@@ -409,7 +415,7 @@ func RPCError(code int32, msg string) []byte {
 	return w.Bytes()
 }
 
-//bare tl error payload
+// bare tl error payload
 func ProtoError(code int32) []byte {
 	b := make([]byte, 4)
 	binary.LittleEndian.PutUint32(b, uint32(-code))
@@ -418,7 +424,7 @@ func ProtoError(code int32) []byte {
 
 //ctor 表 给日志用
 
-//by layerx
+// by layerx
 const (
 	CtorResPQ              = mt.ResPQTypeID
 	CtorServerDHParamsOk   = mt.ServerDHParamsOkTypeID
@@ -448,7 +454,7 @@ const CtorPQInnerDataTemp = 0x3c6a84d4 //p_q_inner_data_temp
 // CtorName 查 ctor 名字
 // 先按 layer 查 layerx 再查 mt 传输层表
 func CtorName(ctor uint32) string {
-	for l := layerx.L228; l <= layerx.L233; l++ {
+	for _, l := range layerx.Layers() {
 		if s, ok := layerx.SymOf(l, ctor); ok {
 			return layerx.SymName(s)
 		}
@@ -475,9 +481,12 @@ var mtCtorNames = func() map[uint32]string {
 // CtorNameAt 按客户端声明的 layer 查
 // 查不到回退 CtorName
 func CtorNameAt(layer int, ctor uint32) string {
-	if layer > 0 {
-		if s, ok := layerx.SymOf(layerx.Layer(layer), ctor); ok {
-			return layerx.SymName(s)
+	if layer > 0 && int64(layer) <= int64(layerx.Canon) {
+		l := layerx.Layer(layer)
+		if layerx.Known(l) {
+			if s, ok := layerx.SymOf(l, ctor); ok {
+				return layerx.SymName(s)
+			}
 		}
 	}
 	return CtorName(ctor)

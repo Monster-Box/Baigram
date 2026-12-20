@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Monster-Box/Baigram/admin/go"
+	"github.com/Monster-Box/Baigram/clientcompat"
 	"github.com/Monster-Box/Baigram/database" //数据库
 	"github.com/Monster-Box/Baigram/gateway"
 	"github.com/Monster-Box/Baigram/geoip" //查询ip地理位置
@@ -115,6 +116,7 @@ func main() {
 	wssPort := get("WSS_PORT", "8080")
 	testMode := get("TEST_MODE", "false") //默认不开启测试
 	mePrefix := get("ME_PREFIX", "https://mepage.tv11.us/")
+	defaultCountryCode := get("DEFAULT_COUNTRY_CODE", "US") //兜底
 	mapboxToken := get("MAPBOX_TOKEN", "")
 
 	//数据库配置
@@ -253,7 +255,9 @@ func main() {
 		}
 		phoneOpts = append(phoneOpts, phone.UseRelay(relay))
 	}
+	compat := clientcompat.NewDefaultEngine()
 	dispatcher := rpc.NewDispatcher(nil)
+	dispatcher.SetCompat(compat)
 	dispatcher.SetStore(store)
 	dispatcher.SetPhoneService(phone.NewCallService(phone.Config{
 		RingWindow:        callRingTimeout,
@@ -310,6 +314,9 @@ func main() {
 	if err := rpc.LoadCountries("data/countries.json"); err != nil {
 		slog.Warn("load countries", "err", err) //没有也不能崩溃，继续启动
 	}
+	if err := rpc.LoadTimezones("data/timezones.json"); err != nil {
+		slog.Warn("load timezones", "err", err)
+	}
 	if err := rpc.LoadLangPacks(get("LANGPACK_DIR", "data/langs")); err != nil {
 		slog.Warn("load langpacks", "err", err)
 	}
@@ -331,6 +338,10 @@ func main() {
 	tcpNum, _ := strconv.Atoi(tcpPort)
 	rpc.SetConfigOverride(host, tcpNum, testMode == "true" || testMode == "1")
 	rpc.SetMePrefix(mePrefix)
+	if !rpc.SetDefaultCountryCode(defaultCountryCode) {
+		slog.Warn("invalid DEFAULT_COUNTRY_CODE, using US", "value", defaultCountryCode)
+		rpc.SetDefaultCountryCode("US")
+	}
 	cfg := gateway.Config{
 		TCPAddr:                 net.JoinHostPort(host, tcpPort),
 		WSSAddr:                 net.JoinHostPort(host, wssPort),
@@ -341,6 +352,7 @@ func main() {
 		TLSCertFile:             get("TLS_CERT_FILE", ""),
 		TLSKeyFile:              get("TLS_KEY_FILE", ""),
 		RPC:                     dispatcher,
+		Compat:                  compat,
 		Redis:                   store.Redis,
 		RedisLimitPrefix:        get("LIMIT_KEY_PREFIX", "baigram:limit"),
 		MaxConnsPerIP:           getInt("MAX_CONNS_PER_IP", 16),

@@ -49,4 +49,4 @@ require (
 )
 
 //replace gobd
-replace github.com/gotd/td => github.com/kugua332334554/gobd v0.0.0-20261122034735-6854356b0d04 //gobd支持生产layerx,support多layer
+replace github.com/gotd/td => github.com/kugua332334554/gobd v0.0.0-20261220045252-606bcc7a383a //gobd支持生产layerx,support多layer

@@ -93,6 +93,7 @@ type Session struct {
 	systemVersion string
 	appVersion    string
 	apiID         int32
+	systemLangCode string
 
 	//授权行所属的 perm auth_key hex，temp session 指向绑定的 perm key
 	identityKeyHex string
@@ -218,7 +219,8 @@ func (s *Session) Language() (langPack, langCode string) {
 
 // 记 initConnection 的设备信息 空字段不覆盖已有值
 func (s *Session) SetDeviceInfo(info DeviceInfo) {
-	if info.DeviceModel == "" && info.SystemVersion == "" && info.AppVersion == "" && info.APID == 0 {
+	if info.DeviceModel == "" && info.SystemVersion == "" && info.AppVersion == "" &&
+		info.APID == 0 && info.SystemLangCode == "" && info.LangPack == "" && info.LangCode == "" {
 		return
 	}
 	s.mu.Lock()
@@ -235,12 +237,36 @@ func (s *Session) SetDeviceInfo(info DeviceInfo) {
 	if info.APID != 0 {
 		s.apiID = info.APID
 	}
+	if info.SystemLangCode != "" {
+		s.systemLangCode = info.SystemLangCode
+	}
+	if info.LangPack != "" {
+		s.langPack = info.LangPack
+	}
+	if info.LangCode != "" {
+		s.langCode = info.LangCode
+	}
 }
 
 func (s *Session) DeviceInfo() (deviceModel, systemVersion, appVersion string, apiID int32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.deviceModel, s.systemVersion, s.appVersion, s.apiID
+}
+
+// ClientDeviceInfo returns all initConnection metadata captured for the session.
+func (s *Session) ClientDeviceInfo() DeviceInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return DeviceInfo{
+		APID:           s.apiID,
+		DeviceModel:    s.deviceModel,
+		SystemVersion:  s.systemVersion,
+		AppVersion:     s.appVersion,
+		SystemLangCode: s.systemLangCode,
+		LangPack:       s.langPack,
+		LangCode:       s.langCode,
+	}
 }
 
 // 绑定授权所属的 perm key

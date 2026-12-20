@@ -15,6 +15,7 @@ import (
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/mt"
 
+	"github.com/Monster-Box/Baigram/clientcompat"
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
@@ -24,6 +25,7 @@ const (
 	maxMessageNestingDepth     = 4
 	maxPqRequestsPerHandshake  = 8
 	maxDhRequestsPerHandshake  = 4
+	maxHandshakeCompatFrames   = 8
 	maxHandshakesPerConnection = 5
 	maxHandshakeDuration       = 30 * time.Second
 	maxMessageStateIdentifiers = 1024
@@ -65,6 +67,11 @@ type RPCDispatcher interface {
 	Handle(ctx context.Context, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error)
 }
 
+//layerx更新了
+type layeredRPCDispatcher interface {
+	HandleAtLayer(ctx context.Context, sess *mtp.Session, layer int32, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error)
+}
+
 // v1Dispatch does handshake, ping, ack and container/gzip only.
 // real methods get a 500 inside rpc_result until the rpc layer lands.
 type sessionKey struct {
@@ -77,6 +84,7 @@ type v1Dispatch struct {
 	sessions  *mtp.SessionManager
 	binding   *mtp.ConnectionBinding
 	rpc       RPCDispatcher
+	compat    *clientcompat.Engine
 	ctx       context.Context
 	log       *slog.Logger
 	sched     *rpcScheduler
@@ -114,6 +122,7 @@ func newV1Dispatch(
 		sessions:  sessions,
 		binding:   binding,
 		rpc:       rpc,
+		compat:    clientcompat.NewDefaultEngine(),
 		ctx:       ctx,
 		log:       log,
 		owners:    make(map[sessionKey]*Conn),
@@ -139,6 +148,24 @@ func handshakeAlive(c *Conn) error {
 	return nil
 }
 
+func (d *v1Dispatch) handleHandshakeCompat(ctor uint32, transport clientcompat.Transport, hasState bool) (bool, error) {
+	if d.compat == nil {
+		return false, nil
+	}
+	decision, err := d.compat.Handshake(clientcompat.HandshakeEvent{Ctor: ctor, Transport: transport, HasState: hasState})
+	if err != nil {
+		return false, err
+	}
+	switch decision {
+	case clientcompat.HandshakeIgnore:
+		return true, nil
+	case clientcompat.HandshakeReject:
+		return false, fmt.Errorf("gateway: handshake ctor 0x%08x rejected by client compat", ctor)
+	default:
+		return false, nil
+	}
+}
+
 // OnUnencrypted handles the three handshake steps.
 func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 	if len(body) < 4 {
@@ -150,6 +177,21 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 	ctor := binary.LittleEndian.Uint32(body)
 	if err := handshakeAlive(c); err != nil {
 		return err
+	}
+	hasState := false
+	if d.handshake != nil {
+		_, hasState = d.handshake.State(c.ID())
+	}
+	ignored, err := d.handleHandshakeCompat(ctor, clientcompat.TransportStream, hasState)
+	if err != nil {
+		return err
+	}
+	if ignored {
+		if c.hsCompat.Add(1) > maxHandshakeCompatFrames {
+			return errHandshakeExceeded
+		}
+		d.log.Debug("gateway: handshake frame ignored by client compat", "conn", c.ID(), "ctor", fmt.Sprintf("0x%08x", ctor), "msg_id", msgID)
+		return nil
 	}
 
 	b := bin.Buffer{Buf: body}
@@ -255,6 +297,7 @@ func (d *v1Dispatch) OnUnencrypted(c *Conn, msgID int64, body []byte) error {
 		c.hsPQ.Store(0)
 		c.hsDH.Store(0)
 		c.hsDHFin.Store(0)
+		c.hsCompat.Store(0)
 		d.metrics.HandshakesOK.Add(1)
 		d.log.Debug("gateway: handshake done", "conn", c.ID(), "msg_id", msgID, "auth_key_id", st.AuthKeyID, "key_type", info.AuthKeyType, "hash1", fmt.Sprintf("%x", res.NewNonceHash1))
 
@@ -630,13 +673,13 @@ func (d *v1Dispatch) pushTargets(userID int64, keys []string, sessionFilter *int
 				continue
 			}
 		}
-		layer := layerx.Layer(sess.Layer())
-		if !layerx.Known(layer) {
-			if layer > layerx.Canon {
-				layer = layerx.Canon
-			} else {
-				layer = layerx.L228
-			}
+		rawLayer := sess.Layer()
+		layer := layerx.L228
+		switch {
+		case rawLayer > int32(layerx.Canon):
+			layer = layerx.Canon
+		case rawLayer > 0 && layerx.Known(layerx.Layer(rawLayer)):
+			layer = layerx.Layer(rawLayer)
 		}
 		body, ok := encoded[layer]
 		if !ok {

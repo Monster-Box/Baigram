@@ -191,6 +191,15 @@ func (v savedPhoneContactVector) EncodeVectorAt(b *bin.Buffer, layer layerx.Laye
 	return nil
 }
 
+func (v savedPhoneContactVector) ValidateResult(m *layerx.Mark) error {
+	for i := range v {
+		if err := m.CheckRes(&v[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func utf16Len(s string) int {
 	return len(utf16.Encode([]rune(s)))
 }

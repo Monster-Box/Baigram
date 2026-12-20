@@ -554,6 +554,18 @@ func (v langPackLanguageVector) EncodeVectorAt(b *bin.Buffer, layer layerx.Layer
 	return nil
 }
 
+func (v langPackLanguageVector) ValidateResult(m *layerx.Mark) error {
+	for _, l := range v {
+		if l == nil {
+			return layerx.ErrNil
+		}
+		if err := m.CheckRes(l); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type langPackStringVector []tg.LangPackStringClass
 
 func (v langPackStringVector) Encode(b *bin.Buffer) error { return v.EncodeVector(b) }
@@ -576,6 +588,18 @@ func (v langPackStringVector) EncodeVectorAt(b *bin.Buffer, layer layerx.Layer) 
 	b.PutVectorHeader(len(v))
 	for _, s := range v {
 		if err := layerx.Put(b, layer, s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v langPackStringVector) ValidateResult(m *layerx.Mark) error {
+	for _, s := range v {
+		if s == nil {
+			return layerx.ErrNil
+		}
+		if err := m.CheckRes(s); err != nil {
 			return err
 		}
 	}
@@ -664,20 +688,24 @@ func registerLangPackHandlers(d *Dispatcher) {
 }
 
 func (d *Dispatcher) handleLangPackLanguages(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+	req, ok := m.Obj().(*tg.LangpackGetLanguagesRequest)
+	if !ok {
+		return nil, authErr(400, "BAD_REQUEST")
+	}
+	return d.langPackLanguages(ctx, req.LangPack)
+}
+
+func (d *Dispatcher) langPackLanguages(ctx context.Context, requestedPack string) (layerx.Out, error) {
 	release, err := d.langPackAdmit(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	req, ok := m.Obj().(*tg.LangpackGetLanguagesRequest)
-	if !ok {
-		return nil, authErr(400, "BAD_REQUEST")
-	}
 	st := langPackSnapshot()
 	if st == nil {
 		return nil, authErr(400, "LANG_PACK_INVALID")
 	}
-	platform := resolveLangPack(ctx, req.LangPack)
+	platform := resolveLangPack(ctx, requestedPack)
 	list, ok := st.languages(platform)
 	if !ok {
 		return nil, authErr(400, "LANG_PACK_INVALID")
@@ -716,21 +744,25 @@ func (d *Dispatcher) handleLangPackLanguage(ctx context.Context, m *layerx.Mark)
 }
 
 func (d *Dispatcher) handleLangPackGet(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+	req, ok := m.Obj().(*tg.LangpackGetLangPackRequest)
+	if !ok {
+		return nil, authErr(400, "BAD_REQUEST")
+	}
+	return d.langPackGet(ctx, req.LangPack, req.LangCode)
+}
+
+func (d *Dispatcher) langPackGet(ctx context.Context, requestedPack, requestedLang string) (layerx.Out, error) {
 	release, err := d.langPackAdmit(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	req, ok := m.Obj().(*tg.LangpackGetLangPackRequest)
-	if !ok {
-		return nil, authErr(400, "BAD_REQUEST")
-	}
 	st := langPackSnapshot()
 	if st == nil {
 		return nil, authErr(400, "LANG_PACK_INVALID")
 	}
-	platform := resolveLangPack(ctx, req.LangPack)
-	lang := resolveLangCode(ctx, req.LangCode)
+	platform := resolveLangPack(ctx, requestedPack)
+	lang := resolveLangCode(ctx, requestedLang)
 	e, ok := st.entry(platform, lang)
 	if !ok {
 		return nil, authErr(400, "LANG_CODE_NOT_SUPPORTED")
@@ -747,24 +779,28 @@ func (d *Dispatcher) handleLangPackGet(ctx context.Context, m *layerx.Mark) (lay
 }
 
 func (d *Dispatcher) handleLangPackStrings(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+	req, ok := m.Obj().(*tg.LangpackGetStringsRequest)
+	if !ok {
+		return nil, authErr(400, "BAD_REQUEST")
+	}
+	return d.langPackStrings(ctx, req.LangPack, req.LangCode, req.Keys)
+}
+
+func (d *Dispatcher) langPackStrings(ctx context.Context, requestedPack, requestedLang string, keys []string) (layerx.Out, error) {
 	release, err := d.langPackAdmit(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	req, ok := m.Obj().(*tg.LangpackGetStringsRequest)
-	if !ok {
-		return nil, authErr(400, "BAD_REQUEST")
-	}
-	if len(req.Keys) == 0 || len(req.Keys) > maxLangPackKeys {
+	if len(keys) == 0 || len(keys) > maxLangPackKeys {
 		return nil, authErr(400, "BAD_REQUEST")
 	}
 	st := langPackSnapshot()
 	if st == nil {
 		return nil, authErr(400, "LANG_PACK_INVALID")
 	}
-	platform := resolveLangPack(ctx, req.LangPack)
-	lang := resolveLangCode(ctx, req.LangCode)
+	platform := resolveLangPack(ctx, requestedPack)
+	lang := resolveLangCode(ctx, requestedLang)
 	e, ok := st.entry(platform, lang)
 	if !ok {
 		return nil, authErr(400, "LANG_CODE_NOT_SUPPORTED")
@@ -777,8 +813,8 @@ func (d *Dispatcher) handleLangPackStrings(ctx context.Context, m *layerx.Mark) 
 	if viewer, err := requireUser(ctx); err == nil {
 		d.persistUserLanguage(viewer, platform, lang)
 	}
-	out := make(langPackStringVector, 0, len(req.Keys))
-	for _, k := range req.Keys {
+	out := make(langPackStringVector, 0, len(keys))
+	for _, k := range keys {
 		out = append(out, p.tlString(k))
 	}
 	return out, nil
