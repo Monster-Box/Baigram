@@ -8,10 +8,8 @@ import (
 	xdraw "golang.org/x/image/draw"
 )
 
-const (
-	messagePhotoThumbMax = 320
-	messagePhotoFullMax  = 1280
-)
+const messagePhotoThumbMax = 320
+//不再限制图片大小
 
 func renderMessagePhoto(data []byte) ([]Size, [][]byte) {
 	w, h, ok := Dimensions(data)
@@ -19,34 +17,27 @@ func renderMessagePhoto(data []byte) ([]Size, [][]byte) {
 		return nil, nil
 	}
 	thumbW, thumbH := fitWithin(w, h, messagePhotoThumbMax)
-	fullW, fullH := fitWithin(w, h, messagePhotoFullMax)
 	sizes := []Size{
 		{Type: "m", W: thumbW, H: thumbH},
-		{Type: "x", W: fullW, H: fullH},
+		{Type: "x", W: w, H: h, Size: len(data)},
+	}
+	//压缩由客户端进行 服务端仅原样存储
+	if thumbW == w && thumbH == h {
+		sizes[0].Size = len(data)
+		return sizes, [][]byte{data, data}
 	}
 	src, format, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		sizes[0].Size = len(data)
-		sizes[1].Size = len(data)
 		return sizes, [][]byte{data, data}
 	}
-	blobs := make([][]byte, len(sizes))
-	for i := range sizes {
-		if sizes[i].W == w && sizes[i].H == h {
-			sizes[i].Size = len(data)
-			blobs[i] = data
-			continue
-		}
-		buf, err := encodeImage(scaleImage(src, sizes[i].W, sizes[i].H), format)
-		if err != nil {
-			sizes[0].Size = len(data)
-			sizes[1].Size = len(data)
-			return sizes, [][]byte{data, data}
-		}
-		sizes[i].Size = len(buf)
-		blobs[i] = buf
+	buf, err := encodeImage(scaleImage(src, thumbW, thumbH), format)
+	if err != nil {
+		sizes[0].Size = len(data)
+		return sizes, [][]byte{data, data}
 	}
-	return sizes, blobs
+	sizes[0].Size = len(buf)
+	return sizes, [][]byte{buf, data}
 }
 
 func fitWithin(w, h, max int) (int, int) {
