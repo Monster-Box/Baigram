@@ -37,7 +37,7 @@ type androidHandshakeRule struct{}
 func (androidHandshakeRule) Name() string { return "android/plaintext-msgs-ack" }
 
 func (androidHandshakeRule) Match(ev HandshakeEvent) bool {
-	return ev.Transport == TransportStream && ev.HasState && ev.Ctor == mt.MsgsAckTypeID
+	return ev.Transport == TransportStream && ev.Ctor == mt.MsgsAckTypeID //msgs_ack
 }
 
 func (androidHandshakeRule) Decide(HandshakeEvent) (HandshakeDecision, error) {

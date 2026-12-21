@@ -330,6 +330,42 @@ func TestHandshakeIgnoresPlaintextMsgsAck(t *testing.T) {
 	}
 }
 
+
+func TestPlaintextMsgsAckAfterDHGenOkIgnored(t *testing.T) {
+	kr, err := mtp.GenKeyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := mtp.NewHandshake(kr)
+	mgr := mtp.NewSessionManager()
+	binding := mtp.NewConnectionBinding()
+	d := newV1Dispatch(hs, mgr, binding, nil, context.Background(), nil)
+	c := createConnectionState(context.Background(), 9, stubWire{}, 64)
+	c.setCodec(stubCodec{})
+	sess := mtp.NewSession(&mtp.AuthKeyInfo{
+		AuthKeyID: 9, AuthKey: make([]byte, 256), AuthKeyType: mtp.AuthKeyTypeTemp,
+	})
+	binding.Bind(9, sess)
+	if _, ok := hs.State(c.ID()); ok {
+		t.Fatal("handshake state should be gone after dh_gen_ok")
+	}
+
+	ackBody := encodeTL(t, &mt.MsgsAck{MsgIDs: []int64{1}})
+	for i := 0; i < maxHandshakeCompatFrames; i++ {
+		if err := d.OnUnencrypted(c, int64(i+1), ackBody); err != nil {
+			t.Fatalf("plaintext msgs_ack %d: %v", i+1, err)
+		}
+	}
+	if err := d.OnUnencrypted(c, int64(maxHandshakeCompatFrames+1), ackBody); !errors.Is(err, errHandshakeExceeded) {
+		t.Fatalf("ack flood err = %v, want errHandshakeExceeded", err)
+	}
+
+	c.encryptedFrame.Store(true)
+	if err := d.OnUnencrypted(c, int64(maxHandshakeCompatFrames+2), ackBody); !errors.Is(err, errPlaintextAfterSession) {
+		t.Fatalf("ack after encrypted frame err = %v, want errPlaintextAfterSession", err)
+	}
+}
+
 // TestPlaintextAfterHandshakeRejected rejects plaintext once an encrypted frame owns the conn.
 func TestPlaintextAfterHandshakeRejected(t *testing.T) {
 	kr, err := mtp.GenKeyring()
