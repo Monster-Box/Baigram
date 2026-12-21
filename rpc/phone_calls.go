@@ -103,6 +103,8 @@ func registerPhoneHandlers(d *Dispatcher) {
 			return nil, authErr(500, "INTERNAL")
 		}
 		if !allowed {
+			rules, _ := st.GetPrivacyRules(ctx, callee.ID, database.PrivacyKeyPhoneCall)
+			d.log.Debug("phone call denied by privacy", "caller", callerID, "callee", callee.ID, "rules", rules)
 			return nil, authErr(403, "USER_PRIVACY_RESTRICTED")
 		}
 		call, created, err := d.calls.StartCall(ctx, callerID, phone.CallRequest{

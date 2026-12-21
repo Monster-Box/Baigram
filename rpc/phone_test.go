@@ -73,7 +73,7 @@ func enablePhoneRelay(t *testing.T, env *phoneTestEnv) {
 	t.Helper()
 	relay, err := phone.NewRelay(phone.RelayConfig{
 		ListenPort:   0,
-		PublicIP:     "203.0.113.10",
+		PublicIP:     "127.0.0.1",
 		MinRelayPort: 12500,
 		MaxRelayPort: 12999,
 	})
@@ -806,32 +806,48 @@ func TestPhoneCallIdempotentRandomIDAndTooManySessions(t *testing.T) {
 func TestPhoneP2PGateAndTurnConnections(t *testing.T) {
 	env := newPhoneTestEnv(t)
 	ctx := context.Background()
-	if env.d.phoneCallPrivacyP2P(ctx, env.st, env.caller.ID, env.callee.ID) {
-		t.Fatal("non-contacts must not get P2P")
+	// default allow_all applies to everyone even without contacts
+	if !env.d.phoneCallPrivacyP2P(ctx, env.st, env.caller.ID, env.callee.ID) {
+		t.Fatal("default phone_p2p allow_all must allow P2P")
 	}
-	if err := env.st.UpsertContact(ctx, env.caller.ID, env.callee.ID, "C", "", int(time.Now().Unix())); err != nil {
-		t.Fatal(err)
+	setP2P := func(userID int64, rules []database.PrivacyRule) {
+		t.Helper()
+		if err := env.st.SetPrivacyRules(ctx, userID, database.PrivacyKeyPhoneP2P, rules); err != nil {
+			t.Fatal(err)
+		}
+		env.d.invalidatePrivacy(userID)
 	}
+	setP2P(env.callee.ID, []database.PrivacyRule{{Kind: database.PrivacyDisallowAll}})
 	if env.d.phoneCallPrivacyP2P(ctx, env.st, env.caller.ID, env.callee.ID) {
-		t.Fatal("one-sided contact must not get P2P")
+		t.Fatal("callee disallow_all must deny P2P")
+	}
+	// disallow_all with caller in allow_users exception
+	setP2P(env.callee.ID, []database.PrivacyRule{
+		{Kind: database.PrivacyAllowUsers, UserIDs: []int64{env.caller.ID}},
+		{Kind: database.PrivacyDisallowAll},
+	})
+	if !env.d.phoneCallPrivacyP2P(ctx, env.st, env.caller.ID, env.callee.ID) {
+		t.Fatal("allow_users exception must allow P2P")
+	}
+	// allow_contacts only applies to callee's contacts
+	setP2P(env.callee.ID, []database.PrivacyRule{{Kind: database.PrivacyAllowContacts}})
+	if env.d.phoneCallPrivacyP2P(ctx, env.st, env.caller.ID, env.callee.ID) {
+		t.Fatal("allow_contacts must deny non-contact")
 	}
 	if err := env.st.UpsertContact(ctx, env.callee.ID, env.caller.ID, "C", "", int(time.Now().Unix())); err != nil {
 		t.Fatal(err)
 	}
+	env.d.invalidateContacts(env.callee.ID, env.caller.ID)
 	if !env.d.phoneCallPrivacyP2P(ctx, env.st, env.caller.ID, env.callee.ID) {
-		t.Fatal("mutual contacts should get P2P by default")
+		t.Fatal("allow_contacts must allow callee contact")
 	}
-	if err := env.st.SetPrivacyRules(ctx, env.callee.ID, database.PrivacyKeyPhoneP2P, []database.PrivacyRule{{Kind: database.PrivacyDisallowAll}}); err != nil {
-		t.Fatal(err)
-	}
-	env.d.invalidatePrivacy(env.callee.ID)
+	// both sides must allow
+	setP2P(env.caller.ID, []database.PrivacyRule{{Kind: database.PrivacyDisallowAll}})
 	if env.d.phoneCallPrivacyP2P(ctx, env.st, env.caller.ID, env.callee.ID) {
-		t.Fatal("callee phone_p2p disallow must deny P2P")
+		t.Fatal("caller disallow_all must deny P2P")
 	}
-	if err := env.st.SetPrivacyRules(ctx, env.callee.ID, database.PrivacyKeyPhoneP2P, []database.PrivacyRule{{Kind: database.PrivacyAllowAll}}); err != nil {
-		t.Fatal(err)
-	}
-	env.d.invalidatePrivacy(env.callee.ID)
+	setP2P(env.caller.ID, []database.PrivacyRule{{Kind: database.PrivacyAllowAll}})
+	setP2P(env.callee.ID, []database.PrivacyRule{{Kind: database.PrivacyAllowAll}})
 	env.d.SetCallForceRelay(true)
 	if env.d.phoneCallPrivacyP2P(ctx, env.st, env.caller.ID, env.callee.ID) {
 		t.Fatal("force relay must deny P2P")
@@ -1596,8 +1612,9 @@ func TestPhoneUserFullCallFlags(t *testing.T) {
 	env.d.invalidatePrivacy(env.callee.ID)
 
 	full = getFull()
-	if full.PhoneCallsAvailable || full.VideoCallsAvailable || !full.PhoneCallsPrivate {
-		t.Fatalf("restricted call flags = available:%v video:%v private:%v, want false/false/true",
+	// 能力位恒真，隐私拦截由 phone_calls_private 表达
+	if !full.PhoneCallsAvailable || !full.VideoCallsAvailable || !full.PhoneCallsPrivate {
+		t.Fatalf("restricted call flags = available:%v video:%v private:%v, want true/true/true",
 			full.PhoneCallsAvailable, full.VideoCallsAvailable, full.PhoneCallsPrivate)
 	}
 }

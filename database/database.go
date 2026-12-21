@@ -378,6 +378,12 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	if err := s.ensureUpdatesSchema(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureDialogMetaSchema(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureDialogFiltersSchema(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureDeveloperAppsSchema(ctx); err != nil {
 		return err
 	}

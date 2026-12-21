@@ -91,6 +91,7 @@ var anonAppConfigData = map[string]interface{}{
 		"😎",
 		"👎",
 	},
+	"autoarchive_setting_available":           true,
 	"giveaway_add_peers_max":                  float64(10),
 	"giveaway_boosts_per_premium":             float64(4),
 	"giveaway_countries_max":                  float64(10),

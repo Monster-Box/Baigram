@@ -141,8 +141,9 @@ func (s *Store) CreatePhotoFromUpload(ctx context.Context, photoID, ownerID, cli
 }
 
 func (s *Store) ClaimSuggestedPhoto(ctx context.Context, userID, photoID, accessHash int64, action int) (bool, error) {
+	// claimed photo keep file_id positive
 	res, err := s.DB.ExecContext(ctx,
-		`UPDATE photos p SET p.owner_id=?
+		`UPDATE photos p SET p.owner_id=?, p.file_id=p.id
 		 WHERE p.id=? AND p.access_hash=? AND p.owner_id<>? AND p.deleted_at IS NULL
 		   AND NOT EXISTS (SELECT 1 FROM users u WHERE u.profile_photo_id=p.id)
 		   AND EXISTS (SELECT 1 FROM messages m
