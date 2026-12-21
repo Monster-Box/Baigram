@@ -11,6 +11,7 @@ func (s *Store) ensureUpdatesSchema(ctx context.Context) error {
 			kind TINYINT NOT NULL,
 			message_id BIGINT NOT NULL DEFAULT 0,
 			peer_id BIGINT NOT NULL DEFAULT 0,
+			payload MEDIUMBLOB NULL,
 			PRIMARY KEY (user_id, pts),
 			KEY idx_updates_date (user_id, date)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -33,6 +34,9 @@ func (s *Store) ensureUpdatesSchema(ctx context.Context) error {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
+	}
+	if err := s.addColumn(ctx, `ALTER TABLE user_updates ADD COLUMN payload MEDIUMBLOB NULL`); err != nil {
+		return err
 	}
 	//seq must be0
 	//这里将整个表的seq改为0

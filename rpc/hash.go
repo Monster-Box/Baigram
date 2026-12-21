@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"hash/fnv"
 
+	"github.com/gotd/td/tg"
+
 	"github.com/Monster-Box/Baigram/database"
 )
 
@@ -21,7 +23,7 @@ func historyHash(msgs []database.Message) int64 {
 	return int64(h.Sum64())
 }
 
-func dialogHash(entries []dialogHashEntry) int64 {
+func dialogHash(entries []dialogHashEntry, archive *tg.DialogFolder) int64 {
 	h := fnv.New64a()
 	var b [8]byte
 	for _, e := range entries {
@@ -40,6 +42,31 @@ func dialogHash(entries []dialogHashEntry) int64 {
 		} else {
 			h.Write([]byte{0})
 		}
+		binary.LittleEndian.PutUint32(b[:4], uint32(e.folderID))
+		h.Write(b[:4])
+	}
+	// include archive folder row in hash
+	if archive != nil {
+		h.Write([]byte{1})
+		if pu, ok := archive.Peer.(*tg.PeerUser); ok {
+			binary.LittleEndian.PutUint64(b[:], uint64(pu.UserID))
+			h.Write(b[:])
+		} else {
+			h.Write(make([]byte, 8))
+		}
+		binary.LittleEndian.PutUint64(b[:], uint64(archive.TopMessage))
+		h.Write(b[:])
+		if archive.Pinned {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+		binary.LittleEndian.PutUint32(b[:4], uint32(archive.UnreadUnmutedPeersCount))
+		h.Write(b[:4])
+		binary.LittleEndian.PutUint32(b[:4], uint32(archive.UnreadUnmutedMessagesCount))
+		h.Write(b[:4])
+	} else {
+		h.Write([]byte{0})
 	}
 	return int64(h.Sum64())
 }
@@ -51,6 +78,7 @@ type dialogHashEntry struct {
 	readInbox  int64
 	readOutbox int64
 	pinned     bool
+	folderID   int
 }
 
 func contactsHash(entries []database.ContactEntry) int64 {

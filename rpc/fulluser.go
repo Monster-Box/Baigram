@@ -91,22 +91,17 @@ func registerFullUserHandler(d *Dispatcher) {
 				full.SetTranslationsDisabled(true)
 			}
 		}
-		//在这里必须按照隐私来声明对方支持打电话 不然安卓会丢弃来电通知
-		//而且还不显示电话按钮。。。
+		// 语音/视频能力 + 是否被隐私拦：phone_calls_available 表示对方支持通话，
+		// phone_calls_private 表示对方隐私设置禁止你打（跟 P2P 无关，P2P 在 confirmCall 时另算）
 		if !self {
 			callsAllowed, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, database.PrivacyKeyPhoneCall)
 			if err != nil {
 				return nil, err
 			}
-			p2pAllowed, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, database.PrivacyKeyPhoneP2P)
-			if err != nil {
-				return nil, err
-			}
-			if callsAllowed {
-				full.SetPhoneCallsAvailable(true)// 语音
-				full.SetVideoCallsAvailable(true)// 视频
-			}
-			if !p2pAllowed {
+			// 对方支持通话（能力位，恒真）；是否被隐私拦截由 phone_calls_private 表达
+			full.SetPhoneCallsAvailable(true)  // 语音
+			full.SetVideoCallsAvailable(true)  // 视频
+			if !callsAllowed {
 				full.SetPhoneCallsPrivate(true)
 			}
 		}

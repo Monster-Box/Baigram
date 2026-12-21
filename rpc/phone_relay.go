@@ -11,14 +11,7 @@ func (d *Dispatcher) phoneCallPrivacyP2P(ctx context.Context, st *database.Store
 	if d.callForceRelay || st == nil || callerID == 0 || calleeID == 0 || callerID == calleeID {
 		return false
 	}
-	callerHasCallee, err := st.IsContact(ctx, callerID, calleeID)
-	if err != nil || !callerHasCallee {
-		return false
-	}
-	calleeHasCaller, err := st.IsContact(ctx, calleeID, callerID)
-	if err != nil || !calleeHasCaller {
-		return false
-	}
+	// Follow both parties privacy rules for phone_p2p (including exceptions)
 	calleeAllows, err := d.canViewPrivacy(ctx, st, calleeID, callerID, database.PrivacyKeyPhoneP2P)
 	if err != nil || !calleeAllows {
 		return false

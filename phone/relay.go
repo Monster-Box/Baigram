@@ -118,8 +118,9 @@ func NewRelay(cfg RelayConfig) (*Relay, error) {
 		Realm:         cfg.AuthRealm,
 		LoggerFactory: logFactory,
 		AuthHandler:   turn.LongTermTURNRESTAuthHandler(cfg.Secret, logFactory.NewLogger("relay-auth")),
-		QuotaHandler: func(username, _ string, _ net.Addr) bool {
-			return limit.canAllocate(username)
+		// pion passes the user part after the REST timestamp prefix as userID
+		QuotaHandler: func(userID, _ string, _ net.Addr) bool {
+			return limit.canAllocate(userID)
 		},
 		EventHandler: turn.EventHandler{
 			OnAllocationCreated: func(_, _ net.Addr, _, userID, _ string, _ net.Addr, _ int) {

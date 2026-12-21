@@ -20,6 +20,7 @@ type UpdateRow struct {
 	Kind      int
 	MessageID int64
 	PeerID    int64
+	Payload   []byte
 }
 
 func nextPtsTx(ctx context.Context, tx *sql.Tx, userID int64, date int) (int, error) {
@@ -40,15 +41,20 @@ func nextPtsTx(ctx context.Context, tx *sql.Tx, userID int64, date int) (int, er
 }
 
 func appendUpdateTx(ctx context.Context, tx *sql.Tx, userID int64, pts int, date, kind int, messageID, peerID int64) error {
+	return appendUpdateTxPayload(ctx, tx, userID, pts, date, kind, messageID, peerID, nil)
+}
+
+//insert update row with payload
+func appendUpdateTxPayload(ctx context.Context, tx *sql.Tx, userID int64, pts int, date, kind int, messageID, peerID int64, payload []byte) error {
 	_, err := tx.ExecContext(ctx,
-		`INSERT IGNORE INTO user_updates (user_id, pts, date, kind, message_id, peer_id) VALUES (?,?,?,?,?,?)`,
-		userID, pts, date, kind, messageID, peerID)
+		`INSERT IGNORE INTO user_updates (user_id, pts, date, kind, message_id, peer_id, payload) VALUES (?,?,?,?,?,?,?)`,
+		userID, pts, date, kind, messageID, peerID, payload)
 	return err
 }
 
 func (s *Store) UpdatesSince(ctx context.Context, userID, pts int64, limit int) ([]UpdateRow, error) {
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT user_id, pts, date, kind, message_id, peer_id FROM user_updates
+		`SELECT user_id, pts, date, kind, message_id, peer_id, payload FROM user_updates
 		 WHERE user_id=? AND pts>? ORDER BY pts LIMIT ?`, userID, pts, limit)
 	if err != nil {
 		return nil, err
@@ -57,7 +63,7 @@ func (s *Store) UpdatesSince(ctx context.Context, userID, pts int64, limit int) 
 	var out []UpdateRow
 	for rows.Next() {
 		var u UpdateRow
-		if err := rows.Scan(&u.UserID, &u.Pts, &u.Date, &u.Kind, &u.MessageID, &u.PeerID); err != nil {
+		if err := rows.Scan(&u.UserID, &u.Pts, &u.Date, &u.Kind, &u.MessageID, &u.PeerID, &u.Payload); err != nil {
 			return nil, err
 		}
 		out = append(out, u)

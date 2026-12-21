@@ -2,8 +2,10 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
 
@@ -15,10 +17,22 @@ import (
 func registerEmptyDialogsHandlers(d *Dispatcher) {
 	//fix: desktop asks for folders right after login, no handler = 500 retry loop
 	if err := d.table.Add(layerx.SymMessagesGetDialogFilters, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		if _, err := requireUser(ctx); err != nil {
+		viewerID, err := requireUser(ctx)
+		if err != nil {
 			return nil, err
 		}
-		return &tg.MessagesDialogFilters{Filters: []tg.DialogFilterClass{}}, nil
+		if d.store == nil {
+			return &tg.MessagesDialogFilters{Filters: []tg.DialogFilterClass{&tg.DialogFilterDefault{}}}, nil
+		}
+		filters, err := d.listDialogFilters(ctx, viewerID, d.store)
+		if err != nil {
+			return nil, err
+		}
+		tags, err := d.store.GetDialogFilterTagsEnabled(ctx, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		return &tg.MessagesDialogFilters{TagsEnabled: tags, Filters: filters}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getDialogFilters", "err", err)
 	}
@@ -91,7 +105,9 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 	for i := range rows {
 		r := &rows[i]
 		lastPts = int(r.Pts)
-		seen[r.PeerID] = true
+		if r.Kind >= database.UpdateKindNewMessage && r.Kind <= database.UpdateKindDialogPin && r.PeerID > 0 {
+			seen[r.PeerID] = true
+		}
 		switch r.Kind {
 		case database.UpdateKindNewMessage:
 			msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
@@ -135,6 +151,80 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), StillUnreadCount: 0, Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindReadOutbox:
 			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), Pts: int(r.Pts), PtsCount: 1})
+		case database.UpdateKindDialogPin:
+			folderID := int(r.MessageID >> 1)
+			pinUpd := &tg.UpdateDialogPinned{Peer: &tg.DialogPeer{Peer: &tg.PeerUser{UserID: r.PeerID}}}
+			pinUpd.SetPinned(r.MessageID&1 == 1)
+			if folderID != 0 {
+				pinUpd.SetFolderID(folderID)
+			}
+			otherUpdates = append(otherUpdates, pinUpd)
+		case database.UpdateKindFolderPeer:
+			if len(r.Payload) == 0 {
+				continue
+			}
+			var peers []database.DialogPeerUpdate
+			if err := json.Unmarshal(r.Payload, &peers); err != nil || len(peers) == 0 {
+				continue
+			}
+			if len(peers) > 0 {
+				folderPeers := make([]tg.FolderPeer, 0, len(peers))
+				for _, p := range peers {
+					folderPeers = append(folderPeers, tg.FolderPeer{Peer: &tg.PeerUser{UserID: p.PeerID}, FolderID: p.FolderID})
+				}
+				otherUpdates = append(otherUpdates, &tg.UpdateFolderPeers{
+					FolderPeers: folderPeers,
+					Pts:         int(r.Pts),
+					PtsCount:    1,
+				})
+			}
+		case database.UpdateKindPinnedDialogs:
+			if len(r.Payload) == 0 {
+				continue
+			}
+			var peers []int64
+			if err := json.Unmarshal(r.Payload, &peers); err != nil {
+				continue
+			}
+			order := make([]tg.DialogPeerClass, 0, len(peers))
+			for _, id := range peers {
+				order = append(order, &tg.DialogPeer{Peer: &tg.PeerUser{UserID: id}})
+			}
+			upd := &tg.UpdatePinnedDialogs{Order: order}
+			if r.MessageID != 0 {
+				upd.SetFolderID(int(r.MessageID))
+			}
+			otherUpdates = append(otherUpdates, upd)
+		case database.UpdateKindArchivePin:
+			// folder and pin bits skip legacy rows
+			if r.PeerID != 0 || r.MessageID>>1 == 0 {
+				continue
+			}
+			pinUpd := &tg.UpdateDialogPinned{Peer: &tg.DialogPeerFolder{FolderID: int(r.MessageID >> 1)}}
+			pinUpd.SetPinned(r.MessageID&1 != 0)
+			otherUpdates = append(otherUpdates, pinUpd)
+		case database.UpdateKindDialogFilter:
+			upd := &tg.UpdateDialogFilter{ID: int(r.MessageID)}
+			if len(r.Payload) > 0 {
+				var f tg.DialogFilter
+				if err := f.Decode(&bin.Buffer{Buf: r.Payload}); err != nil {
+					// bad payload skip
+					continue
+				}
+				upd.SetFilter(&f)
+			}
+			otherUpdates = append(otherUpdates, upd)
+		case database.UpdateKindDialogFilterOrder:
+			if len(r.Payload) == 0 {
+				continue
+			}
+			var order []int
+			if err := json.Unmarshal(r.Payload, &order); err != nil {
+				continue
+			}
+			otherUpdates = append(otherUpdates, &tg.UpdateDialogFilterOrder{Order: order})
+		case database.UpdateKindDialogFiltersReload:
+			otherUpdates = append(otherUpdates, &tg.UpdateDialogFilters{})
 		}
 	}
 	seenIDs := make([]int64, 0, len(seen))

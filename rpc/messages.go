@@ -120,16 +120,70 @@ func registerMessageHandlers(d *Dispatcher) {
 		if limit <= 0 || limit > maxPageSize {
 			limit = defaultPageSize
 		}
-		tops, err := st.GetDialogsPage(ctx, viewerID, int64(req.OffsetID), int64(req.OffsetDate), limit)
+		folderID := req.FolderID
+		if folderID != database.FolderMain && folderID != database.FolderArchive {
+			exists, ferr := st.DialogFilterExists(ctx, viewerID, folderID)
+			if ferr != nil {
+				return nil, ferr
+			}
+			if !exists {
+				return nil, authErr(400, "FOLDER_ID_INVALID")
+			}
+			filter, ok, err := d.loadCustomFilter(ctx, st, viewerID, folderID)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, authErr(400, "FOLDER_ID_INVALID")
+			}
+			dialogs, messages, users, hashes, total, err := d.customFolderDialogs(ctx, st, viewerID, filter,
+				req.ExcludePinned, req.OffsetID, req.OffsetDate, limit)
+			if err != nil {
+				return nil, err
+			}
+			if req.Hash != 0 && dialogHash(hashes, nil) == req.Hash {
+				return &tg.MessagesDialogsNotModified{Count: total}, nil
+			}
+			return &tg.MessagesDialogs{
+				Dialogs:  dialogs,
+				Messages: messages,
+				Chats:    []tg.ChatClass{},
+				Users:    users,
+			}, nil
+		}
+		var archiveDlg *tg.DialogFolder
+		firstPage := req.OffsetID == 0 && req.OffsetDate == 0
+		var pinnedIDs []int64
+		if !req.ExcludePinned && firstPage {
+			pinnedIDs, err = st.PinnedDialogIDs(ctx, viewerID, folderID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		pageLimit := limit - len(pinnedIDs)
+		if pageLimit < 0 {
+			pageLimit = 0
+		}
+		var tops []database.Message
+		if pageLimit > 0 {
+			tops, err = st.GetDialogsPageFiltered(ctx, viewerID, database.DialogListFilter{
+				FolderID:      folderID,
+				ExcludePinned: true,
+				OffsetID:      int64(req.OffsetID),
+				OffsetDate:    int64(req.OffsetDate),
+				Limit:         pageLimit,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		total, err := st.CountDialogsFiltered(ctx, viewerID, folderID, req.ExcludePinned)
 		if err != nil {
 			return nil, err
 		}
-		total, err := st.CountDialogs(ctx, viewerID)
-		if err != nil {
-			return nil, err
-		}
-		warmIDs := make([]int64, 0, len(tops)+1)
+		warmIDs := make([]int64, 0, len(pinnedIDs)+len(tops)+1)
 		warmIDs = append(warmIDs, viewerID)
+		warmIDs = append(warmIDs, pinnedIDs...)
 		for i := range tops {
 			msg := &tops[i]
 			peerID := msg.FromID
@@ -140,21 +194,83 @@ func registerMessageHandlers(d *Dispatcher) {
 		}
 		d.privacyWarm(ctx, st, warmIDs...)
 		aliases := d.contactAliasMapFor(ctx, st, viewerID, warmIDs...)
-		dialogs := make([]tg.DialogClass, 0, len(tops))
-		messages := make([]tg.MessageClass, 0, len(tops))
-		users := make([]tg.UserClass, 0, len(tops)+1)
-		seen := make(map[int64]bool, len(tops)+1)
-		hashEntries := make([]dialogHashEntry, 0, len(tops))
-		if me, err := st.GetUserByID(ctx, viewerID); err == nil {
-			users = append(users, d.userTLFor(ctx, st, me, viewerID))
-			seen[viewerID] = true
+		dialogs := make([]tg.DialogClass, 0, len(pinnedIDs)+len(tops))
+		messages := make([]tg.MessageClass, 0, len(pinnedIDs)+len(tops))
+		users := make([]tg.UserClass, 0, len(pinnedIDs)+len(tops)+1)
+		seen := make(map[int64]bool, len(pinnedIDs)+len(tops)+1)
+		hashEntries := make([]dialogHashEntry, 0, len(pinnedIDs)+len(tops))
+		if len(pinnedIDs) > 0 {
+			pdialogs, pmessages, pusers, err := d.dialogEntriesForPeers(ctx, st, viewerID, pinnedIDs, true)
+			if err != nil {
+				return nil, err
+			}
+			for _, u := range pusers {
+				if id, ok := tlUserID(u); ok {
+					if seen[id] {
+						continue
+					}
+					seen[id] = true
+				}
+				users = append(users, u)
+			}
+			dialogs = append(dialogs, pdialogs...)
+			messages = append(messages, pmessages...)
+			for _, dlg := range pdialogs {
+				dd, ok := dlg.(*tg.Dialog)
+				if !ok {
+					continue
+				}
+				pu, ok := dd.Peer.(*tg.PeerUser)
+				if !ok {
+					continue
+				}
+				hashEntries = append(hashEntries, dialogHashEntry{
+					peerID: pu.UserID, topID: int64(dd.TopMessage), unread: dd.UnreadCount,
+					readInbox: int64(dd.ReadInboxMaxID), readOutbox: int64(dd.ReadOutboxMaxID),
+					pinned: true, folderID: folderID,
+				})
+			}
 		}
+		if folderID == database.FolderMain && firstPage && !req.ExcludePinned {
+			// include archive folder row
+			folderDialog, fmessages, fusers, err := d.archiveFolderDialog(ctx, st, viewerID)
+			if err != nil {
+				return nil, err
+			}
+			if folderDialog != nil {
+				archiveDlg = folderDialog
+				dialogs = append([]tg.DialogClass{folderDialog}, dialogs...)
+				messages = append(fmessages, messages...)
+				users = dedupeUsers(append(fusers, users...))
+				for _, u := range fusers {
+					if id, ok := tlUserID(u); ok {
+						seen[id] = true
+					}
+				}
+			}
+		}
+		if !seen[viewerID] {
+			if me, err := st.GetUserByID(ctx, viewerID); err == nil {
+				users = append(users, d.userTLFor(ctx, st, me, viewerID))
+				seen[viewerID] = true
+			}
+		}
+		pagePeerIDs := make([]int64, 0, len(tops))
 		for i := range tops {
 			msg := &tops[i]
 			peerID := msg.FromID
 			if viewerID == msg.FromID {
 				peerID = msg.ToID
 			}
+			pagePeerIDs = append(pagePeerIDs, peerID)
+		}
+		metas, err := st.DialogMetas(ctx, viewerID, pagePeerIDs)
+		if err != nil {
+			return nil, err
+		}
+		for i := range tops {
+			msg := &tops[i]
+			peerID := pagePeerIDs[i]
 			inbox, outbox, err := st.ReadState(ctx, viewerID, peerID)
 			if err != nil {
 				return nil, err
@@ -163,19 +279,26 @@ func registerMessageHandlers(d *Dispatcher) {
 			if err != nil {
 				return nil, err
 			}
-			pinned := d.isPinned(ctx, st, viewerID, peerID, msg.ID)
-			dialogs = append(dialogs, &tg.Dialog{
+			meta := metas[peerID]
+			dlg := &tg.Dialog{
 				Peer:            &tg.PeerUser{UserID: peerID},
 				TopMessage:      int(msg.ID),
 				ReadInboxMaxID:  int(inbox),
 				ReadOutboxMaxID: int(outbox),
 				UnreadCount:     unread,
 				NotifySettings:  tg.PeerNotifySettings{},
-			})
+			}
+			if meta.Pinned {
+				dlg.SetPinned(true)
+			}
+			if meta.FolderID != 0 {
+				dlg.SetFolderID(meta.FolderID)
+			}
+			dialogs = append(dialogs, dlg)
 			messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
 			hashEntries = append(hashEntries, dialogHashEntry{
 				peerID: peerID, topID: msg.ID, unread: unread,
-				readInbox: inbox, readOutbox: outbox, pinned: pinned,
+				readInbox: inbox, readOutbox: outbox, pinned: meta.Pinned, folderID: meta.FolderID,
 			})
 			if !seen[peerID] {
 				seen[peerID] = true
@@ -184,7 +307,7 @@ func registerMessageHandlers(d *Dispatcher) {
 				}
 			}
 		}
-		if req.Hash != 0 && dialogHash(hashEntries) == req.Hash {
+		if req.Hash != 0 && dialogHash(hashEntries, archiveDlg) == req.Hash {
 			return &tg.MessagesDialogsNotModified{Count: total}, nil
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(tops)...)
@@ -194,7 +317,7 @@ func registerMessageHandlers(d *Dispatcher) {
 			Dialogs:  dialogs,
 			Messages: messages,
 			Chats:    []tg.ChatClass{},
-			Users:    users,
+			Users:    dedupeUsers(users),
 		}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getDialogs", "err", err)
@@ -249,14 +372,25 @@ func registerMessageHandlers(d *Dispatcher) {
 			if err != nil {
 				return nil, err
 			}
-			dialogs = append(dialogs, &tg.Dialog{
+			meta, err := st.GetDialogMeta(ctx, viewerID, peer.ID)
+			if err != nil {
+				return nil, err
+			}
+			dlg := &tg.Dialog{
 				Peer:            &tg.PeerUser{UserID: peer.ID},
 				TopMessage:      int(msg.ID),
 				ReadInboxMaxID:  int(inbox),
 				ReadOutboxMaxID: int(outbox),
 				UnreadCount:     unread,
 				NotifySettings:  tg.PeerNotifySettings{},
-			})
+			}
+			if meta.Pinned {
+				dlg.SetPinned(true)
+			}
+			if meta.FolderID != 0 {
+				dlg.SetFolderID(meta.FolderID)
+			}
+			dialogs = append(dialogs, dlg)
 			messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
 			topMessages = append(topMessages, *msg)
 			if !msg.Reply.Empty() {

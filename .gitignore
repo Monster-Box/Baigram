@@ -43,3 +43,6 @@ baigram.out.log
 #临时日志输出目录与临时构建产物存放地
 /runtime/
 data/timezones.json
+
+#macos 产物
+baigram
