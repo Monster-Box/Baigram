@@ -168,8 +168,8 @@ func TestDefaultEngineHandshake(t *testing.T) {
 		t.Fatalf("plaintext msgs_ack = %v, %v; want ignore", decision, err)
 	}
 	decision, err = engine.Handshake(HandshakeEvent{Ctor: mt.MsgsAckTypeID, Transport: TransportStream})
-	if err != nil || decision != HandshakeContinue {
-		t.Fatalf("stateless plaintext msgs_ack = %v, %v; want continue", decision, err)
+	if err != nil || decision != HandshakeIgnore {
+		t.Fatalf("stateless plaintext msgs_ack = %v, %v; want ignore", decision, err)
 	}
 	decision, err = engine.Handshake(HandshakeEvent{Ctor: mt.MsgsAckTypeID, Transport: TransportHTTP})
 	if err != nil || decision != HandshakeContinue {

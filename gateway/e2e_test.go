@@ -351,6 +351,13 @@ func TestE2ETCPIntermediate(t *testing.T) {
 	assertPong(t, c)
 }
 
+//plaintext msgs_ack after handshake is ignored
+func TestE2EPlaintextMsgsAckAfterHandshake(t *testing.T) {
+	c, _ := newE2EClient(t, Config{TCPAddr: "127.0.0.1:0"})
+	c.sendPlain(t, encodeTL(t, &mt.MsgsAck{MsgIDs: []int64{1}}))
+	assertPong(t, c)
+}
+
 func TestE2ETCPObfuscated2(t *testing.T) {
 	s, kr := newTestServer(t, Config{TCPAddr: "127.0.0.1:0"})
 
