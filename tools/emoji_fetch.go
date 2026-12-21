@@ -32,8 +32,8 @@ import (
 )
 
 const (
-	appID   = 17349
-	appHash = "344583e45741c457fe1862106095a5eb"
+	appID   = 2040
+	appHash = "b18441a1ff607e10a989891a5462e627" //desktop
 )
 
 type emojiJSONBytes struct {
@@ -175,11 +175,17 @@ func main() {
 	if err := (&session.Loader{Storage: mem}).Save(ctx, data); err != nil {
 		log.Fatalf("save session: %v", err)
 	}
-	socks, err := proxy.SOCKS5("tcp", "127.0.0.1:7890", nil, proxy.Direct)
-	if err != nil {
-		log.Fatalf("proxy: %v", err)
+	var dialer proxy.ContextDialer = proxy.Direct
+	if conn, err := net.DialTimeout("tcp", "127.0.0.1:7890", time.Second); err == nil {
+		_ = conn.Close()
+		socks, err := proxy.SOCKS5("tcp", "127.0.0.1:7890", nil, proxy.Direct)
+		if err != nil {
+			log.Fatalf("proxy: %v", err)
+		}
+		dialer = socks.(proxy.ContextDialer)
+	} else {
+		log.Printf("socks5 127.0.0.1:7890 unavailable, dialing direct")
 	}
-	dialer := socks.(proxy.ContextDialer)
 	sets := []struct {
 		name  string
 		input tg.InputStickerSetClass

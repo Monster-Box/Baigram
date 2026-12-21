@@ -1,11 +1,31 @@
 package database
 
-import "context"
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
 
 type TempBinding struct {
 	TempAuthKeyID string
 	PermAuthKeyID string
 	ExpiresAt     int64
+}
+
+func (s *Store) TempBindingFor(ctx context.Context, tempID string, now int64) (TempBinding, bool, error) {
+	var b TempBinding
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT temp_auth_key_id, perm_auth_key_id, expires_at
+		 FROM temp_key_bindings
+		 WHERE temp_auth_key_id = ? AND (expires_at = 0 OR expires_at > ?)`, tempID, now).
+		Scan(&b.TempAuthKeyID, &b.PermAuthKeyID, &b.ExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TempBinding{}, false, nil
+	}
+	if err != nil {
+		return TempBinding{}, false, err
+	}
+	return b, true, nil
 }
 
 func (s *Store) SaveTempBinding(ctx context.Context, tempID, permID string, expiresAt int64) error {

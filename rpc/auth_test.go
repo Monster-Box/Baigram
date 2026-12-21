@@ -233,3 +233,33 @@ func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 		t.Fatalf("phone variants created %d accounts, want 1", rows)
 	}
 }
+
+func TestNormalizePhone(t *testing.T) {
+	valid := []struct{ in, want string }{
+		{"+86 139 1234 5678", "8613912345678"},
+		{"+8613912345678", "8613912345678"},
+		{"+1 (415) 555-2671", "14155552671"},
+		{"+44 20 7946 0958", "442079460958"},
+	}
+	for _, tc := range valid {// valid phone numbers
+		got, ok := normalizePhone(tc.in)// normalizePhone function is called with the input phone number
+		if !ok || got != tc.want {// if the normalization fails or the result does not match the expected value
+			t.Fatalf("normalizePhone(%q) = %q, %v; want %q, true", tc.in, got, ok, tc.want)
+		}
+	}
+	invalid := []string{
+		"+86 7891",       // too short for CN
+		"867891",         // 86 country code with 4 digits
+		"+86 12345678",   // CN mobile must start with 1 and be 11 digits
+		"+86 1391234567", // 10 digits
+		"+999 12345678",  // unknown country code
+		"abc12345",
+		"12345",
+		"",// 空
+	}
+	for _, in := range invalid {// invalid phone numbers
+		if got, ok := normalizePhone(in); ok {// if the normalization succeeds for an invalid phone number
+			t.Fatalf("normalizePhone(%q) = %q, true; want invalid", in, got)
+		}
+	}
+}

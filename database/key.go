@@ -110,7 +110,7 @@ func (s *Store) LoadTempAuthKeyRecords(ctx context.Context, now int64) ([]AuthKe
 // 删除过期tmpauthkey
 func (s *Store) DeleteExpiredAuthKeys(ctx context.Context, now int64) (int64, error) {
 	res, err := s.DB.ExecContext(ctx,
-		`DELETE FROM auth_keys WHERE key_type IN (2,3) AND expires_at > 0 AND expires_at <= ?`, now)
+		`DELETE FROM auth_keys WHERE key_type IN (1,2,3) AND expires_at > 0 AND expires_at <= ?`, now)
 	if err != nil {
 		return 0, err
 	}

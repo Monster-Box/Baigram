@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+	"github.com/nyaruka/phonenumbers"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Monster-Box/Baigram/database"
@@ -55,7 +57,12 @@ func normalizePhone(raw string) (string, bool) {
 	if len(digits) < 5 || len(digits) > 20 {
 		return "", false
 	}
-	return digits, true
+	//手机号验证
+	num, err := phonenumbers.Parse("+"+digits, "") // 解析手机号
+	if err != nil || !phonenumbers.IsValidNumber(num) {// 解析失败或无效手机号
+		return "", false//返回空字符串和false表示无效手机号
+	}
+	return strconv.FormatInt(int64(num.GetCountryCode()), 10) + strconv.FormatUint(num.GetNationalNumber(), 10), true // 返回国家代码和国家号码的组合字符串，以及true表示有效手机号
 }
 
 func validName(s string) bool {
@@ -283,9 +290,10 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 	perm := sess
 	//fix: login rides the temp key, persist the perm key it was bound to
 	if sess.AuthKey.AuthKeyType != mtp.AuthKeyTypePerm {
-		perm = d.permSessionFor(sess)
+		perm = d.permSessionFor(ctx, sess)
 	}
 	if perm == nil || perm.AuthKey == nil {
+		d.log.Warn("rpc: login missing perm session", "session_key", sess.AuthKey.AuthKeyIDHex(), "key_type", sess.AuthKey.AuthKeyType)
 		return authErr(500, "INTERNAL")
 	}
 	permKeyHex := normalizeKeyHex(perm.AuthKey.AuthKeyIDHex())

@@ -58,7 +58,8 @@ func (m *SessionManager) RegisterAuthKey(authKey *AuthKeyInfo) (*Session, error)
 	persist := m.persist
 	m.mu.Unlock()
 
-	if persist != nil && authKey.AuthKeyType != AuthKeyTypePerm {
+    // persist the auth key info if a persister is set
+	if persist != nil {
 		_ = persist(authKey)
 	}
 	return sess, nil

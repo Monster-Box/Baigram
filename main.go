@@ -377,9 +377,15 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		//temp key 必须有绝对过期时间, 否则会变成永久行
+		//匿名 perm key 也给它一个过期时间, 登录成功后 bindSessionUser 会以
+		//expires_at=0 重新保存使其永久化, 避免握手产生的匿名 key 无限堆积。
 		expiresAt := k.ExpiresAt
-		if k.AuthKeyType != mtp.AuthKeyTypePerm && expiresAt <= 0 {
-			expiresAt = time.Now().Add(24 * time.Hour).Unix()
+		if expiresAt <= 0 {
+			if k.AuthKeyType == mtp.AuthKeyTypePerm {
+				expiresAt = time.Now().Add(48 * time.Hour).Unix()
+			} else {
+				expiresAt = time.Now().Add(24 * time.Hour).Unix()
+			}
 		}
 		if err := store.SaveAuthKey(ctx, k.AuthKeyIDHex(), k.AuthKey, 0,
 			k.AuthKeyType, k.ServerSalt, int(k.ExpiresIn), expiresAt); err != nil {

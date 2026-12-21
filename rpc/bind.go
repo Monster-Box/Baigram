@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"time"
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
@@ -42,12 +43,12 @@ func registerBindTempAuthKeyHandler(d *Dispatcher) {
 		sess.SetIdentityKeyHex(permHex)
 
 		//fix: the temp session inherits the login from its perm key
-		if perm := d.permSessionFor(sess); perm != nil && perm.UserID() != 0 {
+		if perm := d.permSessionFor(ctx, sess); perm != nil && perm.UserID() != 0 {
 			sess.SetUserID(perm.UserID())
 			d.afterTempKeyBound(ctx, sess)
 		}
 
-		d.log.Debug("rpc: bind temp auth key", "tmp", tmpHex, "perm", permHex)
+		d.log.Debug("rpc: bind temp auth key", "tmp", tmpHex, "perm", permHex, "expires_at", req.ExpiresAt)
 		return &tg.BoolTrue{}, nil
 	})
 	if err != nil {
@@ -112,7 +113,8 @@ func (d *Dispatcher) permAuthKeyBytes(ctx context.Context, idBytes []byte) ([]by
 		return nil, false
 	}
 	rec, found, err := d.store.AuthKeyByIDActive(ctx, hex.EncodeToString(idBytes))
-	if err != nil || !found || rec.KeyType != 1 || rec.ExpiresAt != 0 {
+	if err != nil || !found || rec.KeyType != mtp.AuthKeyTypePerm ||
+		(rec.ExpiresAt != 0 && rec.ExpiresAt <= time.Now().Unix()) {
 		return nil, false
 	}
 	return rec.AuthKey, true
@@ -146,11 +148,19 @@ func firstContainerBody(body []byte) []byte {
 }
 
 // permSessionFor resolves the permanent key a temp session was bound to.
-func (d *Dispatcher) permSessionFor(temp *mtp.Session) *mtp.Session {
+// 都是登录态无关的 只要绑定存在 就能找到perm session，即使perm session从未登录过
+func (d *Dispatcher) permSessionFor(ctx context.Context, temp *mtp.Session) *mtp.Session {
 	if d.sessions == nil || temp == nil || temp.AuthKey == nil {
 		return nil
 	}
-	permHex, ok := d.lookupTempBinding(temp.AuthKey.AuthKeyIDHex())
+	tmpHex := temp.AuthKey.AuthKeyIDHex()
+	permHex, ok := d.lookupTempBinding(tmpHex)
+	if !ok && d.store != nil {
+		b, found, err := d.store.TempBindingFor(ctx, tmpHex, time.Now().Unix())
+		if err == nil && found {
+			permHex, ok = b.PermAuthKeyID, true
+		}
+	}
 	if !ok {
 		return nil
 	}
@@ -158,7 +168,23 @@ func (d *Dispatcher) permSessionFor(temp *mtp.Session) *mtp.Session {
 	if err != nil {
 		return nil
 	}
-	perm, err := d.sessions.GetSessionByAuthKeyID(permBytes)
+	if perm, err := d.sessions.GetSessionByAuthKeyID(permBytes); err == nil {
+		return perm
+	}
+	if d.store == nil {
+		return nil
+	}
+	rec, found, err := d.store.AuthKeyByIDActive(ctx, permHex)
+	if err != nil || !found || rec.KeyType != mtp.AuthKeyTypePerm ||
+		(rec.ExpiresAt != 0 && rec.ExpiresAt <= time.Now().Unix()) {
+		return nil
+	}
+    // 注册perm session到内存
+	perm, err := d.sessions.RegisterStored(mtp.StoredAuthKey{
+		AuthKeyIDHex: rec.AuthKeyIDHex, AuthKey: rec.AuthKey, UserID: rec.UserID,
+		KeyType: rec.KeyType, ServerSalt: rec.ServerSalt, ExpiresIn: rec.ExpiresIn,
+		ExpiresAt: 0, CreatedAt: rec.CreatedAt,
+	})
 	if err != nil {
 		return nil
 	}
