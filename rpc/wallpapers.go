@@ -15,6 +15,8 @@ import (
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
 )
 
 const maxMultiWallPapers = 100
@@ -333,6 +335,77 @@ func safeJoinUnder(baseDir, rel string) (string, error) {
 	return full, nil
 }
 
+// loadWallPaperDocJSON validates and loads a document from the catalog
+// directory, caching it in cache by document id.
+func loadWallPaperDocJSON(dir string, d *wallPaperDocJSON, cache map[int64]*wallPaperDoc) (*wallPaperDoc, error) {
+	if d == nil || d.ID == 0 {
+		return nil, fmt.Errorf("document missing id")
+	}
+	if doc := cache[d.ID]; doc != nil {
+		return doc, nil
+	}
+	fileRef, err := base64.StdEncoding.DecodeString(d.FileReference.Base64)
+	if err != nil {
+		return nil, fmt.Errorf("doc %d file_reference: %w", d.ID, err)
+	}
+	docPath, err := safeJoinUnder(dir, d.File)
+	if err != nil {
+		return nil, fmt.Errorf("doc %d path: %w", d.ID, err)
+	}
+	info, err := os.Stat(docPath)
+	if err != nil {
+		return nil, fmt.Errorf("doc %d stat: %w", d.ID, err)
+	}
+	if info.Size() != d.Size {
+		return nil, fmt.Errorf("doc %d size %d != %d", d.ID, info.Size(), d.Size)
+	}
+	doc := &wallPaperDoc{
+		id:         d.ID,
+		accessHash: d.AccessHash,
+		fileRef:    fileRef,
+		date:       d.Date,
+		mimeType:   d.MimeType,
+		size:       d.Size,
+		path:       docPath,
+		attrs:      append([]wallPaperAttrJSON(nil), d.Attributes...),
+		thumbs:     make([]wallPaperThumb, 0, len(d.Thumbs)),
+		thumbFiles: make(map[string]wallPaperThumbFile),
+	}
+	for _, th := range d.Thumbs {
+		item := wallPaperThumb{
+			kind: th.Kind,
+			t:    th.Type,
+			w:    th.W,
+			h:    th.H,
+			size: th.Size,
+		}
+		if th.Bytes != nil && th.Bytes.Base64 != "" {
+			b, err := base64.StdEncoding.DecodeString(th.Bytes.Base64)
+			if err != nil {
+				return nil, fmt.Errorf("doc %d thumb %s bytes: %w", d.ID, th.Type, err)
+			}
+			item.bytes = b
+		}
+		if th.Kind == "PhotoSize" && th.File != "" {
+			thumbPath, err := safeJoinUnder(dir, th.File)
+			if err != nil {
+				return nil, fmt.Errorf("doc %d thumb %s path: %w", d.ID, th.Type, err)
+			}
+			tinfo, err := os.Stat(thumbPath)
+			if err != nil {
+				return nil, fmt.Errorf("doc %d thumb %s stat: %w", d.ID, th.Type, err)
+			}
+			if th.Size > 0 && tinfo.Size() != int64(th.Size) {
+				return nil, fmt.Errorf("doc %d thumb %s size %d != %d", d.ID, th.Type, tinfo.Size(), th.Size)
+			}
+			doc.thumbFiles[th.Type] = wallPaperThumbFile{path: thumbPath, size: tinfo.Size()}
+		}
+		doc.thumbs = append(doc.thumbs, item)
+	}
+	cache[doc.id] = doc
+	return doc, nil
+}
+
 // LoadWallPapers reads the built-in official wallpaper catalog from dir.
 func LoadWallPapers(dir string) error {
 	raw, err := os.ReadFile(filepath.Join(dir, "wallpapers.json"))
@@ -374,67 +447,9 @@ func LoadWallPapers(dir string) error {
 			if w.Document == nil || w.Document.ID == 0 {
 				return fmt.Errorf("wallPaper %d missing document", w.ID)
 			}
-			doc := next.docs[w.Document.ID]
-			if doc == nil {
-				fileRef, err := base64.StdEncoding.DecodeString(w.Document.FileReference.Base64)
-				if err != nil {
-					return fmt.Errorf("wallPaper %d doc %d file_reference: %w", w.ID, w.Document.ID, err)
-				}
-				docPath, err := safeJoinUnder(dir, w.Document.File)
-				if err != nil {
-					return fmt.Errorf("wallPaper %d doc %d path: %w", w.ID, w.Document.ID, err)
-				}
-				info, err := os.Stat(docPath)
-				if err != nil {
-					return fmt.Errorf("wallPaper %d doc %d stat: %w", w.ID, w.Document.ID, err)
-				}
-				if info.Size() != w.Document.Size {
-					return fmt.Errorf("wallPaper %d doc %d size %d != %d", w.ID, w.Document.ID, info.Size(), w.Document.Size)
-				}
-				doc = &wallPaperDoc{
-					id:         w.Document.ID,
-					accessHash: w.Document.AccessHash,
-					fileRef:    fileRef,
-					date:       w.Document.Date,
-					mimeType:   w.Document.MimeType,
-					size:       w.Document.Size,
-					path:       docPath,
-					attrs:      append([]wallPaperAttrJSON(nil), w.Document.Attributes...),
-					thumbs:     make([]wallPaperThumb, 0, len(w.Document.Thumbs)),
-					thumbFiles: make(map[string]wallPaperThumbFile),
-				}
-				for _, th := range w.Document.Thumbs {
-					item := wallPaperThumb{
-						kind: th.Kind,
-						t:    th.Type,
-						w:    th.W,
-						h:    th.H,
-						size: th.Size,
-					}
-					if th.Bytes != nil && th.Bytes.Base64 != "" {
-						b, err := base64.StdEncoding.DecodeString(th.Bytes.Base64)
-						if err != nil {
-							return fmt.Errorf("wallPaper %d doc %d thumb %s bytes: %w", w.ID, w.Document.ID, th.Type, err)
-						}
-						item.bytes = b
-					}
-					if th.Kind == "PhotoSize" && th.File != "" {
-						thumbPath, err := safeJoinUnder(dir, th.File)
-						if err != nil {
-							return fmt.Errorf("wallPaper %d doc %d thumb %s path: %w", w.ID, w.Document.ID, th.Type, err)
-						}
-						tinfo, err := os.Stat(thumbPath)
-						if err != nil {
-							return fmt.Errorf("wallPaper %d doc %d thumb %s stat: %w", w.ID, w.Document.ID, th.Type, err)
-						}
-						if th.Size > 0 && tinfo.Size() != int64(th.Size) {
-							return fmt.Errorf("wallPaper %d doc %d thumb %s size %d != %d", w.ID, w.Document.ID, th.Type, tinfo.Size(), th.Size)
-						}
-						doc.thumbFiles[th.Type] = wallPaperThumbFile{path: thumbPath, size: tinfo.Size()}
-					}
-					doc.thumbs = append(doc.thumbs, item)
-				}
-				next.docs[doc.id] = doc
+			doc, err := loadWallPaperDocJSON(dir, w.Document, next.docs)
+			if err != nil {
+				return fmt.Errorf("wallPaper %d: %w", w.ID, err)
 			}
 			e := &wallPaperEntry{
 				id:         w.ID,
@@ -577,49 +592,68 @@ func (d *Dispatcher) serveWallPaperDocumentFile(loc *tg.InputDocumentFileLocatio
 
 func registerWallPaperHandlers(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymAccountGetWallPapers, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		if _, err := requireUser(ctx); err != nil {
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
 			return nil, err
 		}
 		req, ok := m.Obj().(*tg.AccountGetWallPapersRequest)
 		if !ok {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
-		col := snapshotWallPapers()
-		if req.Hash != 0 && req.Hash == col.hash {
+		items, hash, err := d.accountWallPapers(ctx, st, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		if req.Hash != 0 && req.Hash == hash {
 			return &tg.AccountWallPapersNotModified{}, nil
 		}
-		out := make([]tg.WallPaperClass, 0, len(col.items))
-		for _, e := range col.items {
-			out = append(out, e.toTL())
-		}
 		return &tg.AccountWallPapers{
-			Hash:       col.hash,
-			Wallpapers: out,
+			Hash:       hash,
+			Wallpapers: items,
 		}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getWallPapers", "err", err)
 	}
 
 	if err := d.table.Add(layerx.SymAccountGetWallPaper, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		if _, err := requireUser(ctx); err != nil {
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
 			return nil, err
 		}
 		req, ok := m.Obj().(*tg.AccountGetWallPaperRequest)
-		if !ok {
-			return nil, authErr(400, "BAD_REQUEST")
-		}
-		col := snapshotWallPapers()
-		e := findWallPaper(col, req.Wallpaper)
-		if e == nil {
+		if !ok || req == nil {
 			return nil, authErr(400, tg.ErrWallpaperInvalid)
 		}
-		return e.toTL(), nil
+		wp, ref, ok, err := d.resolveWallPaperInput(ctx, st, viewerID, req.Wallpaper)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, authErr(400, tg.ErrWallpaperInvalid)
+		}
+		if err := d.applySavedWallPaperSettings(ctx, st, viewerID, ref, wp); err != nil {
+			return nil, err
+		}
+		return wp, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getWallPaper", "err", err)
 	}
 
 	if err := d.table.Add(layerx.SymAccountGetMultiWallPapers, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
-		if _, err := requireUser(ctx); err != nil {
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
 			return nil, err
 		}
 		req, ok := m.Obj().(*tg.AccountGetMultiWallPapersRequest)
@@ -629,15 +663,59 @@ func registerWallPaperHandlers(d *Dispatcher) {
 		if len(req.Wallpapers) > maxMultiWallPapers {
 			return nil, authErr(400, tg.ErrWallpaperInvalid)
 		}
-		col := snapshotWallPapers()
+		var saved []database.SavedWallPaper
+		if storeReady(st) {
+			saved, err = st.ListSavedWallPapers(ctx, viewerID)
+			if err != nil {
+				return nil, err
+			}
+		}
 		out := make(wallPaperVector, 0, len(req.Wallpapers))
 		for _, input := range req.Wallpapers {
-			if e := findWallPaper(col, input); e != nil {
-				out = append(out, e.toTL())
+			wp, ref, ok, err := d.resolveWallPaperInput(ctx, st, viewerID, input)
+			if err != nil {
+				return nil, err
 			}
+			if !ok {
+				continue
+			}
+			var matched *database.SavedWallPaper
+			for i := range saved {
+				item := &saved[i]
+				savedRef := wallPaperRef{Kind: item.Kind, ID: item.WallpaperID, AccessHash: item.AccessHash, Slug: item.Slug}
+				if wallPaperRefExact(savedRef, ref) {
+					matched = item
+					break
+				}
+			}
+			if matched == nil {
+				for i := range saved {
+					item := &saved[i]
+					savedRef := wallPaperRef{Kind: item.Kind, ID: item.WallpaperID, AccessHash: item.AccessHash, Slug: item.Slug}
+					if wallPaperRefSlug(savedRef, ref) {
+						matched = item
+						break
+					}
+				}
+			}
+			if matched == nil {
+				for i := range saved {
+					item := &saved[i]
+					savedRef := wallPaperRef{Kind: item.Kind, ID: item.WallpaperID, AccessHash: item.AccessHash, Slug: item.Slug}
+					if wallPaperRefNoFileCross(savedRef, ref) {
+						matched = item
+						break
+					}
+				}
+			}
+			if matched != nil {
+				applyWallPaperSettingsJSON(wp, decodeWallPaperSettings(matched.SettingsJSON))
+			}
+			out = append(out, wp)
 		}
 		return out, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getMultiWallPapers", "err", err)
 	}
+	registerWallPaperUserHandlers(d)
 }

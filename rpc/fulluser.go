@@ -112,6 +112,17 @@ func registerFullUserHandler(d *Dispatcher) {
 			}
 			full.SetBirthday(b)
 		}
+		if emoticon, err := st.ChatTheme(ctx, viewerID, u.ID); err == nil && emoticon != "" {
+			full.SetTheme(&tg.ChatTheme{Emoticon: emoticon})
+		}
+		if wp, ok, overridden, err := d.resolveStoredChatWallPaper(ctx, st, viewerID, u.ID); err == nil {
+			if ok && wp != nil {
+				full.SetWallpaper(wp)
+			}
+			if overridden {
+				full.SetWallpaperOverridden(true)
+			}
+		}
 
 		aliases := d.contactAliasMapFor(ctx, st, viewerID, u.ID)
 		user := d.userTLVisibleFor(ctx, st, contactDisplay(u, aliases), viewerID, showPhoto)

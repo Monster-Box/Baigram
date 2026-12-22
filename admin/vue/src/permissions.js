@@ -18,6 +18,12 @@ export const navigation = [
     permission: 'calls',
   },
   {
+    path: '/wallpapers',
+    title: '默认壁纸',
+    icon: 'Picture',
+    permission: 'wallpapers',
+  },
+  {
     path: '/admins',
     title: '后台账号',
     icon: 'Setting',

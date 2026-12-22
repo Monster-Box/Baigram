@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -12,10 +13,14 @@ func TestOrphanMediaCleanup(t *testing.T) {
 	owner := time.Now().UnixNano() & 0x3fffffffffffffff
 	docOrphan := owner
 	docUsed := owner + 1
+	docCustomWallPaper := owner + 4
+	docCloudTheme := owner + 5
 	photoOrphan := owner + 2
 	photoUsed := owner + 3
 	t.Cleanup(func() {
-		_, _ = st.DB.ExecContext(ctx, `DELETE FROM documents WHERE id IN (?,?)`, docOrphan, docUsed)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM custom_wallpapers WHERE document_id=?`, docCustomWallPaper)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM cloud_themes WHERE document_id=?`, docCloudTheme)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM documents WHERE id IN (?,?,?,?)`, docOrphan, docUsed, docCustomWallPaper, docCloudTheme)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM photos WHERE id IN (?,?)`, photoOrphan, photoUsed)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM messages WHERE from_id=?`, owner)
 	})
@@ -50,6 +55,30 @@ func TestOrphanMediaCleanup(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("send document message: %v", err)
 	}
+	if err := st.CreateDocument(ctx, &Document{
+		ID: docCustomWallPaper, OwnerID: owner, AccessHash: 5, FileReference: []byte("r5"),
+		Date: int(time.Now().Unix()), DCID: 2, MimeType: "image/jpeg", Size: 4,
+	}); err != nil {
+		t.Fatalf("create custom wallpaper document: %v", err)
+	}
+	if err := st.CreateCustomWallPaper(ctx, CustomWallPaper{
+		ID: owner + 100, CreatorUserID: owner, AccessHash: 6, Slug: fmt.Sprintf("orphan-test-%d", owner),
+		DocumentID: docCustomWallPaper, ForChat: true, SettingsJSON: "{}", CreatedAt: int(time.Now().Unix()),
+	}); err != nil {
+		t.Fatalf("create custom wallpaper: %v", err)
+	}
+	if err := st.CreateDocument(ctx, &Document{
+		ID: docCloudTheme, OwnerID: owner, AccessHash: 7, FileReference: []byte("r7"),
+		Date: int(time.Now().Unix()), DCID: 2, MimeType: "application/x-tgtheme-android", Size: 4,
+	}); err != nil {
+		t.Fatalf("create cloud theme document: %v", err)
+	}
+	if err := st.CreateCloudTheme(ctx, CloudTheme{
+		ID: owner + 101, CreatorUserID: owner, AccessHash: 8, Slug: fmt.Sprintf("orphan-theme-%d", owner),
+		Title: "Orphan Theme", DocumentID: docCloudTheme, SettingsJSON: "[]", CreatedAt: int(time.Now().Unix()),
+	}); err != nil {
+		t.Fatalf("create cloud theme: %v", err)
+	}
 	if _, _, err := st.SendMessageEx(ctx, SendMessageRequest{
 		FromID: owner, ToID: owner, Date: int(time.Now().Unix()),
 		MediaKind: MediaKindPhoto, MediaID: photoUsed,
@@ -58,7 +87,7 @@ func TestOrphanMediaCleanup(t *testing.T) {
 	}
 	old := time.Now().Add(-48 * time.Hour)
 	if _, err := st.DB.ExecContext(ctx,
-		`UPDATE documents SET created_at=? WHERE id IN (?,?)`, old, docOrphan, docUsed); err != nil {
+		`UPDATE documents SET created_at=? WHERE id IN (?,?,?,?)`, old, docOrphan, docUsed, docCustomWallPaper, docCloudTheme); err != nil {
 		t.Fatalf("age documents: %v", err)
 	}
 	if _, err := st.DB.ExecContext(ctx,
@@ -75,6 +104,12 @@ func TestOrphanMediaCleanup(t *testing.T) {
 		if doc.ID == docUsed {
 			t.Fatal("referenced document must not be deleted")
 		}
+		if doc.ID == docCustomWallPaper {
+			t.Fatal("custom wallpaper document must not be deleted")
+		}
+		if doc.ID == docCloudTheme {
+			t.Fatal("cloud theme document must not be deleted")
+		}
 		if doc.ID == docOrphan {
 			found = true
 		}
@@ -87,6 +122,12 @@ func TestOrphanMediaCleanup(t *testing.T) {
 	}
 	if _, err := st.GetDocument(ctx, docUsed); err != nil {
 		t.Fatalf("referenced document disappeared: %v", err)
+	}
+	if _, err := st.GetDocument(ctx, docCustomWallPaper); err != nil {
+		t.Fatalf("custom wallpaper document disappeared: %v", err)
+	}
+	if _, err := st.GetDocument(ctx, docCloudTheme); err != nil {
+		t.Fatalf("cloud theme document disappeared: %v", err)
 	}
 
 	photos, err := st.DeleteOrphanPhotos(ctx, time.Now().Add(-24*time.Hour), 100)

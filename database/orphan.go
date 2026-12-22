@@ -33,6 +33,8 @@ func (s *Store) DeleteOrphanDocuments(ctx context.Context, before time.Time, lim
 		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='document' AND m.reply_media_id=d.id)
 		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='document' AND s.media_id=d.id)
 		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='document' AND s.reply_media_id=d.id)
+		   AND NOT EXISTS (SELECT 1 FROM custom_wallpapers cw WHERE cw.document_id=d.id)
+		   AND NOT EXISTS (SELECT 1 FROM cloud_themes ct WHERE ct.document_id=d.id)
 		 ORDER BY d.created_at LIMIT ? FOR UPDATE`, before, limit)
 	if err != nil {
 		return nil, err

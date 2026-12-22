@@ -29,6 +29,7 @@ type documentSpec struct {
 	Thumb        *uploadedRef
 	ForceFile    bool
 	NosoundVideo bool
+	MaxBytes     int64
 }
 
 func (d *Dispatcher) createPhotoFromUpload(ctx context.Context, st *database.Store, userID, fileID int64, parts int) (*database.Photo, error) {
@@ -236,6 +237,9 @@ func (d *Dispatcher) createDocumentFromUpload(ctx context.Context, st *database.
 	}
 	if size > maxFileBytes {
 		return nil, authErr(400, "MEDIA_INVALID")
+	}
+	if spec.MaxBytes > 0 && size > spec.MaxBytes {
+		return nil, authErr(400, "FILE_PARTS_INVALID")
 	}
 	docID, err := randomPhotoID()
 	if err != nil {
@@ -617,7 +621,8 @@ func documentIntentHash(userID, fileID int64, parts int, spec documentSpec) []by
 		Attributes   []database.DocumentAttribute `json:"attributes"`
 		ThumbFileID  int64                        `json:"thumb_file_id"`
 		ThumbParts   int                          `json:"thumb_parts"`
-	}{database.MediaKindDocument, userID, fileID, parts, spec.MimeType, spec.ForceFile, spec.NosoundVideo, spec.Attributes, thumbFileID(spec.Thumb), thumbParts(spec.Thumb)})
+		MaxBytes     int64                        `json:"max_bytes"`
+	}{database.MediaKindDocument, userID, fileID, parts, spec.MimeType, spec.ForceFile, spec.NosoundVideo, spec.Attributes, thumbFileID(spec.Thumb), thumbParts(spec.Thumb), spec.MaxBytes})
 	sum := sha256.Sum256(payload)
 	return sum[:]
 }

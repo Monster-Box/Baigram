@@ -19,6 +19,9 @@ func (d *Dispatcher) editRegularMessage(ctx context.Context, st *database.Store,
 	if err != nil {
 		return nil, err
 	}
+	if existing.ServiceAction != 0 {
+		return nil, authErr(400, "MESSAGE_ID_INVALID")
+	}
 	if existing.FromID != viewerID {
 		return nil, authErr(403, "MESSAGE_AUTHOR_REQUIRED")
 	}

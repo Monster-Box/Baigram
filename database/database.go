@@ -123,6 +123,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			birthday_year SMALLINT UNSIGNED NOT NULL DEFAULT 0,
 			profile_photo_id BIGINT NOT NULL DEFAULT 0,
 			profile_photo_dc INT NOT NULL DEFAULT 0,
+			premium TINYINT NOT NULL DEFAULT 0,
 			profile_photo_thumb MEDIUMBLOB DEFAULT NULL,
 			last_seen_at BIGINT NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -329,13 +330,14 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE users ADD COLUMN birthday_year SMALLINT UNSIGNED NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN profile_photo_id BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN profile_photo_dc INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN premium TINYINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE photos ADD COLUMN sizes JSON DEFAULT NULL`,
 		`ALTER TABLE photos ADD COLUMN thumb MEDIUMBLOB DEFAULT NULL`,
 		`ALTER TABLE photos ADD KEY idx_owner_date (owner_id, deleted_at, date, id)`,
 		`ALTER TABLE users ADD COLUMN profile_photo_thumb MEDIUMBLOB DEFAULT NULL`,
 		`ALTER TABLE users ADD COLUMN access_hash BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD UNIQUE KEY uk_username (username)`,
-		`ALTER TABLE messages ADD COLUMN service_action INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN service_action BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN action_int INT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN action_long BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN reply_to_id BIGINT NOT NULL DEFAULT 0`,
@@ -357,6 +359,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	normalize := []string{
 		`UPDATE photos SET dc_id=2 WHERE dc_id<>2`,
 		`UPDATE users SET profile_photo_dc=2 WHERE profile_photo_id<>0 AND profile_photo_dc<>2`,
+		`ALTER TABLE messages MODIFY COLUMN service_action BIGINT NOT NULL DEFAULT 0`,
 	}
 	for _, stmt := range normalize {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -388,6 +391,12 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureCallsSchema(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureThemesSchema(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureWallPapersSchema(ctx); err != nil {
 		return err
 	}
 	if err := s.SeedDeveloperApps(ctx); err != nil {

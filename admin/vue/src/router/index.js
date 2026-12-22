@@ -6,6 +6,7 @@ import Login from '../views/Login.vue'
 import Home from '../views/Home.vue'
 import Admins from '../views/Admins.vue'
 import Applications from '../views/Applications.vue'
+import DefaultWallpapers from '../views/DefaultWallpapers.vue'
 import Users from '../views/Users.vue'
 import CallRatings from '../views/CallRatings.vue'
 
@@ -40,6 +41,12 @@ const routes = [
     name: 'users',
     component: Users,
     meta: { title: '用户与设备', permission: 'users' },
+  },
+  {
+    path: '/wallpapers',
+    name: 'wallpapers',
+    component: DefaultWallpapers,
+    meta: { title: '默认壁纸', permission: 'wallpapers' },
   },
   {
     path: '/calls',

@@ -362,3 +362,66 @@ func testStoreConfig() database.Config {
 		RedisDB:       testEnvInt("REDIS_DB", 9),
 	}
 }
+
+func TestSetUserPremiumEndpoint(t *testing.T) {
+	st := openAdminTestStore(t)
+	s, ms := newUsersTestServer(t, st, &fakeRevoker{})
+	super := login(t, s, "admin", "secret-pass")
+	ctx := context.Background()
+
+	u, err := st.CreateUser(ctx, randomPhone(t, "+86158"), "Premium", "User")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM admin_audit_logs WHERE target_user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM users WHERE id=?`, u.ID)
+	})
+
+	path := fmt.Sprintf("/admin/api/v1/users/%d/premium", u.ID)
+	rec := postJSON(t, s, path, M{"premium": true}, super)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("grant premium status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	got, err := st.GetUserByID(ctx, u.ID)
+	if err != nil || !got.Premium {
+		t.Fatalf("granted premium=%v err=%v", got.Premium, err)
+	}
+	rec = getJSON(t, s, fmt.Sprintf("/admin/api/v1/users/%d", u.ID), super)
+	var detail struct {
+		User adminUserItem `json:"user"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil || !detail.User.Premium {
+		t.Fatalf("detail premium=%v body=%s", detail.User.Premium, rec.Body.String())
+	}
+	rec = postJSON(t, s, path, M{"premium": false}, super)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("revoke premium status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	got, err = st.GetUserByID(ctx, u.ID)
+	if err != nil || got.Premium {
+		t.Fatalf("revoked premium=%v err=%v", got.Premium, err)
+	}
+
+	if rec = postJSON(t, s, path, M{"premium": "yes"}, super); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad premium body status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if rec = postJSON(t, s, "/admin/api/v1/users/999999999/premium", M{"premium": true}, super); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing user status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	bcryptHash, err := bcrypt.GenerateFromPassword([]byte("read-only-pass"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.CreateAdmin(ctx, &Account{
+		Username: "readonly", PasswordHash: string(bcryptHash), Role: "admin",
+		Permissions: `{"users":{"read":true,"write":false}}`,
+	}); err != nil {
+		t.Fatalf("create read-only admin: %v", err)
+	}
+	readOnly := login(t, s, "readonly", "read-only-pass")
+	if rec = postJSON(t, s, path, M{"premium": true}, readOnly); rec.Code != http.StatusForbidden {
+		t.Fatalf("read-only admin premium status = %d body = %s", rec.Code, rec.Body.String())
+	}
+}

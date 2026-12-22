@@ -68,6 +68,14 @@ export const usersApi = {
   list: (params) => http.get('users', { params }),
   detail: (id) => http.get(`users/${id}`),
   revoke: (id, data) => http.post(`users/${id}/authorizations/revoke`, data),
+  setPremium: (id, premium) => http.post(`users/${id}/premium`, { premium }),
+}
+
+export const wallpapersApi = {
+  list: () => http.get('wallpapers'),
+  create: (formData) => http.post('wallpapers', formData),
+  remove: (id) => http.delete(`wallpapers/${id}`),
+  preview: (id) => http.get(`wallpapers/${id}/file`, { responseType: 'blob' }),
 }
 
 export const callsApi = {

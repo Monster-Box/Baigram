@@ -223,6 +223,9 @@ func userTLVisible(u *database.User, self, showPhoto bool, vc *viewerContacts) *
 		user.SetVerified(true)
 		user.SetSupport(true)
 	}
+	if u.Premium {
+		user.SetPremium(true)
+	}
 	if showPhoto && u.ProfilePhotoID != 0 {
 		dc := u.ProfilePhotoDC
 		if dc == 0 {

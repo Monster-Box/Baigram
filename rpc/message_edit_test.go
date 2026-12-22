@@ -2,6 +2,8 @@ package rpc
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -193,5 +195,39 @@ func TestEditWrongPeerDoesNotMutate(t *testing.T) {
 	}
 	if text != "keep" || flags&database.MediaFlagInvert != 0 {
 		t.Fatalf("wrong-peer edit mutated the row: text=%q flags=%d", text, flags)
+	}
+}
+
+func TestEditServiceMessageRejected(t *testing.T) {
+	st := openTestStore(t)
+	d := newContactsDispatcher(t, st)
+	alice := newTestUser(t, st, "EditSvcA")
+	time.Sleep(time.Millisecond)
+	bob := newTestUser(t, st, "EditSvcB")
+	ctx := context.Background()
+
+	if _, err := st.SendMessage(ctx, alice.ID, bob.ID, "hello", int(time.Now().Unix())); err != nil {
+		t.Fatalf("seed dialog: %v", err)
+	}
+	svc, _, _, err := st.AddServiceMessageEx(ctx, database.ServiceMessageRequest{
+		FromID: alice.ID, ToID: bob.ID, Text: "🐱", Action: 0x123456, Date: int(time.Now().Unix()),
+	})
+	if err != nil {
+		t.Fatalf("add service message: %v", err)
+	}
+	_, err = callRPCAsErr(t, d, testSession(alice.ID), &tg.MessagesEditMessageRequest{
+		Peer: inputPeerOf(bob), ID: int(svc.ID), Message: "hacked",
+	})
+	requireRPCError(t, err, "MESSAGE_ID_INVALID")
+	var text string
+	if err := st.DB.QueryRowContext(ctx, `SELECT text FROM messages WHERE id=?`, svc.ID).Scan(&text); err != nil {
+		t.Fatalf("read service message: %v", err)
+	}
+	if text != "🐱" {
+		t.Fatalf("service message text mutated to %q", text)
+	}
+	// The store-level guard must reject service messages as well.
+	if _, _, _, err := st.EditMessage(ctx, svc.ID, alice.ID, "hacked-db", true, false, nil, int(time.Now().Unix())); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("EditMessage service error = %v, want sql.ErrNoRows", err)
 	}
 }

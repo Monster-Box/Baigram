@@ -20,7 +20,12 @@ type adminUserItem struct {
 	Username  string `json:"username"`
 	FirstName string `json:"first_name"`
 	LastName  string `json:"last_name"`
+	Premium   bool   `json:"premium"`
 	CreatedAt string `json:"created_at"`
+}
+
+type setUserPremiumRequest struct {
+	Premium bool `json:"premium"`
 }
 
 type adminAuthorizationItem struct {
@@ -91,6 +96,7 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		items = append(items, adminUserItem{
 			ID: u.ID, Phone: u.Phone, Username: u.Username,
 			FirstName: u.FirstName, LastName: u.LastName,
+			Premium:   u.Premium,
 			CreatedAt: u.CreatedAt.Format("2006-01-02 15:04:05"),
 		})
 	}
@@ -119,6 +125,8 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 		s.userDetail(w, r, userID)
 	case len(parts) == 3 && parts[1] == "authorizations" && parts[2] == "revoke" && r.Method == http.MethodPost:
 		s.revokeUserAuthorizations(w, r, userID)
+	case len(parts) == 2 && parts[1] == "premium" && r.Method == http.MethodPost:
+		s.setUserPremium(w, r, userID)
 	default:
 		respondErr(w, http.StatusNotFound, "not found")
 	}
@@ -153,11 +161,49 @@ func (s *Server) userDetail(w http.ResponseWriter, r *http.Request, userID int64
 		"user": adminUserItem{
 			ID: u.ID, Phone: u.Phone, Username: u.Username,
 			FirstName: u.FirstName, LastName: u.LastName,
+			Premium:   u.Premium,
 			CreatedAt: u.CreatedAt.Format("2006-01-02 15:04:05"),
 		},
 		"authorizations": items,
 		"has_more":       hasMore,
 	})
+}
+
+func (s *Server) setUserPremium(w http.ResponseWriter, r *http.Request, userID int64) {
+	var req setUserPremiumRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		respondErr(w, http.StatusBadRequest, "请求体非法")
+		return
+	}
+	if _, err := s.data.GetUserByID(r.Context(), userID); err != nil {
+		respondErr(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if err := s.data.SetUserPremium(r.Context(), userID, req.Premium); err != nil {
+		respondErr(w, http.StatusInternalServerError, "更新会员状态失败")
+		return
+	}
+	detail := "premium=false"
+	if req.Premium {
+		detail = "premium=true"
+	}
+	s.recordAdminAction(r, userID, "set_premium", detail)
+	respond(w, M{"premium": req.Premium})
+}
+
+func (s *Server) recordAdminAction(r *http.Request, userID int64, action, detail string) {
+	if s.data == nil {
+		return
+	}
+	acct := currentAccount(r)
+	if acct == nil {
+		return
+	}
+	if err := s.data.RecordAdminAction(r.Context(), acct.ID, acct.Username, action, userID, detail); err != nil {
+		slog.Warn("admin: audit log", "err", err)
+	}
 }
 
 func (s *Server) revokeUserAuthorizations(w http.ResponseWriter, r *http.Request, userID int64) {

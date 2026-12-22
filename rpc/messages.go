@@ -490,7 +490,7 @@ func registerMessageHandlers(d *Dispatcher) {
 	}
 }
 
-func (d *Dispatcher) serviceActionTL(ctx context.Context, st *database.Store, m *database.Message) tg.MessageActionClass {
+func (d *Dispatcher) serviceActionTL(ctx context.Context, st *database.Store, m *database.Message, viewerID int64) tg.MessageActionClass {
 	switch layerx.Sym(m.ServiceAction) {
 	case layerx.SymMessageActionSuggestProfilePhoto:
 		var photo tg.PhotoClass = &tg.PhotoEmpty{}
@@ -508,6 +508,26 @@ func (d *Dispatcher) serviceActionTL(ctx context.Context, st *database.Store, m 
 		return &tg.MessageActionPinMessage{}
 	case layerx.Sym(phoneActionPhoneCall):
 		return decodePhoneCallServiceAction(m.ActionInt, m.ActionLong)
+	case layerx.SymMessageActionSetChatTheme:
+		return &tg.MessageActionSetChatTheme{Theme: &tg.ChatTheme{Emoticon: m.Text}}
+	case layerx.SymMessageActionSetChatWallPaper:
+		action := &tg.MessageActionSetChatWallPaper{}
+		if m.ActionInt&wallPaperActionFlagSame != 0 {
+			action.SetSame(true)
+		}
+		if m.ActionInt&wallPaperActionFlagForBoth != 0 {
+			action.SetForBoth(true)
+		}
+		wp, _ := d.chatWallPaperTLFromJSON(ctx, st, viewerID, m.Text)
+		if wp == nil {
+			var fallbackID int64
+			if rec, ok := parseChatWallPaperRecord(m.Text); ok {
+				fallbackID = rec.ID
+			}
+			wp = &tg.WallPaperNoFile{ID: fallbackID}
+		}
+		action.Wallpaper = wp
+		return action
 	default:
 		return &tg.MessageActionEmpty{}
 	}
@@ -523,7 +543,7 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 			ID:     int(m.ID),
 			PeerID: &tg.PeerUser{UserID: peerID},
 			Date:   m.Date,
-			Action: d.serviceActionTL(ctx, st, m),
+			Action: d.serviceActionTL(ctx, st, m, viewerID),
 		}
 		svc.SetOut(viewerID == m.FromID)
 		svc.SetFromID(&tg.PeerUser{UserID: m.FromID})

@@ -109,6 +109,22 @@ async function openUser(row) {
   }
 }
 
+async function setPremium(value) {
+  if (busy.value || !detail.value) {
+    return
+  }
+  busy.value = true
+  try {
+    await usersApi.setPremium(detail.value.id, value)
+    detail.value = { ...detail.value, premium: value }
+    ElMessage.success(t('已更新'))
+  } catch (error) {
+    ElMessage.error(apiError(error, t('更新失败')))
+  } finally {
+    busy.value = false
+  }
+}
+
 async function revokeOne(row) {
   if (busy.value) {
     return
@@ -251,6 +267,19 @@ onBeforeUnmount(() => {
           <p>
             <b>{{ $t('名字') }}：</b>{{ detail.first_name }}
             {{ detail.last_name }}
+          </p>
+          <p>
+            <b>{{ $t('高级会员') }}：</b>
+            <el-tag :type="detail.premium ? 'success' : 'info'" size="small">
+              {{ detail.premium ? $t('是') : $t('否') }}
+            </el-tag>
+            <el-switch
+              v-if="writable"
+              :model-value="detail.premium"
+              :loading="busy"
+              style="margin-left: 12px"
+              @change="setPremium"
+            />
           </p>
           <p><b>{{ $t('注册时间') }}：</b>{{ detail.created_at }}</p>
         </div>

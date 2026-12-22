@@ -42,6 +42,7 @@ type User struct {
 	ProfilePhotoID    int64
 	ProfilePhotoDC    int
 	ProfilePhotoThumb []byte
+	Premium           bool
 	LastSeenAt        int64
 	CreatedAt         time.Time
 }
@@ -50,9 +51,9 @@ type User struct {
 func (s *Store) GetUserByPhone(ctx context.Context, phone string) (*User, error) {
 	var u User
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at
+		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at, premium
 		 FROM users WHERE phone=?`, phone,
-	).Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt)
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt, &u.Premium)
 	if err != nil {
 		return nil, err
 	}
@@ -71,11 +72,11 @@ func (s *Store) FindUserByPhone(ctx context.Context, phone string) (*User, error
 	}
 	var legacy User
 	err = s.DB.QueryRowContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at
+		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at, premium
 		 FROM users
 		 WHERE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone,' ',''),'-',''),'(',''),')',''),'+','')=?
 		 ORDER BY id DESC LIMIT 1`, digits,
-	).Scan(&legacy.ID, &legacy.Phone, &legacy.Username, &legacy.AccessHash, &legacy.FirstName, &legacy.LastName, &legacy.Bio, &legacy.BirthdayDay, &legacy.BirthdayMonth, &legacy.BirthdayYear, &legacy.ProfilePhotoID, &legacy.ProfilePhotoDC, &legacy.ProfilePhotoThumb, &legacy.LastSeenAt, &legacy.CreatedAt)
+	).Scan(&legacy.ID, &legacy.Phone, &legacy.Username, &legacy.AccessHash, &legacy.FirstName, &legacy.LastName, &legacy.Bio, &legacy.BirthdayDay, &legacy.BirthdayMonth, &legacy.BirthdayYear, &legacy.ProfilePhotoID, &legacy.ProfilePhotoDC, &legacy.ProfilePhotoThumb, &legacy.LastSeenAt, &legacy.CreatedAt, &legacy.Premium)
 	if err != nil {
 		return nil, err
 	}
@@ -91,9 +92,9 @@ func (s *Store) GetUserPhotoID(ctx context.Context, id int64) (int64, error) {
 func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 	var u User
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at
+		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at, premium
 		 FROM users WHERE id=?`, id,
-	).Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt)
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt, &u.Premium)
 	if err != nil {
 		return nil, err
 	}
@@ -103,23 +104,23 @@ func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
 	var u User
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at
+		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at, premium
 		 FROM users WHERE username=?`, username,
-	).Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt)
+	).Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt, &u.Premium)
 	if err != nil {
 		return nil, err
 	}
 	return &u, nil
 }
 
-const userScanColumns = `id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at`
+const userScanColumns = `id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at, premium`
 
 func scanUserRows(rows *sql.Rows) ([]User, error) {
 	defer rows.Close()
 	var out []User
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt, &u.Premium); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -201,7 +202,7 @@ func prefixedUserScanColumns(alias string) string {
 	return alias + `.id, ` + alias + `.phone, COALESCE(` + alias + `.username,''), ` + alias + `.access_hash, ` +
 		alias + `.first_name, ` + alias + `.last_name, ` + alias + `.bio, ` + alias + `.birthday_day, ` +
 		alias + `.birthday_month, ` + alias + `.birthday_year, ` + alias + `.profile_photo_id, ` +
-		alias + `.profile_photo_dc, ` + alias + `.profile_photo_thumb, ` + alias + `.last_seen_at, ` + alias + `.created_at`
+		alias + `.profile_photo_dc, ` + alias + `.profile_photo_thumb, ` + alias + `.last_seen_at, ` + alias + `.created_at, ` + alias + `.premium`
 }
 
 func escapeLike(s string) string {
@@ -231,6 +232,15 @@ func (s *Store) UpdateUserBirthday(ctx context.Context, id int64, day, month, ye
 	if _, err := s.DB.ExecContext(ctx,
 		`UPDATE users SET birthday_day=?, birthday_month=?, birthday_year=? WHERE id=?`,
 		day, month, year, id); err != nil {
+		return err
+	}
+	_, err := s.GetUserByID(ctx, id)
+	return err
+}
+
+// SetUserPremium enables or disables the premium flag of a user.
+func (s *Store) SetUserPremium(ctx context.Context, id int64, premium bool) error {
+	if _, err := s.DB.ExecContext(ctx, `UPDATE users SET premium=? WHERE id=?`, boolInt(premium), id); err != nil {
 		return err
 	}
 	_, err := s.GetUserByID(ctx, id)
@@ -299,10 +309,10 @@ func (s *Store) FindOrCreateUser(ctx context.Context, phone string) (*User, erro
 	return s.CreateUser(ctx, phone, "User", strconv.FormatInt(time.Now().UnixNano()%10000, 10))
 }
 
-const userSelectColumns = `id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at`
+const userSelectColumns = `id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at, premium`
 
 func scanUserRow(rows *sql.Rows, u *User) error {
-	return rows.Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt)
+	return rows.Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName, &u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear, &u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt, &u.Premium)
 }
 
 func digitsOf(p string) string {

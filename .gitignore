@@ -19,6 +19,7 @@ baigram.exe
 
 #wallpaper and theme data
 /data/wallps/
+/data/tms/
 
 # emoji data
 /data/emoji/

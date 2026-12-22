@@ -324,8 +324,12 @@ func main() {
 	if err := rpc.LoadEmojiSets(get("EMOJI_DIR", "data/emoji")); err != nil {
 		slog.Warn("load emoji sets", "err", err)
 	}
-	if err := rpc.LoadWallPapers(get("WALLPAPERS_DIR", "data/wallps")); err != nil {
+	wallpapersDir := get("WALLPAPERS_DIR", "data/wallps")
+	if err := rpc.LoadWallPapers(wallpapersDir); err != nil {
 		slog.Warn("load wallpapers", "err", err)
+	}
+	if err := rpc.LoadThemes(get("THEMES_DIR", "data/tms")); err != nil {
+		slog.Warn("load themes", "err", err)
 	}
 	go watchLangPacks(get("LANGPACK_DIR", "data/langs"))
 	rpc.SetTranslateKey(get("TRANSLATE_API_KEY", ""))
@@ -473,13 +477,15 @@ func main() {
 			slog.Warn("admin server disabled: ADMIN_USERNAME/ADMIN_PASSWORD missing")
 		} else {
 			adminSrv, err := admin.New(admin.Config{
-				Addr:     adminAddr,
-				Username: adminUser,
-				Password: adminPass,
-				WebDir:   get("ADMIN_WEB_DIR", "admin/vue/dist"),
-				DB:       store.DB,
-				Data:     store, //data是store层
-				Revoker:  dispatcher,
+				Addr:             adminAddr,
+				Username:         adminUser,
+				Password:         adminPass,
+				WebDir:           get("ADMIN_WEB_DIR", "admin/vue/dist"),
+				WallpapersDir:    wallpapersDir,
+				ReloadWallPapers: func() error { return rpc.LoadWallPapers(wallpapersDir) },
+				DB:               store.DB,
+				Data:             store, //data是store层
+				Revoker:          dispatcher,
 			})
 			if err != nil {
 				slog.Error("admin server", "err", err)

@@ -476,7 +476,7 @@ func TestPhoneCallHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("service message: %v", err)
 	}
-	action := env.d.serviceActionTL(ctx, env.st, msg)
+	action := env.d.serviceActionTL(ctx, env.st, msg, env.caller.ID)
 	callAction, ok := action.(*tg.MessageActionPhoneCall)
 	if !ok {
 		t.Fatalf("service action=%T", action)
@@ -901,9 +901,9 @@ func TestPhoneExpiryRecordsMissedCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expiry service message: %v", err)
 	}
-	action, ok := env.d.serviceActionTL(context.Background(), env.st, msg).(*tg.MessageActionPhoneCall)
+	action, ok := env.d.serviceActionTL(context.Background(), env.st, msg, env.caller.ID).(*tg.MessageActionPhoneCall)
 	if !ok || action.CallID != waiting.ID {
-		t.Fatalf("expiry action=%T", env.d.serviceActionTL(context.Background(), env.st, msg))
+		t.Fatalf("expiry action=%T", env.d.serviceActionTL(context.Background(), env.st, msg, env.caller.ID))
 	}
 	if _, ok := action.Reason.(*tg.PhoneCallDiscardReasonMissed); !ok {
 		t.Fatalf("expiry action reason=%T", action.Reason)

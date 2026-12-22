@@ -432,6 +432,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 type ServiceMessageRequest struct {
 	FromID     int64
 	ToID       int64
+	Text       string
 	Action     int
 	ActionInt  int32
 	ActionLong int64
@@ -457,7 +458,7 @@ func (s *Store) AddServiceMessageEx(ctx context.Context, req ServiceMessageReque
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (from_id, to_id, text, date, service_action, action_int, action_long, media_kind, media_id, reply_to_id)
 		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		req.FromID, req.ToID, "", req.Date, req.Action, req.ActionInt, req.ActionLong, req.MediaKind, req.MediaID, req.ReplyTo)
+		req.FromID, req.ToID, req.Text, req.Date, req.Action, req.ActionInt, req.ActionLong, req.MediaKind, req.MediaID, req.ReplyTo)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -496,7 +497,7 @@ func (s *Store) AddServiceMessageEx(ctx context.Context, req ServiceMessageReque
 		return nil, 0, 0, err
 	}
 	return &Message{
-		ID: id, FromID: req.FromID, ToID: req.ToID, Date: req.Date,
+		ID: id, FromID: req.FromID, ToID: req.ToID, Text: req.Text, Date: req.Date,
 		ServiceAction: req.Action, ActionInt: req.ActionInt, ActionLong: req.ActionLong,
 		MediaKind: req.MediaKind, MediaID: req.MediaID, Reply: ReplyInfo{MsgID: req.ReplyTo},
 	}, fromPts, toPts, nil
@@ -538,7 +539,9 @@ func (s *Store) SearchMessages(ctx context.Context, userID, peerID int64, query 
 		base += ` JOIN message_pins p ON p.msg_id=m.id AND p.owner_id=? AND p.peer_id=?`
 		args = append(args, userID, peerID)
 	}
-	base += ` WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter
+	// Service messages store JSON/text payloads (theme, wallpaper, etc.) in
+	// messages.text; they must never surface in message search results.
+	base += ` WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter + ` AND m.service_action=0`
 	args = append(args, userID, peerID, peerID, userID, userID)
 	if query != "" {
 		base += ` AND m.text LIKE ?`

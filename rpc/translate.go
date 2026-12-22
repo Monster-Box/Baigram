@@ -244,6 +244,13 @@ func (d *Dispatcher) handleTranslateText(ctx context.Context, m *layerx.Mark) (l
 			if err != nil {
 				return nil, err
 			}
+			// Service messages carry internal payloads (theme/wallpaper JSON,
+			// custom wallpaper access hashes); never send them to the external
+			// translation provider. Keep the slot so results stay aligned.
+			if msg.ServiceAction != 0 {
+				texts = append(texts, "")
+				continue
+			}
 			texts = append(texts, msg.Text)
 		}
 	} else {
@@ -270,6 +277,11 @@ func (d *Dispatcher) handleTranslateText(ctx context.Context, m *layerx.Mark) (l
 		}
 	}
 	if content == 0 {
+		if idMode {
+			// Only service messages were requested; return empty translated
+			// slots without calling the external provider.
+			return &tg.MessagesTranslateResult{Result: make([]tg.TextWithEntities, len(texts))}, nil
+		}
 		return nil, authErr(400, "INPUT_TEXT_EMPTY")
 	}
 	if !translateQuota.take(viewer, content) {

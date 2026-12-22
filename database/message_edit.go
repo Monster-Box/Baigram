@@ -16,13 +16,17 @@ func (s *Store) EditMessage(ctx context.Context, messageID, editorID int64, text
 	defer tx.Rollback()
 
 	var fromID, toID int64
+	var serviceAction int
 	err = tx.QueryRowContext(ctx,
-		`SELECT from_id, to_id FROM messages WHERE id=? FOR UPDATE`, messageID).Scan(&fromID, &toID)
+		`SELECT from_id, to_id, service_action FROM messages WHERE id=? FOR UPDATE`, messageID).Scan(&fromID, &toID, &serviceAction)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, 0, sql.ErrNoRows
 	}
 	if err != nil {
 		return nil, 0, 0, err
+	}
+	if serviceAction != 0 {
+		return nil, 0, 0, sql.ErrNoRows
 	}
 	if fromID != editorID {
 		return nil, 0, 0, ErrMessageNotOwned

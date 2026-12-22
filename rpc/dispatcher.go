@@ -233,6 +233,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerTypingHandlers(d)
 	registerEmojiSetHandlers(d)
 	registerWallPaperHandlers(d)
+	registerThemeHandlers(d)
 	registerPrivacyHandlers(d)
 	registerUsernameHandler(d)
 	registerCheckUsernameHandler(d)

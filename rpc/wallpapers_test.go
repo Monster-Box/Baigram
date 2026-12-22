@@ -200,6 +200,13 @@ func TestWallPapersRPC(t *testing.T) {
 	if g, ok := gotNoFile.(*tg.WallPaperNoFile); !ok || g.ID != 1001 {
 		t.Fatalf("getWallPaper nofile returned %#v", gotNoFile)
 	}
+	// Any InputWallPaperNoFile ID is accepted (solid/gradient wallpapers).
+	gotArbitraryNoFile := callRPCAs(t, d, testSession(101), &tg.AccountGetWallPaperRequest{
+		Wallpaper: &tg.InputWallPaperNoFile{ID: 424242},
+	})
+	if g, ok := gotArbitraryNoFile.(*tg.WallPaperNoFile); !ok || g.ID != 424242 {
+		t.Fatalf("getWallPaper arbitrary nofile returned %#v", gotArbitraryNoFile)
+	}
 
 	// Wrong access hash or missing wallpaper -> WALLPAPER_INVALID.
 	_, err = callRPCAsErr(t, d, testSession(101), &tg.AccountGetWallPaperRequest{

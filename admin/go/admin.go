@@ -37,14 +37,16 @@ type AuthorizationRevoker interface {
 }
 
 type Config struct {
-	Addr     string
-	Username string
-	Password string
-	WebDir   string
-	DB       *sql.DB
-	Store    Store
-	Data     *database.Store
-	Revoker  AuthorizationRevoker
+	Addr             string
+	Username         string
+	Password         string
+	WebDir           string
+	WallpapersDir    string
+	ReloadWallPapers func() error
+	DB               *sql.DB
+	Store            Store
+	Data             *database.Store
+	Revoker          AuthorizationRevoker
 }
 
 type Server struct {
@@ -61,6 +63,8 @@ type Server struct {
 	fails     map[string]failEntry
 	//command_id 幂等缓存
 	commands map[string]commandEntry
+
+	wallPapersMu sync.Mutex
 }
 
 type sessionEntry struct {
@@ -127,7 +131,11 @@ func New(cfg Config) (*Server, error) {
 func (s *Server) Handler() http.Handler {
 	return securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			limit := int64(1 << 20)
+			if strings.HasPrefix(r.URL.Path, "/admin/api/v1/wallpapers") {
+				limit = 64 << 20
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		s.mux.ServeHTTP(w, r)
 	}))
@@ -153,6 +161,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/admin/api/v1/apps/", s.guard("apps", s.handleAppByID))
 	s.mux.HandleFunc("/admin/api/v1/users", s.guard("users", s.handleUsers))
 	s.mux.HandleFunc("/admin/api/v1/users/", s.guard("users", s.handleUserByID))
+	s.mux.HandleFunc("/admin/api/v1/wallpapers", s.guard("wallpapers", s.handleWallpapers))
+	s.mux.HandleFunc("/admin/api/v1/wallpapers/", s.guard("wallpapers", s.handleWallPaperByID))
 	s.mux.HandleFunc("/admin/api/v1/call-ratings", s.guard("calls", s.handleCallRatings))//calls路由
 	s.mux.HandleFunc("/admin/api/v1/permissions", s.guard("admins", s.handlePermissionModules))
 	s.mux.HandleFunc("/admin/api/", func(w http.ResponseWriter, r *http.Request) {

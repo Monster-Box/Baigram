@@ -73,6 +73,11 @@ func newTestUser(t *testing.T, st *database.Store, tag string) *database.User {
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM auth_keys WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM call_ratings WHERE user_id=? OR peer_id=?`, u.ID, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM call_records WHERE caller_id=? OR callee_id=?`, u.ID, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_saved_wallpapers WHERE owner_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM custom_wallpapers WHERE creator_user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM chat_wallpapers WHERE owner_id=? OR peer_id=?`, u.ID, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM documents WHERE owner_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM upload_receipts WHERE owner_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM users WHERE id=?`, u.ID)
 	})
 	return u
