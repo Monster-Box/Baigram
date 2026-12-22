@@ -64,3 +64,31 @@ jobs:
       - name: test
       #超时 单包串行
         run: go test ./... -count=1 -timeout 15m -p 1
+
+  build-admin-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: admin/vue/package-lock.json
+
+      - name: install admin dependencies
+        working-directory: admin/vue
+        run: npm ci
+
+      - name: build admin panel
+        working-directory: admin/vue
+        run: npm run build
+
+      - name: upload admin dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-vue-dist
+          path: admin/vue/dist
+          if-no-files-found: error
