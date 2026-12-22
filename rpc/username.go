@@ -69,6 +69,9 @@ func registerCheckUsernameHandler(d *Dispatcher) {
 		if req.Username == "" || !validUsername(req.Username) {
 			return &tg.BoolFalse{}, nil
 		}
+		if err := d.allowUserRate(ctx, st, "check", userID, checkUsernameRateMax); err != nil {
+			return nil, err
+		}
 		taken, err := st.UsernameTaken(ctx, req.Username, userID)
 		if err != nil {
 			return nil, err

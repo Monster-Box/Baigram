@@ -17,6 +17,9 @@ baigram.exe
 #login appconfig 
 /data/appconfig.json
 
+#wallpaper and theme data
+/data/wallps/
+
 # emoji data
 /data/emoji/
 #logs

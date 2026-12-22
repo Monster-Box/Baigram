@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -111,20 +112,9 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, 
 	return &u, nil
 }
 
-func (s *Store) SearchUsers(ctx context.Context, q string, excludeID int64, limit int) ([]User, error) {
-	like := "%" + escapeLike(q) + "%"
-	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at
-		 FROM users
-		 WHERE id<>? AND (
-		   username = ?
-		   OR (id IN (SELECT contact_id FROM user_contacts WHERE owner_id=?)
-		       AND (first_name LIKE ? OR last_name LIKE ?))
-		 )
-		 ORDER BY id LIMIT ?`, excludeID, q, excludeID, like, like, limit)
-	if err != nil {
-		return nil, err
-	}
+const userScanColumns = `id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio, birthday_day, birthday_month, birthday_year, profile_photo_id, profile_photo_dc, profile_photo_thumb, last_seen_at, created_at`
+
+func scanUserRows(rows *sql.Rows) ([]User, error) {
 	defer rows.Close()
 	var out []User
 	for rows.Next() {
@@ -134,10 +124,84 @@ func (s *Store) SearchUsers(ctx context.Context, q string, excludeID int64, limi
 		}
 		out = append(out, u)
 	}
-	if err := rows.Err(); err != nil {
+	return out, rows.Err()
+}
+
+func (s *Store) SearchUsers(ctx context.Context, q string, excludeID int64, limit int) ([]User, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var out []User
+	seen := map[int64]bool{excludeID: true}
+	// Exact username hit first via the unique index.
+	exact, err := s.GetUserByUsername(ctx, q)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	if exact != nil && !seen[exact.ID] {
+		out = append(out, *exact)
+		seen[exact.ID] = true
+		if len(out) >= limit {
+			return out, nil
+		}
+	}
+	if utf8.RuneCountInString(q) >= 4 {
+		rows, err := s.DB.QueryContext(ctx,
+			`SELECT `+userScanColumns+`
+			 FROM users
+			 WHERE id<>? AND username LIKE ?
+			 ORDER BY username LIMIT ?`, excludeID, escapeLike(q)+"%", limit-len(out))
+		if err != nil {
+			return nil, err
+		}
+		users, err := scanUserRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		for _, u := range users {
+			if seen[u.ID] {
+				continue
+			}
+			seen[u.ID] = true
+			out = append(out, u)
+			if len(out) >= limit {
+				return out, nil
+			}
+		}
+	}
+	// Contact name matches: driven by user_contacts (owner_id, contact_id) and
+	// joined onto users by primary key.
+	like := "%" + escapeLike(q) + "%"
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT `+prefixedUserScanColumns("u")+`
+		 FROM user_contacts c JOIN users u ON u.id = c.contact_id
+		 WHERE c.owner_id=? AND u.id<>? AND (u.first_name LIKE ? OR u.last_name LIKE ?)
+		 ORDER BY u.id LIMIT ?`, excludeID, excludeID, like, like, limit)
+	if err != nil {
+		return nil, err
+	}
+	contacts, err := scanUserRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	for _, u := range contacts {
+		if seen[u.ID] {
+			continue
+		}
+		seen[u.ID] = true
+		out = append(out, u)
+		if len(out) >= limit {
+			break
+		}
+	}
 	return out, nil
+}
+
+func prefixedUserScanColumns(alias string) string {
+	return alias + `.id, ` + alias + `.phone, COALESCE(` + alias + `.username,''), ` + alias + `.access_hash, ` +
+		alias + `.first_name, ` + alias + `.last_name, ` + alias + `.bio, ` + alias + `.birthday_day, ` +
+		alias + `.birthday_month, ` + alias + `.birthday_year, ` + alias + `.profile_photo_id, ` +
+		alias + `.profile_photo_dc, ` + alias + `.profile_photo_thumb, ` + alias + `.last_seen_at, ` + alias + `.created_at`
 }
 
 func escapeLike(s string) string {

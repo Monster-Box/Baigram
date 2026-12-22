@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/Monster-Box/Baigram/database"
 )
@@ -54,9 +57,55 @@ func (v userVector) ValidateResult(m *layerx.Mark) error {
 }
 
 const (
-	defaultSearchLimit = 20
-	maxSearchLimit     = 50
+	defaultSearchLimit   = 20
+	maxSearchLimit       = 50
+	searchRateMax        = 30
+	resolveRateMax       = 30
+	checkUsernameRateMax = 30
+	searchRateWindow     = 60 * time.Second
 )
+
+var searchRateScript = redis.NewScript(`local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local max = tonumber(ARGV[3])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+if redis.call('ZCARD', KEYS[1]) >= max then
+  local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+  local retry = math.ceil((window - (now - tonumber(oldest[2]))) / 1000)
+  if retry < 1 then retry = 1 end
+  return {0, retry}
+end
+redis.call('ZADD', KEYS[1], now, ARGV[4])
+redis.call('PEXPIRE', KEYS[1], window + 1000)
+return {1, 0}`)
+
+func (d *Dispatcher) allowUserRate(ctx context.Context, st *database.Store, bucket string, viewerID int64, max int) error {
+	if st.Redis == nil {
+		d.log.Warn("rpc: rate limit redis not configured", "bucket", bucket)
+		return authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
+	key := bucket + ":rl:user:" + strconv.FormatInt(viewerID, 10)
+	now := time.Now()
+	res, err := searchRateScript.Run(ctx, st.Redis, []string{key},
+		now.UnixMilli(), searchRateWindow.Milliseconds(), max,
+		strconv.FormatInt(now.UnixNano(), 10)).Int64Slice()
+	if err != nil {
+		d.log.Warn("rpc: rate limit redis", "bucket", bucket, "err", err)
+		return authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
+	if len(res) != 2 {
+		d.log.Warn("rpc: rate limit bad redis reply", "bucket", bucket, "len", len(res))
+		return authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
+	if res[0] == 0 {
+		retry := res[1]
+		if retry < 1 {
+			retry = 1
+		}
+		return authErr(420, "FLOOD_WAIT_"+strconv.FormatInt(retry, 10))
+	}
+	return nil
+}
 
 func registerSearchHandlers(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymContactsSearch, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
@@ -82,6 +131,9 @@ func registerSearchHandlers(d *Dispatcher) {
 		}
 		if limit > maxSearchLimit {
 			limit = maxSearchLimit
+		}
+		if err := d.allowUserRate(ctx, st, "search", viewerID, searchRateMax); err != nil {
+			return nil, err
 		}
 		users, err := st.SearchUsers(ctx, q, viewerID, limit)
 		if err != nil {
@@ -122,6 +174,9 @@ func registerSearchHandlers(d *Dispatcher) {
 		name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Username), "@"))
 		if !validUsername(name) {
 			return nil, authErr(400, "USERNAME_INVALID")
+		}
+		if err := d.allowUserRate(ctx, st, "resolve", viewerID, resolveRateMax); err != nil {
+			return nil, err
 		}
 		u, err := st.GetUserByUsername(ctx, name)
 		if errors.Is(err, sql.ErrNoRows) {

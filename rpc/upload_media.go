@@ -18,6 +18,9 @@ func (d *Dispatcher) serveDocumentFile(ctx context.Context, st *database.Store, 
 	if emojiDoc, ok := lookupEmojiDocument(loc.ID); ok {
 		return d.serveEmojiDocumentFile(loc, emojiDoc, offset, limit)
 	}
+	if wpDoc, ok := lookupWallPaperDocument(loc.ID); ok {
+		return d.serveWallPaperDocumentFile(loc, wpDoc, offset, limit)
+	}
 	doc, err := st.GetDocument(ctx, loc.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, authErr(400, "FILE_ID_INVALID")

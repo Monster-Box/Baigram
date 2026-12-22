@@ -324,6 +324,9 @@ func main() {
 	if err := rpc.LoadEmojiSets(get("EMOJI_DIR", "data/emoji")); err != nil {
 		slog.Warn("load emoji sets", "err", err)
 	}
+	if err := rpc.LoadWallPapers(get("WALLPAPERS_DIR", "data/wallps")); err != nil {
+		slog.Warn("load wallpapers", "err", err)
+	}
 	go watchLangPacks(get("LANGPACK_DIR", "data/langs"))
 	rpc.SetTranslateKey(get("TRANSLATE_API_KEY", ""))
 	rpc.SetTranslateEnabled(get("TRANSLATE_ENABLED", "true") != "false")
