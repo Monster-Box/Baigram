@@ -72,6 +72,11 @@ func (d *Dispatcher) emptyDialogUpdates(ctx context.Context, st *database.Store,
 // dialog and message entries for peers
 func (d *Dispatcher) dialogEntriesForPeers(ctx context.Context, st *database.Store, viewerID int64, peerIDs []int64, applyPinned bool) ([]tg.DialogClass, []tg.MessageClass, []tg.UserClass, error) {
 	metas, err := st.DialogMetas(ctx, viewerID, peerIDs)
+	// written by @showurl
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ttls, err := st.ChatHistoryTTLs(ctx, viewerID, peerIDs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -118,6 +123,10 @@ func (d *Dispatcher) dialogEntriesForPeers(ctx context.Context, st *database.Sto
 		// FolderID always reported
 		if meta.FolderID != 0 {
 			dlg.SetFolderID(meta.FolderID)
+		}
+		// written by @showurl
+		if ttl := dialogTTL(ttls, peerID); ttl > 0 {
+			dlg.SetTTLPeriod(ttl)
 		}
 		dialogs = append(dialogs, dlg)
 		messages = append(messages, d.messageTL(ctx, st, msg, viewerID))

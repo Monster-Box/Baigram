@@ -102,65 +102,14 @@ type dialogsEntry struct {
 type dialogsCache struct {
 	mu    sync.Mutex
 	items map[int64]dialogsEntry
-	sf    singleflight.Group
 }
 
 func newDialogsCache() *dialogsCache {
 	return &dialogsCache{items: make(map[int64]dialogsEntry)}
 }
 
-func (c *dialogsCache) get(ctx context.Context, st *database.Store, userID int64) ([]database.Message, error) {
-	c.mu.Lock()
-	if e, ok := c.items[userID]; ok && time.Now().Before(e.expires) {
-		tops := e.tops
-		c.mu.Unlock()
-		return tops, nil
-	}
-	c.mu.Unlock()
-
-	v, err, _ := c.sf.Do(strconv.FormatInt(userID, 10), func() (any, error) {
-		c.mu.Lock()
-		if e, ok := c.items[userID]; ok && time.Now().Before(e.expires) {
-			c.mu.Unlock()
-			return e, nil
-		}
-		c.mu.Unlock()
-		tops, err := st.GetDialogs(ctx, userID, maxPageSize)
-		if err != nil {
-			return nil, err
-		}
-		e := dialogsEntry{tops: tops, expires: time.Now().Add(hotHistoryTTL)}
-		c.mu.Lock()
-		if len(c.items) >= hotCacheEntries {
-			c.pruneLocked()
-		}
-		c.items[userID] = e
-		c.mu.Unlock()
-		return e, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return v.(dialogsEntry).tops, nil
-}
-
 func (c *dialogsCache) invalidate(userID int64) {
 	c.mu.Lock()
 	delete(c.items, userID)
 	c.mu.Unlock()
-}
-
-func (c *dialogsCache) pruneLocked() {
-	now := time.Now()
-	for id, e := range c.items {
-		if now.After(e.expires) {
-			delete(c.items, id)
-		}
-	}
-	for id := range c.items {
-		if len(c.items) < hotCacheEntries {
-			break
-		}
-		delete(c.items, id)
-	}
 }

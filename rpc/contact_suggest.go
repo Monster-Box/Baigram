@@ -10,6 +10,19 @@ import (
 	"github.com/Monster-Box/Baigram/database"
 )
 
+// requireSuggestHistory enforces that contact suggestions (photo, birthday)
+// are only allowed once the two users have exchanged at least one message.
+func requireSuggestHistory(ctx context.Context, st *database.Store, viewerID, targetID int64) error {
+	has, err := st.ConversationHasUserMessage(ctx, viewerID, targetID)
+	if err != nil {
+		return err
+	}
+	if !has {
+		return authErr(400, "BAD_REQUEST")
+	}
+	return nil
+}
+
 func registerContactSuggestHandlers(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymUsersSuggestBirthday, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.UsersSuggestBirthdayRequest)
@@ -34,6 +47,9 @@ func registerContactSuggestHandlers(d *Dispatcher) {
 		day, month, year := req.Birthday.Day, req.Birthday.Month, req.Birthday.Year
 		if !validBirthday(req.Birthday) {
 			return nil, authErr(400, "BIRTHDAY_INVALID")
+		}
+		if err := requireSuggestHistory(ctx, st, viewerID, target.ID); err != nil {
+			return nil, err
 		}
 		if target.BirthdayDay != 0 && target.BirthdayMonth != 0 {
 			visible, err := d.canViewPrivacy(ctx, st, target.ID, viewerID, database.PrivacyKeyBirthday)

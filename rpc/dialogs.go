@@ -148,7 +148,19 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 		case database.UpdateKindDelete:
 			otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindReadInbox:
-			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), StillUnreadCount: 0, Pts: int(r.Pts), PtsCount: 1})
+			// written by @showurl
+			stillUnread := 0
+			if len(r.Payload) > 0 {
+				var p struct {
+					StillUnread int `json:"still_unread"`
+				}
+				if err := json.Unmarshal(r.Payload, &p); err == nil {
+					stillUnread = p.StillUnread
+				}
+			} else if n, uerr := st.UnreadCount(ctx, viewerID, r.PeerID, r.MessageID); uerr == nil {
+				stillUnread = n
+			}
+			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), StillUnreadCount: stillUnread, Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindReadOutbox:
 			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindDialogPin:

@@ -9,6 +9,20 @@ import (
 var ErrMessageNotOwned = errors.New("database: message not owned")
 
 func (s *Store) EditMessage(ctx context.Context, messageID, editorID int64, text string, setText, invert bool, entities []byte, date int) (*Message, int, int, error) {
+	var msg *Message
+	var editorPts, peerPts int
+	err := retryOnLockConflict(ctx, 3, func() error {
+		var e error
+		msg, editorPts, peerPts, e = s.editMessageOnce(ctx, messageID, editorID, text, setText, invert, entities, date)
+		return e
+	})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return msg, editorPts, peerPts, nil
+}
+
+func (s *Store) editMessageOnce(ctx context.Context, messageID, editorID int64, text string, setText, invert bool, entities []byte, date int) (*Message, int, int, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, 0, 0, err

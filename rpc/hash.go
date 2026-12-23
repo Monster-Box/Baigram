@@ -44,6 +44,9 @@ func dialogHash(entries []dialogHashEntry, archive *tg.DialogFolder) int64 {
 		}
 		binary.LittleEndian.PutUint32(b[:4], uint32(e.folderID))
 		h.Write(b[:4])
+		// written by @showurl
+		binary.LittleEndian.PutUint32(b[:4], uint32(e.ttlPeriod))
+		h.Write(b[:4])
 	}
 	// include archive folder row in hash
 	if archive != nil {
@@ -79,6 +82,8 @@ type dialogHashEntry struct {
 	readOutbox int64
 	pinned     bool
 	folderID   int
+	// written by @showurl
+	ttlPeriod  int
 }
 
 func contactsHash(entries []database.ContactEntry) int64 {

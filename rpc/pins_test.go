@@ -64,6 +64,7 @@ func newTestUser(t *testing.T, st *database.Store, tag string) *database.User {
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_updates WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM dialog_read WHERE owner_id=? OR peer_id=?`, u.ID, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM dialog_meta WHERE owner_id=? OR peer_id=?`, u.ID, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM chat_history_ttl WHERE user_a=? OR user_b=?`, u.ID, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_dialog_filters WHERE owner_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_global_privacy WHERE user_id=?`, u.ID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_dialog_settings WHERE user_id=?`, u.ID)

@@ -68,7 +68,8 @@ func writeEmojiTestFixture(t *testing.T) string {
 			if err := os.WriteFile(tgsPath, body, 0o644); err != nil {
 				t.Fatalf("write emoji tgs fixture: %v", err)
 			}
-			ref := []byte(fmt.Sprintf("emoji-fixture-%s-%d", set.name, i))
+			// written by @showurl
+			ref := fmt.Appendf(nil, "emoji-fixture-%s-%d", set.name, i)
 			alt := "🙂"
 			if i == 0 {
 				alt = "😀"

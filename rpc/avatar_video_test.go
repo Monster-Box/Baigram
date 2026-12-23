@@ -250,7 +250,7 @@ func TestUploadContactProfilePhotoVideoAvatar(t *testing.T) {
 
 	sess := testSession(alice.ID)
 	const fileID = int64(779003)
-	video := []byte(fmt.Sprintf("contact-avatar-video-%d", time.Now().UnixNano()))
+	video := fmt.Appendf(nil, "contact-avatar-video-%d", time.Now().UnixNano())
 	if _, err := servePhotoRPC(t, d, sess, &tg.UploadSaveFilePartRequest{
 		FileID: fileID, FilePart: 0, Bytes: video,
 	}); err != nil {

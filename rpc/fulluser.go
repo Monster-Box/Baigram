@@ -112,6 +112,12 @@ func registerFullUserHandler(d *Dispatcher) {
 			}
 			full.SetBirthday(b)
 		}
+		// written by @showurl
+		if !self {
+			if ttl, _, err := st.ChatHistoryTTL(ctx, viewerID, u.ID); err == nil && ttl > 0 {
+				full.SetTTLPeriod(ttl)
+			}
+		}
 		if emoticon, err := st.ChatTheme(ctx, viewerID, u.ID); err == nil && emoticon != "" {
 			full.SetTheme(&tg.ChatTheme{Emoticon: emoticon})
 		}

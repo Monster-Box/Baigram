@@ -56,6 +56,7 @@ type Message struct {
 	GroupedID            int64
 	Entities             []byte
 	EditDate             int
+	TTLPeriod            int
 }
 
 type SendMessageRequest struct {
@@ -77,6 +78,24 @@ type SendMessageRequest struct {
 	MediaFlags           int
 	GroupedID            int64
 	Entities             []byte
+	TTLPeriod            int
+	// AutoTTLAction, when non-zero, enables applying the participants' default
+	// history TTL to a brand-new conversation: the TTL is frozen and a
+	// messageActionSetMessagesTTL service message (with this action) is
+	// inserted in the same transaction before this message.
+	AutoTTLAction int
+}
+
+// SendMessageResult carries the persisted message plus any auto-TTL service
+// message created atomically with it.
+type SendMessageResult struct {
+	Message          *Message
+	Dup              bool
+	SenderPts        int
+	PeerPts          int
+	AutoTTL          *Message
+	AutoTTLSenderPts int
+	AutoTTLPeerPts   int
 }
 
 func (s *Store) SendMessage(ctx context.Context, fromID, toID int64, text string, date int) (*Message, error) {
@@ -85,28 +104,117 @@ func (s *Store) SendMessage(ctx context.Context, fromID, toID int64, text string
 }
 
 func (s *Store) SendMessageEx(ctx context.Context, req SendMessageRequest) (*Message, bool, error) {
-	msg, dup, _, _, err := s.SendMessageExPts(ctx, req)
-	return msg, dup, err
+	res, err := s.SendMessageExPts(ctx, req)
+	if err != nil {
+		return nil, false, err
+	}
+	return res.Message, res.Dup, nil
 }
 
-func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*Message, bool, int, int, error) {
+func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*SendMessageResult, error) {
+	var res *SendMessageResult
+	err := retryOnLockConflict(ctx, 3, func() error {
+		var e error
+		res, e = s.sendMessageExPtsOnce(ctx, req)
+		return e
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (s *Store) sendMessageExPtsOnce(ctx context.Context, req SendMessageRequest) (*SendMessageResult, error) {
 	if req.RandomID != 0 {
 		existing, ok, err := s.messageByRandomID(ctx, req.FromID, req.RandomID)
 		if err != nil {
-			return nil, false, 0, 0, err //pts may be must 0
+			return nil, err
 		}
 		if ok {
 			if !sameSendRequest(existing, req) {
-				return nil, false, 0, 0, ErrRandomIDDuplicate
+				return nil, ErrRandomIDDuplicate
 			}
-			return existing, true, 0, 0, nil
+			return &SendMessageResult{Message: existing, Dup: true}, nil
 		}
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, false, 0, 0, err
+		return nil, err
 	}
 	defer tx.Rollback()
+
+	resolved := &SendMessageResult{}
+	ttlPeriod := req.TTLPeriod
+	if ttlPeriod <= 0 {
+		period, found, err := chatHistoryTTLTx(ctx, tx, req.FromID, req.ToID)
+		if err != nil {
+			return nil, err
+		}
+		ttlPeriod = period
+		if !found && req.AutoTTLAction != 0 && req.FromID != req.ToID {
+			// Default TTL only applies to brand-new conversations. Check the
+			// participants' defaults first so the common no-default case never
+			// scans the conversation history.
+			senderDefault, err := userDefaultHistoryTTLTx(ctx, tx, req.FromID)
+			if err != nil {
+				return nil, err
+			}
+			recipientDefault := 0
+			if senderDefault <= 0 {
+				recipientDefault, err = userDefaultHistoryTTLTx(ctx, tx, req.ToID)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if senderDefault > 0 || recipientDefault > 0 {
+				empty, err := conversationEmptyTx(ctx, tx, req.FromID, req.ToID)
+				if err != nil {
+					return nil, err
+				}
+				if empty {
+					period := senderDefault
+					autoFrom := req.FromID
+					if period <= 0 {
+						period = recipientDefault
+						autoFrom = req.ToID
+					}
+					claimed, err := claimNewChatTTLTx(ctx, tx, req.FromID, req.ToID, period)
+					if err != nil {
+						return nil, err
+					}
+					if claimed {
+						ttlPeriod = period
+						resolved.AutoTTL, resolved.AutoTTLSenderPts, resolved.AutoTTLPeerPts, err = addServiceMessageTx(ctx, tx, ServiceMessageRequest{
+							FromID:     req.FromID,
+							ToID:       req.ToID,
+							Action:     req.AutoTTLAction,
+							ActionInt:  int32(period),
+							ActionLong: autoFrom,
+							Date:       req.Date,
+							NoTTL:      true,
+						})
+						if err != nil {
+							return nil, err
+						}
+					} else {
+						// Another concurrent first send won the claim; use its TTL
+						// and do not emit a second service message. Read with a
+						// locking read: the plain read above used the transaction's
+						// older snapshot, which may predate the winner's commit.
+						period, _, err := chatHistoryTTLLockTx(ctx, tx, req.FromID, req.ToID)
+						if err != nil {
+							return nil, err
+						}
+						ttlPeriod = period
+					}
+				}
+			}
+		}
+	}
+	expiresAt := 0
+	if ttlPeriod > 0 {
+		expiresAt = req.Date + ttlPeriod
+	}
 
 	var randomArg any
 	if req.RandomID != 0 {
@@ -118,8 +226,8 @@ func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*
 			random_id, media_kind, media_id, media_flags, grouped_id, entities,
 			fwd_from_id, fwd_from_name, fwd_date, fwd_saved_from_id, fwd_saved_from_msg_id, fwd_saved_out, fwd_source_id,
 			fwd_saved_from_uid, fwd_saved_from_name, fwd_saved_date,
-			fwd_source_peer_id, fwd_drop_captions, fwd_drop_author, fwd_source_group_id)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			fwd_source_peer_id, fwd_drop_captions, fwd_drop_author, fwd_source_group_id, ttl_period, expires_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		req.FromID, req.ToID, req.Text, req.Date, req.Silent,
 		req.Reply.MsgID, req.Reply.PeerID, req.Reply.StoryID,
 		nullableText(req.Reply.QuoteText), req.Reply.QuoteEntities, req.Reply.QuoteOffset, req.Reply.External,
@@ -127,27 +235,27 @@ func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*
 		randomArg, req.MediaKind, req.MediaID, req.MediaFlags, req.GroupedID, req.Entities,
 		req.Forward.FromID, req.Forward.FromName, req.Forward.Date, req.Forward.SavedFromID, req.Forward.SavedFromMsgID, req.Forward.SavedOut, req.ForwardSourceID,
 		req.Forward.SavedFromUserID, req.Forward.SavedFromUserName, req.Forward.SavedDate,
-		req.ForwardSourcePeerID, req.ForwardDropCaptions, req.ForwardDropAuthor, req.ForwardSourceGroupID)
+		req.ForwardSourcePeerID, req.ForwardDropCaptions, req.ForwardDropAuthor, req.ForwardSourceGroupID, ttlPeriod, expiresAt)
 	if err != nil {
 		_ = tx.Rollback()
 		var me *mysql.MySQLError
 		if errors.As(err, &me) && me.Number == 1062 && req.RandomID != 0 {
 			existing, ok, qerr := s.messageByRandomID(ctx, req.FromID, req.RandomID)
 			if qerr != nil {
-				return nil, false, 0, 0, qerr
+				return nil, qerr
 			}
 			if ok {
 				if !sameSendRequest(existing, req) {
-					return nil, false, 0, 0, ErrRandomIDDuplicate
+					return nil, ErrRandomIDDuplicate
 				}
-				return existing, true, 0, 0, nil
+				return &SendMessageResult{Message: existing, Dup: true}, nil
 			}
 		}
-		return nil, false, 0, 0, err
+		return nil, err
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return nil, false, 0, 0, err
+		return nil, err
 	}
 	firstID, secondID := req.FromID, req.ToID
 	if secondID != firstID && secondID < firstID {
@@ -155,13 +263,13 @@ func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*
 	}
 	firstPts, err := nextPtsTx(ctx, tx, firstID, req.Date)
 	if err != nil {
-		return nil, false, 0, 0, err
+		return nil, err
 	}
 	secondPts := 0
 	if secondID != firstID {
 		secondPts, err = nextPtsTx(ctx, tx, secondID, req.Date)
 		if err != nil {
-			return nil, false, 0, 0, err
+			return nil, err
 		}
 	}
 	senderPts, peerPts := firstPts, secondPts
@@ -169,17 +277,17 @@ func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*
 		senderPts, peerPts = secondPts, firstPts
 	}
 	if err := appendUpdateTx(ctx, tx, req.FromID, senderPts, req.Date, UpdateKindNewMessage, id, req.ToID); err != nil {
-		return nil, false, 0, 0, err
+		return nil, err
 	}
 	if req.ToID != req.FromID {
 		if err := appendUpdateTx(ctx, tx, req.ToID, peerPts, req.Date, UpdateKindNewMessage, id, req.FromID); err != nil {
-			return nil, false, 0, 0, err
+			return nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, false, 0, 0, err
+		return nil, err
 	}
-	return &Message{
+	resolved.Message = &Message{
 		ID: id, FromID: req.FromID, ToID: req.ToID, Text: req.Text,
 		Date: req.Date, Silent: req.Silent, RandomID: req.RandomID, Reply: req.Reply, Forward: req.Forward,
 		ForwardSourceID:      req.ForwardSourceID,
@@ -188,8 +296,11 @@ func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*
 		ForwardDropAuthor:    req.ForwardDropAuthor,
 		ForwardSourceGroupID: req.ForwardSourceGroupID,
 		MediaKind:            req.MediaKind, MediaID: req.MediaID, MediaFlags: req.MediaFlags, GroupedID: req.GroupedID,
-		Entities: req.Entities,
-	}, false, senderPts, peerPts, nil
+		Entities: req.Entities, TTLPeriod: ttlPeriod,
+	}
+	resolved.SenderPts = senderPts
+	resolved.PeerPts = peerPts
+	return resolved, nil
 }
 
 func sameSendRequest(m *Message, req SendMessageRequest) bool {
@@ -199,6 +310,7 @@ func sameSendRequest(m *Message, req SendMessageRequest) bool {
 		m.ForwardDropAuthor == req.ForwardDropAuthor && m.ForwardSourceGroupID == req.ForwardSourceGroupID &&
 		m.MediaKind == req.MediaKind &&
 		m.MediaID == req.MediaID && m.MediaFlags == req.MediaFlags && m.GroupedID == req.GroupedID &&
+		(req.TTLPeriod == 0 || m.TTLPeriod == req.TTLPeriod) &&
 		bytes.Equal(m.Entities, req.Entities)
 }
 
@@ -395,7 +507,7 @@ func scanMessage(scanner interface{ Scan(...any) error }) (*Message, error) {
 		&m.Silent, &rid, &m.MediaKind, &m.MediaID, &m.MediaFlags, &m.GroupedID, &m.Entities, &m.EditDate,
 		&m.Forward.FromID, &m.Forward.FromName, &m.Forward.Date, &m.Forward.SavedFromID, &m.Forward.SavedFromMsgID, &savedOut, &m.ForwardSourceID,
 		&m.Forward.SavedFromUserID, &m.Forward.SavedFromUserName, &m.Forward.SavedDate,
-		&m.ForwardSourcePeerID, &dropCaptions, &dropAuthor, &m.ForwardSourceGroupID,
+		&m.ForwardSourcePeerID, &dropCaptions, &dropAuthor, &m.ForwardSourceGroupID, &m.TTLPeriod,
 	); err != nil {
 		return nil, err
 	}
@@ -440,6 +552,9 @@ type ServiceMessageRequest struct {
 	MediaID    int64
 	ReplyTo    int64
 	Date       int
+	// NoTTL keeps the service message outside the conversation's auto-delete
+	// timer (used by the messageActionSetMessagesTTL announcements).
+	NoTTL bool
 }
 
 func (s *Store) AddServiceMessage(ctx context.Context, fromID, toID int64, action int, replyTo int64, date int) (*Message, int, int, error) {
@@ -454,11 +569,34 @@ func (s *Store) AddServiceMessageEx(ctx context.Context, req ServiceMessageReque
 		return nil, 0, 0, err
 	}
 	defer tx.Rollback()
+	msg, fromPts, toPts, err := addServiceMessageTx(ctx, tx, req)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, 0, err
+	}
+	return msg, fromPts, toPts, nil
+}
+
+func addServiceMessageTx(ctx context.Context, tx *sql.Tx, req ServiceMessageRequest) (*Message, int, int, error) {
+	ttlPeriod := 0
+	if !req.NoTTL {
+		var err error
+		ttlPeriod, err = sendHistoryTTLPeriodTx(ctx, tx, req.FromID, req.ToID)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	expiresAt := 0
+	if ttlPeriod > 0 {
+		expiresAt = req.Date + ttlPeriod
+	}
 
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO messages (from_id, to_id, text, date, service_action, action_int, action_long, media_kind, media_id, reply_to_id)
-		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		req.FromID, req.ToID, req.Text, req.Date, req.Action, req.ActionInt, req.ActionLong, req.MediaKind, req.MediaID, req.ReplyTo)
+		`INSERT INTO messages (from_id, to_id, text, date, service_action, action_int, action_long, media_kind, media_id, reply_to_id, ttl_period, expires_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		req.FromID, req.ToID, req.Text, req.Date, req.Action, req.ActionInt, req.ActionLong, req.MediaKind, req.MediaID, req.ReplyTo, ttlPeriod, expiresAt)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -493,13 +631,11 @@ func (s *Store) AddServiceMessageEx(ctx context.Context, req ServiceMessageReque
 			return nil, 0, 0, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, 0, 0, err
-	}
 	return &Message{
 		ID: id, FromID: req.FromID, ToID: req.ToID, Text: req.Text, Date: req.Date,
 		ServiceAction: req.Action, ActionInt: req.ActionInt, ActionLong: req.ActionLong,
 		MediaKind: req.MediaKind, MediaID: req.MediaID, Reply: ReplyInfo{MsgID: req.ReplyTo},
+		TTLPeriod: ttlPeriod,
 	}, fromPts, toPts, nil
 }
 

@@ -106,7 +106,7 @@ func (d *Dispatcher) pushPhoneCallDiscardedBoth(ctx context.Context, st *databas
 	d.pushPhoneCallToUserExceptCurrent(ctx, st, call.ParticipantID, call, "phone call discarded")
 }
 
-func (d *Dispatcher) pushPhoneSignalingData(ctx context.Context, st *database.Store, targetUserID int64, device phone.SessionRef, callID int64, data []byte) {
+func (d *Dispatcher) pushPhoneSignalingData(_ context.Context, _ *database.Store, targetUserID int64, device phone.SessionRef, callID int64, data []byte) {
 	upd := &tg.Updates{
 		Updates: []tg.UpdateClass{&tg.UpdatePhoneCallSignalingData{
 			PhoneCallID: callID,
