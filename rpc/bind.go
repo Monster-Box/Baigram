@@ -59,7 +59,7 @@ func registerBindTempAuthKeyHandler(d *Dispatcher) {
 // verifyTempAuthKeyBinding decrypts the binding message with the permanent key
 // and checks the inner bind_auth_key_inner against the request and the session.
 // fix: perm key comes from store when no live session exists (revoked devices still bind)
-func (d *Dispatcher) verifyTempAuthKeyBinding(ctx context.Context, permID, nonce int64, expiresAt int, encrypted []byte, sess *mtp.Session) bool {
+func (d *Dispatcher) verifyTempAuthKeyBinding(ctx context.Context, permID, nonce int64, _ int, encrypted []byte, sess *mtp.Session) bool {
 	if permID == 0 || len(encrypted) < 24 {
 		return false
 	}
@@ -179,7 +179,7 @@ func (d *Dispatcher) permSessionFor(ctx context.Context, temp *mtp.Session) *mtp
 		(rec.ExpiresAt != 0 && rec.ExpiresAt <= time.Now().Unix()) {
 		return nil
 	}
-    // 注册perm session到内存
+	// 注册perm session到内存
 	perm, err := d.sessions.RegisterStored(mtp.StoredAuthKey{
 		AuthKeyIDHex: rec.AuthKeyIDHex, AuthKey: rec.AuthKey, UserID: rec.UserID,
 		KeyType: rec.KeyType, ServerSalt: rec.ServerSalt, ExpiresIn: rec.ExpiresIn,

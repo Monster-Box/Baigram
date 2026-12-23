@@ -395,7 +395,15 @@ func TestTranslateInflightCapPerUser(t *testing.T) {
 		}
 	}
 
-	if !translateInflight.acquire(1) || !translateInflight.acquire(1) {
+	first := translateInflight.acquire(1)
+	second := translateInflight.acquire(1)
+	if !first || !second {
+		if first {
+			translateInflight.release(1)
+		}
+		if second {
+			translateInflight.release(1)
+		}
 		t.Fatal("inflight slots not released")
 	}
 	translateInflight.release(1)

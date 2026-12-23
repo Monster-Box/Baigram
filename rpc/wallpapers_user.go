@@ -45,10 +45,6 @@ type wallPaperRef struct {
 	Slug       string
 }
 
-func (r wallPaperRef) key() string {
-	return r.Kind + ":" + strconv.FormatInt(r.ID, 10)
-}
-
 // wallPaperRefExact reports same kind+ID (respecting custom access hashes).
 func wallPaperRefExact(a, b wallPaperRef) bool {
 	if a.Kind != b.Kind || a.ID == 0 || a.ID != b.ID {
@@ -66,12 +62,6 @@ func wallPaperRefSlug(a, b wallPaperRef) bool {
 
 func wallPaperRefNoFileCross(a, b wallPaperRef) bool {
 	return (a.Kind == wallPaperKindNoFile || b.Kind == wallPaperKindNoFile) && a.ID != 0 && a.ID == b.ID
-}
-
-// wallPaperRefsMatch mirrors database.sameSavedWallPaperRef: exact kind+ID,
-// shared slug, or a nofile ref matching any kind by ID.
-func wallPaperRefsMatch(a, b wallPaperRef) bool {
-	return wallPaperRefExact(a, b) || wallPaperRefSlug(a, b) || wallPaperRefNoFileCross(a, b)
 }
 
 const (

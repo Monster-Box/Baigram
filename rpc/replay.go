@@ -5,6 +5,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
 
 	"github.com/Monster-Box/Baigram/database"
@@ -346,9 +347,16 @@ func (d *Dispatcher) replayMessageUpdates(ctx context.Context, st *database.Stor
 	if me, err := st.GetUserByID(ctx, viewerID); err == nil && me != nil {
 		users = append(users, d.userTLFor(ctx, st, me, viewerID))
 	}
-	updates := make([]tg.UpdateClass, 0, 2)
+	updates := make([]tg.UpdateClass, 0, 3)
 	if msg.RandomID != 0 {
 		updates = append(updates, &tg.UpdateMessageID{ID: int(msg.ID), RandomID: msg.RandomID})
+	}
+	if svc, err := st.PrecedingAutoTTLService(ctx, msg, int(layerx.SymMessageActionSetMessagesTTL)); err == nil && svc != nil {
+		svcPts := pts - 1
+		if svcPts < 0 {
+			svcPts = 0
+		}
+		updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, svc, viewerID), Pts: svcPts, PtsCount: 1})
 	}
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: pts, PtsCount: 1})
 	users = d.appendForwardUsers(ctx, st, users, viewerID, *msg)

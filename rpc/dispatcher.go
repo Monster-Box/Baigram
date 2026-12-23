@@ -227,6 +227,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerDialogMetaHandlers(d)
 	registerDialogFilterHandlers(d)
 	registerGlobalPrivacyHandlers(d)
+	registerHistoryTTLHandlers(d)//history ttl
 	registerDeleteMessagesHandler(d)
 	registerSearchMessagesHandler(d)
 	registerStatusHandlers(d)

@@ -6,9 +6,9 @@ import (
 	"errors"
 )
 
-const messageCols = `id, from_id, to_id, text, date, service_action, action_int, action_long, reply_to_id, reply_peer_id, reply_story_id, quote_text, quote_entities, quote_offset, reply_external, reply_media_kind, reply_media_id, reply_media_flags, silent, random_id, media_kind, media_id, media_flags, grouped_id, entities, edit_date, fwd_from_id, fwd_from_name, fwd_date, fwd_saved_from_id, fwd_saved_from_msg_id, fwd_saved_out, fwd_source_id, fwd_saved_from_uid, fwd_saved_from_name, fwd_saved_date, fwd_source_peer_id, fwd_drop_captions, fwd_drop_author, fwd_source_group_id`
+const messageCols = `id, from_id, to_id, text, date, service_action, action_int, action_long, reply_to_id, reply_peer_id, reply_story_id, quote_text, quote_entities, quote_offset, reply_external, reply_media_kind, reply_media_id, reply_media_flags, silent, random_id, media_kind, media_id, media_flags, grouped_id, entities, edit_date, fwd_from_id, fwd_from_name, fwd_date, fwd_saved_from_id, fwd_saved_from_msg_id, fwd_saved_out, fwd_source_id, fwd_saved_from_uid, fwd_saved_from_name, fwd_saved_date, fwd_source_peer_id, fwd_drop_captions, fwd_drop_author, fwd_source_group_id, ttl_period`
 
-const messageColsM = `m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.action_int, m.action_long, m.reply_to_id, m.reply_peer_id, m.reply_story_id, m.quote_text, m.quote_entities, m.quote_offset, m.reply_external, m.reply_media_kind, m.reply_media_id, m.reply_media_flags, m.silent, m.random_id, m.media_kind, m.media_id, m.media_flags, m.grouped_id, m.entities, m.edit_date, m.fwd_from_id, m.fwd_from_name, m.fwd_date, m.fwd_saved_from_id, m.fwd_saved_from_msg_id, m.fwd_saved_out, m.fwd_source_id, m.fwd_saved_from_uid, m.fwd_saved_from_name, m.fwd_saved_date, m.fwd_source_peer_id, m.fwd_drop_captions, m.fwd_drop_author, m.fwd_source_group_id`
+const messageColsM = `m.id, m.from_id, m.to_id, m.text, m.date, m.service_action, m.action_int, m.action_long, m.reply_to_id, m.reply_peer_id, m.reply_story_id, m.quote_text, m.quote_entities, m.quote_offset, m.reply_external, m.reply_media_kind, m.reply_media_id, m.reply_media_flags, m.silent, m.random_id, m.media_kind, m.media_id, m.media_flags, m.grouped_id, m.entities, m.edit_date, m.fwd_from_id, m.fwd_from_name, m.fwd_date, m.fwd_saved_from_id, m.fwd_saved_from_msg_id, m.fwd_saved_out, m.fwd_source_id, m.fwd_saved_from_uid, m.fwd_saved_from_name, m.fwd_saved_date, m.fwd_source_peer_id, m.fwd_drop_captions, m.fwd_drop_author, m.fwd_source_group_id, m.ttl_period`
 
 const hiddenFilter = ` AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)`
 
@@ -21,6 +21,24 @@ func (s *Store) CountConversation(ctx context.Context, userID, peerID int64) (in
 		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`+hiddenFilter,
 		userID, peerID, peerID, userID, userID).Scan(&n)
 	return n, err
+}
+
+// ConversationHasUserMessage reports whether userA and userB have ever
+// exchanged a regular (non-service) message.
+func (s *Store) ConversationHasUserMessage(ctx context.Context, userA, userB int64) (bool, error) {
+	var one int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT 1 FROM messages
+		 WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))
+		   AND service_action=0 LIMIT 1`,
+		userA, userB, userB, userA).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) GetHistoryNewer(ctx context.Context, userID, peerID, minID int64, limit int) ([]Message, error) {
@@ -86,6 +104,17 @@ func (s *Store) UnreadCount(ctx context.Context, viewerID, peerID, readInboxMaxI
 }
 
 func (s *Store) MarkReadTx(ctx context.Context, ownerID, peerID int64, maxID int64, date int) (ownerPts, peerPts int, err error) {
+	err = retryOnLockConflict(ctx, 3, func() error {
+		ownerPts, peerPts, err = s.markReadTxOnce(ctx, ownerID, peerID, maxID, date)
+		return err
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return ownerPts, peerPts, nil
+}
+
+func (s *Store) markReadTxOnce(ctx context.Context, ownerID, peerID int64, maxID int64, date int) (ownerPts, peerPts int, err error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err

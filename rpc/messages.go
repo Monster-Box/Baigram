@@ -227,7 +227,7 @@ func registerMessageHandlers(d *Dispatcher) {
 				hashEntries = append(hashEntries, dialogHashEntry{
 					peerID: pu.UserID, topID: int64(dd.TopMessage), unread: dd.UnreadCount,
 					readInbox: int64(dd.ReadInboxMaxID), readOutbox: int64(dd.ReadOutboxMaxID),
-					pinned: true, folderID: folderID,
+					pinned: true, folderID: folderID, ttlPeriod: dialogTTLOf(dd),
 				})
 			}
 		}
@@ -268,6 +268,10 @@ func registerMessageHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		ttls, err := st.ChatHistoryTTLs(ctx, viewerID, pagePeerIDs)
+		if err != nil {
+			return nil, err
+		}
 		for i := range tops {
 			msg := &tops[i]
 			peerID := pagePeerIDs[i]
@@ -294,11 +298,16 @@ func registerMessageHandlers(d *Dispatcher) {
 			if meta.FolderID != 0 {
 				dlg.SetFolderID(meta.FolderID)
 			}
+			ttl := dialogTTL(ttls, peerID)
+			if ttl > 0 {
+				dlg.SetTTLPeriod(ttl)
+			}
 			dialogs = append(dialogs, dlg)
 			messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
 			hashEntries = append(hashEntries, dialogHashEntry{
 				peerID: peerID, topID: msg.ID, unread: unread,
 				readInbox: inbox, readOutbox: outbox, pinned: meta.Pinned, folderID: meta.FolderID,
+				ttlPeriod: ttl,
 			})
 			if !seen[peerID] {
 				seen[peerID] = true
@@ -376,6 +385,10 @@ func registerMessageHandlers(d *Dispatcher) {
 			if err != nil {
 				return nil, err
 			}
+			ttl, _, err := st.ChatHistoryTTL(ctx, viewerID, peer.ID)
+			if err != nil {
+				return nil, err
+			}
 			dlg := &tg.Dialog{
 				Peer:            &tg.PeerUser{UserID: peer.ID},
 				TopMessage:      int(msg.ID),
@@ -389,6 +402,9 @@ func registerMessageHandlers(d *Dispatcher) {
 			}
 			if meta.FolderID != 0 {
 				dlg.SetFolderID(meta.FolderID)
+			}
+			if ttl > 0 {
+				dlg.SetTTLPeriod(ttl)
 			}
 			dialogs = append(dialogs, dlg)
 			messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
@@ -528,6 +544,12 @@ func (d *Dispatcher) serviceActionTL(ctx context.Context, st *database.Store, m 
 		}
 		action.Wallpaper = wp
 		return action
+	case layerx.SymMessageActionSetMessagesTTL:
+		action := &tg.MessageActionSetMessagesTTL{Period: int(m.ActionInt)}
+		if m.ActionLong != 0 {
+			action.SetAutoSettingFrom(m.ActionLong)
+		}
+		return action
 	default:
 		return &tg.MessageActionEmpty{}
 	}
@@ -547,6 +569,9 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 		}
 		svc.SetOut(viewerID == m.FromID)
 		svc.SetFromID(&tg.PeerUser{UserID: m.FromID})
+		if m.TTLPeriod > 0 {
+			svc.SetTTLPeriod(m.TTLPeriod)
+		}
 		if m.Reply.MsgID != 0 {
 			reply := &tg.MessageReplyHeader{}
 			reply.SetReplyToMsgID(int(m.Reply.MsgID))
@@ -591,6 +616,9 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 	if m.EditDate > 0 {
 		msg.SetEditDate(m.EditDate)
 	}
+	if m.TTLPeriod > 0 {
+		msg.SetTTLPeriod(m.TTLPeriod)
+	}
 	if d.isPinned(ctx, st, viewerID, peerID, m.ID) {
 		msg.SetPinned(true)
 	}
@@ -617,13 +645,15 @@ type privateSend struct {
 }
 
 func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, p privateSend) (*database.Message, bool, *tg.Updates, error) {
-	msg, dup, senderPts, peerPts, err := st.SendMessageExPts(ctx, database.SendMessageRequest{
+	//newcontext
+	sent, err := st.SendMessageExPts(ctx, database.SendMessageRequest{
 		FromID: viewerID, ToID: peer.ID, Text: p.text, Date: p.date,
 		Silent: p.silent, Reply: p.reply, Forward: p.forward, ForwardSourceID: p.forwardSourceID,
 		ForwardSourcePeerID: p.forwardSourcePeerID, ForwardDropCaptions: p.forwardDropCaptions,
 		ForwardDropAuthor: p.forwardDropAuthor, ForwardSourceGroupID: p.forwardSourceGroupID, RandomID: p.randomID,
 		MediaKind: p.mediaKind, MediaID: p.mediaID, MediaFlags: p.mediaFlags, GroupedID: p.groupedID,
-		Entities: p.entities,
+		Entities:      p.entities,
+		AutoTTLAction: int(layerx.SymMessageActionSetMessagesTTL),
 	})
 	if err != nil {
 		if errors.Is(err, database.ErrRandomIDDuplicate) {
@@ -631,6 +661,8 @@ func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store,
 		}
 		return nil, false, nil, err
 	}
+	msg, dup, senderPts, peerPts := sent.Message, sent.Dup, sent.SenderPts, sent.PeerPts
+	autoSvc, autoFromPts, autoToPts := sent.AutoTTL, sent.AutoTTLSenderPts, sent.AutoTTLPeerPts
 	d.history.invalidate(viewerID, peer.ID)
 	d.history.invalidate(peer.ID, viewerID)
 	d.dialogs.invalidate(viewerID)
@@ -644,9 +676,17 @@ func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store,
 	if dup {
 		pts, _, _, _ = st.GetUserState(ctx, viewerID)
 	}
-	updates := make([]tg.UpdateClass, 0, 2)
+	updates := make([]tg.UpdateClass, 0, 3)
+	//uploadMessageID update is only sent to the sender, not to the recipient
 	if p.randomID != 0 {
 		updates = append(updates, &tg.UpdateMessageID{ID: int(msg.ID), RandomID: p.randomID})
+	}
+	if autoSvc != nil && !dup {
+		updates = append(updates, &tg.UpdateNewMessage{
+			Message:  d.messageTL(ctx, st, autoSvc, viewerID),
+			Pts:      autoFromPts,
+			PtsCount: 1,
+		})
 	}
 	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: pts, PtsCount: 1})
 	users := d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID), d.userTLFor(ctx, st, me, viewerID)}, viewerID, p.reply)
@@ -660,11 +700,19 @@ func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store,
 		Seq:     0,
 	}
 	if !dup {
+		if autoSvc != nil {
+			if peer.ID == viewerID {
+				d.pushMessageToExceptCurrent(ctx, st, autoSvc, viewerID, autoFromPts)
+			} else {
+				d.pushMessageTo(ctx, st, autoSvc, peer.ID, autoToPts)
+				d.pushMessageToExceptCurrent(ctx, st, autoSvc, viewerID, autoFromPts)
+			}
+		}
 		if peer.ID == viewerID {
-			d.pushMessageTo(ctx, st, msg, peer.ID, senderPts)
+			d.pushMessageToExceptCurrent(ctx, st, msg, viewerID, senderPts)
 		} else {
 			d.pushMessageTo(ctx, st, msg, peer.ID, peerPts)
-			d.pushMessageTo(ctx, st, msg, viewerID, senderPts)
+			d.pushMessageToExceptCurrent(ctx, st, msg, viewerID, senderPts)
 		}
 	}
 	return msg, dup, upd, nil
@@ -676,14 +724,29 @@ func (d *Dispatcher) pushMessageTo(ctx context.Context, st *database.Store, msg 
 	})
 }
 
-func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg *database.Message, targetID int64, pts int) {
+//which gets updates via the rpc response
+func (d *Dispatcher) pushMessageToExceptCurrent(ctx context.Context, st *database.Store, msg *database.Message, targetID int64, pts int) {
+	if meta, ok := presenceMetaFromContext(ctx); ok && meta.authKeyHex != "" && meta.sessionID != 0 && d.sessionPushExcept != nil {
+		d.asyncPush(targetID, func() {
+			upd, ok := d.messagePushUpdates(ctx, st, msg, targetID, pts)
+			if !ok {
+				return
+			}
+			d.sessionPushExcept(targetID, meta.authKeyHex, meta.sessionID, upd)
+		})
+		return
+	}
+	d.pushMessageTo(ctx, st, msg, targetID, pts)
+}
+
+func (d *Dispatcher) messagePushUpdates(ctx context.Context, st *database.Store, msg *database.Message, targetID int64, pts int) (*tg.Updates, bool) {
 	from, err := st.GetUserByID(ctx, msg.FromID)
 	if err != nil {
-		return
+		return nil, false
 	}
 	to, err := st.GetUserByID(ctx, msg.ToID)
 	if err != nil {
-		return
+		return nil, false
 	}
 	updates := make([]tg.UpdateClass, 0, 2)
 	if msg.RandomID != 0 && targetID == msg.FromID {
@@ -694,12 +757,19 @@ func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg
 	users := d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, contactDisplay(from, aliases), targetID), d.userTLFor(ctx, st, contactDisplay(to, aliases), targetID)}, targetID, msg.Reply)
 	users = d.appendForwardUsers(ctx, st, users, targetID, *msg)
 	users = d.appendContactUsers(ctx, st, users, targetID, *msg)
-	upd := &tg.Updates{
+	return &tg.Updates{
 		Updates: updates,
 		Users:   users,
 		Chats:   []tg.ChatClass{},
 		Date:    msg.Date,
 		Seq:     0,
+	}, true
+}
+
+func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg *database.Message, targetID int64, pts int) {
+	upd, ok := d.messagePushUpdates(ctx, st, msg, targetID, pts)
+	if !ok {
+		return
 	}
 	d.pushToUser(targetID, upd)
 }

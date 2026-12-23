@@ -39,13 +39,6 @@ func newAuthTestSession(t *testing.T) *mtp.Session {
 	return mtp.NewSession(info)
 }
 
-func callAuthedRPC(t *testing.T, d *Dispatcher, req bin.Object) layerx.Out {
-	t.Helper()
-	sess := &mtp.Session{}
-	sess.SetUserID(1)
-	return callRPCAs(t, d, sess, req)
-}
-
 func callRPCAs(t *testing.T, d *Dispatcher, sess *mtp.Session, req bin.Object) layerx.Out {
 	t.Helper()
 	var b bin.Buffer
@@ -241,9 +234,9 @@ func TestNormalizePhone(t *testing.T) {
 		{"+1 (415) 555-2671", "14155552671"},
 		{"+44 20 7946 0958", "442079460958"},
 	}
-	for _, tc := range valid {// valid phone numbers
-		got, ok := normalizePhone(tc.in)// normalizePhone function is called with the input phone number
-		if !ok || got != tc.want {// if the normalization fails or the result does not match the expected value
+	for _, tc := range valid { // valid phone numbers
+		got, ok := normalizePhone(tc.in) // normalizePhone function is called with the input phone number
+		if !ok || got != tc.want {       // if the normalization fails or the result does not match the expected value
 			t.Fatalf("normalizePhone(%q) = %q, %v; want %q, true", tc.in, got, ok, tc.want)
 		}
 	}
@@ -255,10 +248,10 @@ func TestNormalizePhone(t *testing.T) {
 		"+999 12345678",  // unknown country code
 		"abc12345",
 		"12345",
-		"",// 空
+		"", // 空
 	}
-	for _, in := range invalid {// invalid phone numbers
-		if got, ok := normalizePhone(in); ok {// if the normalization succeeds for an invalid phone number
+	for _, in := range invalid { // invalid phone numbers
+		if got, ok := normalizePhone(in); ok { // if the normalization succeeds for an invalid phone number
 			t.Fatalf("normalizePhone(%q) = %q, true; want invalid", in, got)
 		}
 	}

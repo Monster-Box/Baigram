@@ -601,7 +601,7 @@ func (d *Dispatcher) persistLastSeenSync(ctx context.Context, st *database.Store
 	}
 }
 
-func (d *Dispatcher) persistLastSeenAsync(ctx context.Context, st *database.Store, userID int64, lastSeenAt int, debounce bool) {
+func (d *Dispatcher) persistLastSeenAsync(_ context.Context, st *database.Store, userID int64, lastSeenAt int, debounce bool) {
 	if st == nil || !d.reserveLastSeenPersist(userID, debounce) {
 		return
 	}

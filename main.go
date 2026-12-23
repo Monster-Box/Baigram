@@ -514,6 +514,7 @@ func main() {
 	defer janitorCancel()
 	dispatcher.StartPresenceWorkers(janitorCtx)
 	go dispatcher.RunPhoneExpiry(janitorCtx)
+	go dispatcher.RunExpiredMessageSweeper(janitorCtx)
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
 		defer t.Stop()

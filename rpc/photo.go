@@ -269,6 +269,11 @@ func registerPhotoHandlers(d *Dispatcher) {
 		if !member {
 			return nil, authErr(400, "CONTACT_MISSING")
 		}
+		if req.Suggest {
+			if err := requireSuggestHistory(ctx, st, viewerID, target.ID); err != nil {
+				return nil, err
+			}
+		}
 		sel, err := parseAvatarUploadRequest(req)
 		if err != nil {
 			return nil, err

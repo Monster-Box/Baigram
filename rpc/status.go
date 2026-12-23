@@ -31,19 +31,6 @@ func (d *Dispatcher) statusForUser(ctx context.Context, st *database.Store, u *d
 	return userStatusTL(d.userPresenceStatus(u))
 }
 
-func (d *Dispatcher) statusFor(ctx context.Context, st *database.Store, ownerID, viewerID int64) tg.UserStatusClass {
-	if ownerID == viewerID {
-		return d.statusForUser(ctx, st, &database.User{ID: ownerID}, viewerID)
-	}
-	u := &database.User{ID: ownerID}
-	if st != nil {
-		if row, err := st.GetUserByID(ctx, ownerID); err == nil && row != nil {
-			u = row
-		}
-	}
-	return d.statusForUser(ctx, st, u, viewerID)
-}
-
 func (d *Dispatcher) UserConnected(userID int64) {
 	if userID == 0 {
 		return

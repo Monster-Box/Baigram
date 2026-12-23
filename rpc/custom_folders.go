@@ -284,7 +284,7 @@ func (d *Dispatcher) customFolderDialogs(ctx context.Context, st *database.Store
 		hashes = append(hashes, dialogHashEntry{
 			peerID: pu.UserID, topID: int64(dlg.TopMessage), unread: dlg.UnreadCount,
 			readInbox: int64(dlg.ReadInboxMaxID), readOutbox: int64(dlg.ReadOutboxMaxID),
-			pinned: pinned, folderID: f.ID,
+			pinned: pinned, folderID: f.ID, ttlPeriod: dialogTTLOf(dlg),
 		})
 	}
 	return dialogs, messages, users, hashes, total, nil

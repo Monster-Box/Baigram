@@ -8,7 +8,7 @@ import (
 	"github.com/Monster-Box/Baigram/database"
 )
 
-func (d *Dispatcher) messageMediaTL(ctx context.Context, st *database.Store, kind string, id int64, flags int, viewerID int64) tg.MessageMediaClass {
+func (d *Dispatcher) messageMediaTL(ctx context.Context, st *database.Store, kind string, id int64, flags int, _ int64) tg.MessageMediaClass {
 	if id == 0 {
 		return nil
 	}

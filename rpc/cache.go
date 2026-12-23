@@ -92,7 +92,6 @@ type userPhotoCache struct {
 	mu    sync.Mutex
 	items map[int64]userPhotoEntry
 	epoch uint64
-	sf    singleflight.Group
 }
 
 type userPhotoEntry struct {
@@ -104,61 +103,9 @@ func newUserPhotoCache() *userPhotoCache {
 	return &userPhotoCache{items: make(map[int64]userPhotoEntry)}
 }
 
-func (c *userPhotoCache) get(ctx context.Context, st *database.Store, id int64) (int64, error) {
-	c.mu.Lock()
-	if e, ok := c.items[id]; ok && time.Now().Before(e.expires) {
-		photoID := e.photoID
-		c.mu.Unlock()
-		return photoID, nil
-	}
-	c.mu.Unlock()
-	v, err, _ := c.sf.Do(strconv.FormatInt(id, 10), func() (any, error) {
-		c.mu.Lock()
-		if e, ok := c.items[id]; ok && time.Now().Before(e.expires) {
-			photoID := e.photoID
-			c.mu.Unlock()
-			return photoID, nil
-		}
-		epoch := c.epoch
-		c.mu.Unlock()
-		photoID, err := st.GetUserPhotoID(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		c.mu.Lock()
-		if epoch == c.epoch {
-			if len(c.items) >= 4096 {
-				c.pruneLocked()
-			}
-			c.items[id] = userPhotoEntry{photoID: photoID, expires: time.Now().Add(mediaCacheTTL)}
-		}
-		c.mu.Unlock()
-		return photoID, nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	return v.(int64), nil
-}
-
 func (c *userPhotoCache) invalidate(id int64) {
 	c.mu.Lock()
 	c.epoch++
 	delete(c.items, id)
 	c.mu.Unlock()
-}
-
-func (c *userPhotoCache) pruneLocked() {
-	now := time.Now()
-	for id, e := range c.items {
-		if now.After(e.expires) {
-			delete(c.items, id)
-		}
-	}
-	for id := range c.items {
-		if len(c.items) < 4096 {
-			break
-		}
-		delete(c.items, id)
-	}
 }

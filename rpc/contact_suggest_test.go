@@ -280,6 +280,9 @@ func TestSuggestBirthdayServiceMessage(t *testing.T) {
 	bob := newTestUser(t, st, "SbB")
 	ctx := context.Background()
 	addContactAs(t, d, bob, alice, "Alice", "", "")
+	if _, err := st.SendMessage(ctx, bob.ID, alice.ID, "hi", int(time.Now().Unix())); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
 
 	birthday := tg.Birthday{Day: 9, Month: 12}
 	birthday.SetYear(2005)
@@ -396,6 +399,9 @@ func TestSuggestProfilePhotoServiceMessage(t *testing.T) {
 	alice := newTestUser(t, st, "SpA")
 	bob := newTestUser(t, st, "SpB")
 	addContactAs(t, d, alice, bob, "Bobby", "", "")
+	if _, err := st.SendMessage(context.Background(), bob.ID, alice.ID, "hi", int(time.Now().Unix())); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
 
 	savePart(t, d, testSession(alice.ID), 910001, contactPNG(t))
 	out, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.PhotosUploadContactProfilePhotoRequest{
@@ -446,6 +452,70 @@ func TestSuggestProfilePhotoServiceMessage(t *testing.T) {
 	full := fullUserOf(t, d, alice, bob)
 	if _, ok := full.FullUser.GetPersonalPhoto(); ok {
 		t.Fatalf("suggest created a personal photo override")
+	}
+}
+
+func TestSuggestRequiresExchangedMessages(t *testing.T) {
+	st := openTestStore(t)
+	d := newSuggestDispatcher(t, st)
+	alice := newTestUser(t, st, "EmA")
+	bob := newTestUser(t, st, "EmB")
+	ctx := context.Background()
+	addContactAs(t, d, alice, bob, "Bobby", "", "")
+
+	var rpcErr *tgerr.Error
+	birthday := tg.Birthday{Day: 9, Month: 12}
+	_, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.UsersSuggestBirthdayRequest{
+		ID:       &tg.InputUser{UserID: bob.ID, AccessHash: bob.AccessHash},
+		Birthday: birthday,
+	})
+	if !errors.As(err, &rpcErr) || rpcErr.Message != "BAD_REQUEST" {
+		t.Fatalf("empty-chat suggestBirthday err = %v", err)
+	}
+
+	savePart(t, d, testSession(alice.ID), 950001, contactPNG(t))
+	_, err = callRPCAsErr(t, d, testSession(alice.ID), &tg.PhotosUploadContactProfilePhotoRequest{
+		Suggest: true,
+		UserID:  &tg.InputUser{UserID: bob.ID, AccessHash: bob.AccessHash},
+		File:    &tg.InputFile{ID: 950001, Parts: 1, Name: "s.png"},
+	})
+	if !errors.As(err, &rpcErr) || rpcErr.Message != "BAD_REQUEST" {
+		t.Fatalf("empty-chat suggest photo err = %v", err)
+	}
+
+	var suggestions, msgs int
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM birthday_suggestions WHERE owner_id=? AND target_id=?`,
+		alice.ID, bob.ID).Scan(&suggestions); err != nil {
+		t.Fatalf("count birthday suggestions: %v", err)
+	}
+	if suggestions != 0 {
+		t.Fatalf("birthday suggestion persisted in empty chat: %d", suggestions)
+	}
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM messages WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?)`,
+		alice.ID, bob.ID, bob.ID, alice.ID).Scan(&msgs); err != nil {
+		t.Fatalf("count messages: %v", err)
+	}
+	if msgs != 0 {
+		t.Fatalf("suggest wrote %d messages in empty chat", msgs)
+	}
+
+	if _, err := st.SendMessage(ctx, bob.ID, alice.ID, "hello", int(time.Now().Unix())); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+	if _, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.UsersSuggestBirthdayRequest{
+		ID:       &tg.InputUser{UserID: bob.ID, AccessHash: bob.AccessHash},
+		Birthday: birthday,
+	}); err != nil {
+		t.Fatalf("suggestBirthday after message: %v", err)
+	}
+	if _, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.PhotosUploadContactProfilePhotoRequest{
+		Suggest: true,
+		UserID:  &tg.InputUser{UserID: bob.ID, AccessHash: bob.AccessHash},
+		File:    &tg.InputFile{ID: 950001, Parts: 1, Name: "s.png"},
+	}); err != nil {
+		t.Fatalf("suggest photo after message: %v", err)
 	}
 }
 
@@ -556,6 +626,9 @@ func TestAcceptSuggestedProfilePhoto(t *testing.T) {
 	ctx := context.Background()
 
 	addContactAs(t, d, alice, bob, "Bobby", "", "")
+	if _, err := st.SendMessage(ctx, alice.ID, bob.ID, "hi", int(time.Now().Unix())); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
 	savePart(t, d, testSession(alice.ID), 920001, contactPNG(t))
 	out, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.PhotosUploadContactProfilePhotoRequest{
 		Suggest: true,
@@ -713,6 +786,9 @@ func TestClaimRejectsProfilePhoto(t *testing.T) {
 	bob := newTestUser(t, st, "CpB")
 
 	addContactAs(t, d, alice, bob, "Bobby", "", "")
+	if _, err := st.SendMessage(context.Background(), bob.ID, alice.ID, "hi", int(time.Now().Unix())); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
 	savePart(t, d, testSession(alice.ID), 950001, contactPNG(t))
 	out, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.PhotosUploadContactProfilePhotoRequest{
 		Suggest: true,

@@ -248,7 +248,7 @@ func (d *Dispatcher) clearTouch(keyHex string) {
 	d.lastTouchMu.Unlock()
 }
 
-func (d *Dispatcher) touchAuthorization(ctx context.Context, sess *mtp.Session) {
+func (d *Dispatcher) touchAuthorization(_ context.Context, sess *mtp.Session) {
 	if d.store == nil || sess == nil {
 		return
 	}

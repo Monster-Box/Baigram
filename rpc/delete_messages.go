@@ -48,9 +48,19 @@ func registerDeleteMessagesHandler(d *Dispatcher) {
 		for _, id := range res.Deleted {
 			deletedIDs = append(deletedIDs, int(id))
 		}
-		actorPts := res.LastPts[viewerID]
+		actorDeletePts := res.DeletePts[viewerID]
+		if actorDeletePts == 0 {
+			actorDeletePts = res.LastPts[viewerID]
+		}
+		actorCorrections := 0
+		for _, c := range res.ReadCorrections {
+			if c.UserID == viewerID {
+				actorCorrections++
+			}
+		}
+		actorFinalPts := res.LastPts[viewerID]
 		sentToActor := d.pushToUser(viewerID, &tg.Updates{
-			Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: deletedIDs, Pts: actorPts, PtsCount: len(deletedIDs)}},
+			Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: deletedIDs, Pts: actorDeletePts, PtsCount: len(deletedIDs)}},
 			Users:   []tg.UserClass{},
 			Chats:   []tg.ChatClass{},
 			Date:    now,
@@ -61,7 +71,11 @@ func registerDeleteMessagesHandler(d *Dispatcher) {
 			d.history.invalidate(p, viewerID)
 			d.dialogs.invalidate(p)
 			if req.Revoke {
-				if pts, ok := res.LastPts[p]; ok {
+				pts, ok := res.DeletePts[p]
+				if !ok {
+					pts = res.LastPts[p]
+				}
+				if pts > 0 {
 					sentToPeer := d.pushToUser(p, &tg.Updates{
 						Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: deletedIDs, Pts: pts, PtsCount: len(deletedIDs)}},
 						Users:   []tg.UserClass{},
@@ -73,10 +87,29 @@ func registerDeleteMessagesHandler(d *Dispatcher) {
 				}
 			}
 		}
+		for _, c := range res.ReadCorrections {
+			d.history.invalidate(c.UserID, c.PeerID)
+			d.history.invalidate(c.PeerID, c.UserID)
+			d.dialogs.invalidate(c.UserID)
+			d.pushToUser(c.UserID, &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateReadHistoryInbox{
+					Peer:             &tg.PeerUser{UserID: c.PeerID},
+					MaxID:            c.MaxID,
+					StillUnreadCount: c.StillUnreadCount,
+					Pts:              c.Pts,
+					PtsCount:         1,
+				}},
+				Users: []tg.UserClass{},
+				Chats: []tg.ChatClass{},
+				Date:  now,
+				Seq:   0,
+			})
+		}
 		d.log.Debug("rpc: deleteMessages", "viewer", viewerID, "revoke", req.Revoke,
-			"ids", deletedIDs, "peers", res.Peers, "actor_pts", actorPts, "actor_sessions", sentToActor)
+			"ids", deletedIDs, "peers", res.Peers, "actor_pts", actorDeletePts,
+			"actor_final_pts", actorFinalPts, "actor_sessions", sentToActor)
 		d.dialogs.invalidate(viewerID)
-		return &tg.MessagesAffectedMessages{Pts: actorPts, PtsCount: len(deletedIDs)}, nil
+		return &tg.MessagesAffectedMessages{Pts: actorFinalPts, PtsCount: len(deletedIDs) + actorCorrections}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register deleteMessages", "err", err)
 	}
