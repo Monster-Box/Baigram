@@ -1,13 +1,4 @@
-<div align="center">
-  <table>
-    <tr>
-      <td><img src="view/baigram.png" alt="BaiGram" width="96"></td>
-      <td><h1>BaiGram</h1></td>
-    </tr>
-  </table>
-</div>
-
-
+<img src="view/bar.jpg" alt="简介">
 
 # BaiGram 服务器
 
