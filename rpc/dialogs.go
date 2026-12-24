@@ -105,11 +105,24 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 	for i := range rows {
 		r := &rows[i]
 		lastPts = int(r.Pts)
-		if r.Kind >= database.UpdateKindNewMessage && r.Kind <= database.UpdateKindDialogPin && r.PeerID > 0 {
+		if r.Kind >= database.UpdateKindNewMessage && r.Kind <= database.UpdateKindDialogPin && r.PeerID > 0 &&
+			r.Kind != database.UpdateKindNewMessage && r.Kind != database.UpdateKindEdit &&
+			r.Kind != database.UpdateKindReadInbox && r.Kind != database.UpdateKindReadOutbox &&
+			r.Kind != database.UpdateKindDelete {
+			// NewMessage/Edit/Delete/ReadInbox/ReadOutbox mark their peers only
+			// after the message is known to be visible, otherwise hidden
+			// messages leak their peer here.
 			seen[r.PeerID] = true
 		}
 		switch r.Kind {
 		case database.UpdateKindNewMessage:
+			hidden, herr := st.MessageHiddenForAuthKey(ctx, r.MessageID)
+			if herr != nil {
+				return nil, herr
+			}
+			if hidden {
+				continue
+			}
 			msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
 			if gerr != nil {
 				otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
@@ -128,6 +141,14 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 				seen[id] = true
 			}
 		case database.UpdateKindEdit:
+			// A message invisible to this key must not surface even as an id.
+			hidden, herr := st.MessageHiddenForAuthKey(ctx, r.MessageID)
+			if herr != nil {
+				return nil, herr
+			}
+			if hidden {
+				continue
+			}
 			msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
 			if gerr != nil {
 				otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
@@ -146,23 +167,67 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 				seen[id] = true
 			}
 		case database.UpdateKindDelete:
+			hidden, herr := st.MessageHiddenForAuthKey(ctx, r.MessageID)
+			if herr != nil {
+				return nil, herr
+			}
+			if hidden {
+				continue
+			}
+			seen[r.PeerID] = true
 			otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindReadInbox:
-			// written by @showurl
+			// Read state is shared per user; clamp the boundary to what this
+			// device can actually see so hidden ids never appear in MaxID.
+			maxID := r.MessageID
+			hidden, herr := st.MessageHiddenForAuthKey(ctx, maxID)
+			if herr != nil {
+				return nil, herr
+			}
+			if hidden {
+				visibleMax, merr := st.MaxVisibleMessageIDAt(ctx, viewerID, r.PeerID, maxID)
+				if merr != nil {
+					return nil, merr
+				}
+				if visibleMax <= 0 {
+					continue
+				}
+				maxID = visibleMax
+			}
+			seen[r.PeerID] = true
 			stillUnread := 0
-			if len(r.Payload) > 0 {
+			if len(r.Payload) > 0 && maxID == r.MessageID {
 				var p struct {
 					StillUnread int `json:"still_unread"`
 				}
 				if err := json.Unmarshal(r.Payload, &p); err == nil {
 					stillUnread = p.StillUnread
 				}
-			} else if n, uerr := st.UnreadCount(ctx, viewerID, r.PeerID, r.MessageID); uerr == nil {
+			} else if n, uerr := st.UnreadCount(ctx, viewerID, r.PeerID, maxID); uerr == nil {
 				stillUnread = n
 			}
-			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), StillUnreadCount: stillUnread, Pts: int(r.Pts), PtsCount: 1})
+			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(maxID), StillUnreadCount: stillUnread, Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindReadOutbox:
-			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(r.MessageID), Pts: int(r.Pts), PtsCount: 1})
+			// Like ReadInbox, the outbox boundary is shared per user; clamp it
+			// to the largest message visible to this key at or below the
+			// recorded boundary so hidden ids never leak through MaxID.
+			maxID := r.MessageID
+			hidden, herr := st.MessageHiddenForAuthKey(ctx, maxID)
+			if herr != nil {
+				return nil, herr
+			}
+			if hidden {
+				visibleMax, merr := st.MaxVisibleMessageIDAt(ctx, viewerID, r.PeerID, maxID)
+				if merr != nil {
+					return nil, merr
+				}
+				if visibleMax <= 0 {
+					continue
+				}
+				maxID = visibleMax
+			}
+			seen[r.PeerID] = true
+			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(maxID), Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindDialogPin:
 			folderID := int(r.MessageID >> 1)
 			pinUpd := &tg.UpdateDialogPinned{Peer: &tg.DialogPeer{Peer: &tg.PeerUser{UserID: r.PeerID}}}

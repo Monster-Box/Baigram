@@ -70,10 +70,13 @@ type queryRower interface {
 
 func dialogExists(ctx context.Context, q queryRower, ownerID, peerID int64) (bool, error) {
 	var one int
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{ownerID, peerID, peerID, ownerID, ownerID}
+	args = append(args, afArgs...)
 	err := q.QueryRowContext(ctx,
 		`SELECT 1 FROM messages m
-		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`+hiddenFilter+` LIMIT 1`,
-		ownerID, peerID, peerID, ownerID, ownerID).Scan(&one)
+		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`+hiddenFilter+af+` LIMIT 1`,
+		args...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -442,16 +445,19 @@ type DialogListFilter struct {
 
 // dialog tops in folder newest first
 func (s *Store) GetDialogsPageFiltered(ctx context.Context, userID int64, f DialogListFilter) ([]Message, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m2")
 	q := `SELECT ` + messageCols + ` FROM messages m
 		JOIN (
 			SELECT CASE WHEN m2.from_id=? THEN m2.to_id ELSE m2.from_id END AS peer, MAX(m2.id) AS mid
 			FROM messages m2
-			WHERE (m2.from_id=? OR m2.to_id=?)` + hiddenFilterM2 + `
+			WHERE (m2.from_id=? OR m2.to_id=?)` + hiddenFilterM2 + af + `
 			GROUP BY peer
 		) t ON m.id=t.mid
 		LEFT JOIN dialog_meta dm ON dm.owner_id=? AND dm.peer_id=t.peer
 		WHERE 1=1`
-	args := []any{userID, userID, userID, userID, userID}
+	args := []any{userID, userID, userID, userID}
+	args = append(args, afArgs...)
+	args = append(args, userID)
 	if f.FolderID == FolderMain {
 		q += ` AND (dm.folder_id IS NULL OR dm.folder_id=0)`
 	} else {
@@ -481,11 +487,12 @@ func (s *Store) GetDialogsPageFiltered(ctx context.Context, userID int64, f Dial
 
 // count dialogs in folder
 func (s *Store) CountDialogsFiltered(ctx context.Context, userID int64, folderID int, excludePinned bool) (int, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
 	q := `SELECT COUNT(*) FROM (
 			SELECT CASE WHEN m.from_id=? THEN m.to_id ELSE m.from_id END AS peer
 			FROM messages m
 			LEFT JOIN dialog_meta dm ON dm.owner_id=? AND dm.peer_id=(CASE WHEN m.from_id=? THEN m.to_id ELSE m.from_id END)
-			WHERE (m.from_id=? OR m.to_id=?)` + hiddenFilter + `
+			WHERE (m.from_id=? OR m.to_id=?)` + hiddenFilter + af + `
 			AND ` + folderCondition(folderID) + (func() string {
 		if excludePinned {
 			return ` AND (dm.pinned IS NULL OR dm.pinned=0)`
@@ -494,6 +501,7 @@ func (s *Store) CountDialogsFiltered(ctx context.Context, userID int64, folderID
 	})() + `
 			GROUP BY peer) x`
 	args := []any{userID, userID, userID, userID, userID, userID}
+	args = append(args, afArgs...)
 	if folderID != FolderMain {
 		args = append(args, folderID)
 	}
@@ -504,12 +512,15 @@ func (s *Store) CountDialogsFiltered(ctx context.Context, userID int64, folderID
 
 // UnreadByPeer unread incoming count per peer
 func (s *Store) UnreadByPeer(ctx context.Context, viewerID int64) (map[int64]int, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{viewerID, viewerID, viewerID, viewerID}
+	args = append(args, afArgs...)
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT m.from_id, COUNT(*) FROM messages m
 		 LEFT JOIN dialog_read dr ON dr.owner_id=? AND dr.peer_id=m.from_id
 		 WHERE m.to_id=? AND m.from_id<>? AND m.id > COALESCE(dr.read_inbox_max_id,0)
-		   AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)
-		 GROUP BY m.from_id`, viewerID, viewerID, viewerID, viewerID)
+		   AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)`+af+`
+		 GROUP BY m.from_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -528,15 +539,17 @@ func (s *Store) UnreadByPeer(ctx context.Context, viewerID int64) (map[int64]int
 
 // latest message per peer all folders
 func (s *Store) AllDialogTops(ctx context.Context, userID int64, limit int) ([]Message, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m2")
 	q := `SELECT ` + messageCols + ` FROM messages m
 		JOIN (
 			SELECT CASE WHEN from_id=? THEN to_id ELSE from_id END AS peer, MAX(id) AS mid
 			FROM messages m2
-			WHERE (from_id=? OR to_id=?)` + hiddenFilterM2 + `
+			WHERE (from_id=? OR to_id=?)` + hiddenFilterM2 + af + `
 			GROUP BY peer
 		) t ON m.id=t.mid
 		ORDER BY m.id DESC`
 	args := []any{userID, userID, userID, userID}
+	args = append(args, afArgs...)
 	if limit > 0 {
 		q += ` LIMIT ?`
 		args = append(args, limit)
@@ -552,14 +565,17 @@ func (s *Store) AllDialogTops(ctx context.Context, userID int64, limit int) ([]M
 // unread peers and messages in archive
 func (s *Store) CountArchiveUnread(ctx context.Context, userID int64) (int, int, error) {
 	var peers, messages int
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{userID, userID, userID, userID, userID, userID}
+	args = append(args, afArgs...)
 	err := s.DB.QueryRowContext(ctx,
 		`SELECT COUNT(DISTINCT m.from_id), COUNT(*) FROM messages m
 		 JOIN dialog_meta dm ON dm.owner_id=? AND dm.peer_id=m.from_id AND dm.folder_id=1
 		 LEFT JOIN dialog_read dr ON dr.owner_id=? AND dr.peer_id=m.from_id
 		 WHERE m.to_id=? AND m.id > COALESCE(dr.read_inbox_max_id,0)
 		   AND EXISTS (SELECT 1 FROM messages x WHERE ((x.from_id=? AND x.to_id=m.from_id) OR (x.from_id=m.from_id AND x.to_id=?)))
-		   AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)`,
-		userID, userID, userID, userID, userID, userID).Scan(&peers, &messages)
+		   AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)`+af,
+		args...).Scan(&peers, &messages)
 	if err != nil {
 		return 0, 0, err
 	}

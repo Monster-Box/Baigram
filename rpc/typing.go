@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
 )
@@ -56,7 +57,13 @@ func registerTypingHandlers(d *Dispatcher) {
 			Date:  int(time.Now().Unix()),
 			Seq:   0,
 		}
-		pushed := d.pushToUser(peer.ID, upd)
+		var pushed int
+		if interaction, ok := action.(*tg.SendMessageEmojiInteraction); ok && interaction != nil {
+			// 只有能够查看该消息的设备才能接收到更新 默认拒绝
+			pushed = d.pushMessageUpdateToUser(ctx, st, peer.ID, int64(interaction.MsgID), upd)
+		} else {
+			pushed = d.pushToUser(peer.ID, upd)
+		}
 		//fix: click animation debugging
 		switch a := action.(type) {
 		case *tg.SendMessageEmojiInteraction:
@@ -108,39 +115,24 @@ func registerTypingHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		unread, err := st.UnreadCount(ctx, viewerID, peer.ID, maxID)
-		if err != nil {
-			return nil, err
-		}
-		d.pushToUser(viewerID, &tg.Updates{
-			Updates: []tg.UpdateClass{
-				&tg.UpdateReadHistoryInbox{
-					Peer:             &tg.PeerUser{UserID: peer.ID},
-					MaxID:            int(maxID),
-					StillUnreadCount: unread,
-					Pts:              ownerPts,
-					PtsCount:         1,
-				},
-			},
-			Users: []tg.UserClass{},
-			Chats: []tg.ChatClass{},
-			Date:  now,
-			Seq:   0,
-		})
+		d.pushReadInboxUpdateToUser(ctx, st, viewerID, peer.ID, maxID, ownerPts, now)
 		if peer.ID != viewerID {
-			d.pushToUser(peer.ID, &tg.Updates{
-				Updates: []tg.UpdateClass{
-					&tg.UpdateReadHistoryOutbox{
-						Peer:     &tg.PeerUser{UserID: viewerID},
-						MaxID:    int(maxID),
-						Pts:      peerPts,
-						PtsCount: 1,
+			//按设备进行过滤
+			d.pushReadBoundaryToUser(ctx, st, peer.ID, viewerID, maxID, func(bound int64) bin.Object {
+				return &tg.Updates{
+					Updates: []tg.UpdateClass{
+						&tg.UpdateReadHistoryOutbox{
+							Peer:     &tg.PeerUser{UserID: viewerID},
+							MaxID:    int(bound),
+							Pts:      peerPts,
+							PtsCount: 1,
+						},
 					},
-				},
-				Users: []tg.UserClass{},
-				Chats: []tg.ChatClass{},
-				Date:  now,
-				Seq:   0,
+					Users: []tg.UserClass{},
+					Chats: []tg.ChatClass{},
+					Date:  now,
+					Seq:   0,
+				}
 			})
 		}
 		d.history.invalidate(viewerID, peer.ID)

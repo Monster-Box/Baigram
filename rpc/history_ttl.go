@@ -4,6 +4,7 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/gotd/td/layerx"
@@ -27,6 +28,7 @@ const (
 	expirySweepBaseInterval = time.Second
 	expirySweepMaxIdle      = 5 * time.Second
 	expirySweepTimeout      = 10 * time.Second
+	expiryVisibilityCleanupInterval = time.Minute
 )
 
 func validHistoryTTLPeriod(period int) bool {
@@ -92,6 +94,9 @@ func registerHistoryTTLHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if peer.ID == OfficialUserID && req.Period > 0 {
+			return nil, authErr(400, tg.ErrPeerIDInvalid)
+		}
 		if peer.ID != viewerID {
 			// Only existing chats (contact or any exchanged message) may have
 			// their auto-delete setting changed; this prevents writing TTL rows
@@ -114,6 +119,9 @@ func registerHistoryTTLHandlers(d *Dispatcher) {
 		changed, svc, svcFromPts, svcToPts, err := st.SetChatHistoryTTLWithService(ctx,
 			viewerID, peer.ID, req.Period, int(layerx.SymMessageActionSetMessagesTTL), now)
 		if err != nil {
+			if errors.Is(err, database.ErrOfficialHistoryTTLForbidden) {
+				return nil, authErr(400, tg.ErrPeerIDInvalid)
+			}
 			return nil, err
 		}
 		if !changed {
@@ -203,32 +211,10 @@ func (d *Dispatcher) SweepExpiredMessages(ctx context.Context) (int, error) {
 			d.pins.invalidate(pair[1], pair[0])
 		}
 		for _, del := range res.Deletions {
-			d.pushToUser(del.UserID, &tg.Updates{
-				Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{
-					Messages: []int{int(del.MsgID)},
-					Pts:      del.Pts,
-					PtsCount: 1,
-				}},
-				Users: []tg.UserClass{},
-				Chats: []tg.ChatClass{},
-				Date:  now,
-				Seq:   0,
-			})
+			d.pushDeleteUpdatesToUser(ctx, st, del.UserID, []int{int(del.MsgID)}, del.Pts, now)
 		}
 		for _, corr := range res.ReadCorrections {
-			d.pushToUser(corr.UserID, &tg.Updates{
-				Updates: []tg.UpdateClass{&tg.UpdateReadHistoryInbox{
-					Peer:             &tg.PeerUser{UserID: corr.PeerID},
-					MaxID:            corr.MaxID,
-					StillUnreadCount: corr.StillUnreadCount,
-					Pts:              corr.Pts,
-					PtsCount:         1,
-				}},
-				Users: []tg.UserClass{},
-				Chats: []tg.ChatClass{},
-				Date:  now,
-				Seq:   0,
-			})
+			d.pushReadInboxUpdateToUser(ctx, st, corr.UserID, corr.PeerID, int64(corr.MaxID), corr.Pts, now)
 		}
 		if sweepErr != nil {
 			return total, sweepErr
@@ -240,11 +226,12 @@ func (d *Dispatcher) SweepExpiredMessages(ctx context.Context) (int, error) {
 	return total, nil
 }
 
-//exptimes
+// exptimes
 func (d *Dispatcher) RunExpiredMessageSweeper(ctx context.Context) {
 	backoff := expirySweepBaseInterval
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	lastVisibilityCleanup := time.Time{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -253,6 +240,15 @@ func (d *Dispatcher) RunExpiredMessageSweeper(ctx context.Context) {
 		}
 		sweepCtx, cancel := context.WithTimeout(ctx, expirySweepTimeout)
 		n, err := d.SweepExpiredMessages(sweepCtx)
+		if err == nil && time.Since(lastVisibilityCleanup) >= expiryVisibilityCleanupInterval {
+			if st, serr := authStore(d); serr == nil {
+				if _, cerr := st.CleanupOrphanMessageVisibility(sweepCtx, 500); cerr != nil {
+					d.log.Warn("rpc: cleanup orphan message visibility", "err", cerr)
+				} else {
+					lastVisibilityCleanup = time.Now()
+				}
+			}
+		}
 		cancel()
 		if err != nil {
 			d.log.Warn("rpc: expire messages", "err", err)

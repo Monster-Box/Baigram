@@ -84,6 +84,13 @@ type SendMessageRequest struct {
 	// messageActionSetMessagesTTL service message (with this action) is
 	// inserted in the same transaction before this message.
 	AutoTTLAction int
+	// VisibleForAuthKeys, when non-nil, restricts the message to the listed
+	// session auth keys: every other device, including ones that log in later,
+	// never sees it (e.g. the New Login notice, visible only to devices that
+	// were already authorized before that login). The list must be non-empty
+	// and must include the sender's own auth key; an empty non-nil list writes
+	// no restriction rows and therefore falls back to visible-to-all.
+	VisibleForAuthKeys []string
 }
 
 // SendMessageResult carries the persisted message plus any auto-TTL service
@@ -211,6 +218,9 @@ func (s *Store) sendMessageExPtsOnce(ctx context.Context, req SendMessageRequest
 			}
 		}
 	}
+	if isOfficialConversation(req.FromID, req.ToID) {
+		ttlPeriod = 0
+	}
 	expiresAt := 0
 	if ttlPeriod > 0 {
 		expiresAt = req.Date + ttlPeriod
@@ -256,6 +266,16 @@ func (s *Store) sendMessageExPtsOnce(ctx context.Context, req SendMessageRequest
 	id, err := res.LastInsertId()
 	if err != nil {
 		return nil, err
+	}
+	for _, rawKey := range req.VisibleForAuthKeys {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		if key == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT IGNORE INTO message_auth_key_visible (message_id, auth_key_id) VALUES (?,?)`, id, key); err != nil {
+			return nil, err
+		}
 	}
 	firstID, secondID := req.FromID, req.ToID
 	if secondID != firstID && secondID < firstID {
@@ -396,10 +416,14 @@ func (s *Store) GetUserState(ctx context.Context, userID int64) (pts, seq, date 
 }
 
 func (s *Store) MessagesSince(ctx context.Context, userID, pts int64, limit int) ([]Message, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{userID, userID, pts}
+	args = append(args, afArgs...)
+	args = append(args, limit)
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT `+messageCols+` FROM messages
-		 WHERE (from_id=? OR to_id=?) AND id > ? ORDER BY id LIMIT ?`,
-		userID, userID, pts, limit)
+		`SELECT `+messageColsM+` FROM messages m
+		 WHERE (m.from_id=? OR m.to_id=?) AND m.id > ?`+af+` ORDER BY m.id LIMIT ?`,
+		args...)
 	if err != nil {
 		return nil, err
 	}
@@ -454,9 +478,11 @@ func (s *Store) historyBackward(ctx context.Context, userID, peerID int64, offse
 	if maxID > 0 && (upper == 0 || maxID < upper) {
 		upper = maxID
 	}
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
 	q := `SELECT ` + messageCols + ` FROM messages m
-		WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter
+		WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter + af
 	args := []any{userID, peerID, peerID, userID, userID}
+	args = append(args, afArgs...)
 	if upper > 0 {
 		q += ` AND m.id < ?`
 		args = append(args, upper)
@@ -472,9 +498,11 @@ func (s *Store) historyBackward(ctx context.Context, userID, peerID int64, offse
 }
 
 func (s *Store) historyForward(ctx context.Context, userID, peerID int64, offsetID, count int, inclusive bool) ([]Message, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
 	q := `SELECT ` + messageCols + ` FROM messages m
-		WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter
+		WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter + af
 	args := []any{userID, peerID, peerID, userID, userID}
+	args = append(args, afArgs...)
 	if offsetID > 0 {
 		if inclusive {
 			q += ` AND m.id >= ?`
@@ -555,6 +583,11 @@ type ServiceMessageRequest struct {
 	// NoTTL keeps the service message outside the conversation's auto-delete
 	// timer (used by the messageActionSetMessagesTTL announcements).
 	NoTTL bool
+	// VisibleForAuthKeys, when non-nil, restricts the service message to the
+	// listed session auth keys, same semantics as SendMessageRequest: an empty
+	// non-nil list falls back to visible-to-all, so callers that must hide the
+	// message from everyone should not create it at all.
+	VisibleForAuthKeys []string
 }
 
 func (s *Store) AddServiceMessage(ctx context.Context, fromID, toID int64, action int, replyTo int64, date int) (*Message, int, int, error) {
@@ -588,6 +621,9 @@ func addServiceMessageTx(ctx context.Context, tx *sql.Tx, req ServiceMessageRequ
 			return nil, 0, 0, err
 		}
 	}
+	if isOfficialConversation(req.FromID, req.ToID) {
+		ttlPeriod = 0
+	}
 	expiresAt := 0
 	if ttlPeriod > 0 {
 		expiresAt = req.Date + ttlPeriod
@@ -603,6 +639,16 @@ func addServiceMessageTx(ctx context.Context, tx *sql.Tx, req ServiceMessageRequ
 	id, err := res.LastInsertId()
 	if err != nil {
 		return nil, 0, 0, err
+	}
+	for _, rawKey := range req.VisibleForAuthKeys {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		if key == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT IGNORE INTO message_auth_key_visible (message_id, auth_key_id) VALUES (?,?)`, id, key); err != nil {
+			return nil, 0, 0, err
+		}
 	}
 	firstID, secondID := req.FromID, req.ToID
 	if secondID != firstID && secondID < firstID {
@@ -640,10 +686,13 @@ func addServiceMessageTx(ctx context.Context, tx *sql.Tx, req ServiceMessageRequ
 }
 
 func (s *Store) GetMessageInConv(ctx context.Context, userID, peerID, msgID int64) (*Message, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{msgID, userID, peerID, peerID, userID, userID}
+	args = append(args, afArgs...)
 	row := s.DB.QueryRowContext(ctx,
 		`SELECT `+messageCols+` FROM messages m
-		 WHERE m.id=? AND ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`+hiddenFilter,
-		msgID, userID, peerID, peerID, userID, userID)
+		 WHERE m.id=? AND ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`+hiddenFilter+af,
+		args...)
 	return scanMessage(row)
 }
 
@@ -658,8 +707,10 @@ func (s *Store) GetMessagesInConv(ctx context.Context, userID int64, ids []int64
 		args = append(args, id)
 	}
 	args = append(args, userID, userID, userID)
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args = append(args, afArgs...)
 	q := `SELECT ` + messageCols + ` FROM messages m
-		WHERE m.id IN (` + strings.Join(ph, ",") + `) AND (m.from_id=? OR m.to_id=?)` + hiddenFilter + ` ORDER BY m.id`
+		WHERE m.id IN (` + strings.Join(ph, ",") + `) AND (m.from_id=? OR m.to_id=?)` + hiddenFilter + af + ` ORDER BY m.id`
 	rows, err := s.DB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -677,8 +728,10 @@ func (s *Store) SearchMessages(ctx context.Context, userID, peerID int64, query 
 	}
 	// Service messages store JSON/text payloads (theme, wallpaper, etc.) in
 	// messages.text; they must never surface in message search results.
-	base += ` WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter + ` AND m.service_action=0`
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	base += ` WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter + af + ` AND m.service_action=0`
 	args = append(args, userID, peerID, peerID, userID, userID)
+	args = append(args, afArgs...)
 	if query != "" {
 		base += ` AND m.text LIKE ?`
 		args = append(args, "%"+escapeLike(query)+"%")

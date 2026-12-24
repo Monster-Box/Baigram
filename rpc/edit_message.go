@@ -80,8 +80,8 @@ func (d *Dispatcher) editRegularMessage(ctx context.Context, st *database.Store,
 			Chats: []tg.ChatClass{},
 			Date:  now,
 		}
-		d.pushToUser(peer.ID, peerUpdates)
+		d.pushMessageUpdateToUser(ctx, st, peer.ID, msg.ID, peerUpdates)
 	}
-	d.pushToUser(viewerID, editorUpdates)
+	d.pushMessageUpdateToUser(ctx, st, viewerID, msg.ID, editorUpdates)
 	return editorUpdates, nil
 }

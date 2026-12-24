@@ -46,6 +46,11 @@ func isPreLogin(sym layerx.Sym) bool {
 		layerx.SymHelpGetTimezonesList,
 		layerx.SymHelpGetTermsOfServiceUpdate, // 客户端一直发这个该死的 妈的测试日志都被污染了
 		layerx.SymAuthSendCode,
+		layerx.SymAuthResendCode, //重发验证码 type: 高级版sms 普通用户device
+		layerx.SymAuthCancelCode, //取消验证码
+		layerx.SymAuthReportMissingCode, // 报告验证码未收到
+		layerx.SymAuthExportLoginToken,
+		layerx.SymAuthImportLoginToken,
 		layerx.SymAuthSignIn,
 		layerx.SymAuthSignUp,
 		layerx.SymAuthBindTempAuthKey,

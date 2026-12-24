@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
@@ -125,7 +126,7 @@ func TestGetAuthorizationsOnlyOwnRows(t *testing.T) {
 	}
 }
 
-func TestResetAuthorizationRevokesTargetKeepsKey(t *testing.T) {
+func TestResetAuthorizationRemovesTargetKeyTree(t *testing.T) {
 	d, st := newAuthzDispatcher(t)
 	ctx := context.Background()
 	alice := newTestUser(t, st, "AuthA")
@@ -140,6 +141,13 @@ func TestResetAuthorizationRevokesTargetKeepsKey(t *testing.T) {
 		t.Fatalf("upsert target: %v", err)
 	}
 	insertAuthKeyRow(t, st, targetKey, alice.ID)
+	tmpSess, tmpKey := authTestKeyedSession(t, alice.ID)
+	if err := st.SaveAuthKey(ctx, tmpKey, tmpSess.AuthKey.AuthKey, 0, mtp.AuthKeyTypeTemp, 0, 0, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatalf("save temp key: %v", err)
+	}
+	if err := st.SaveTempBinding(ctx, tmpKey, targetKey, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatalf("save temp binding: %v", err)
+	}
 	d.putAuthz(curKey, authzEntry{userID: alice.ID})
 	d.putAuthz(targetKey, authzEntry{userID: alice.ID, hash: targetHash})
 	d.authzReady.Store(true)
@@ -158,8 +166,27 @@ func TestResetAuthorizationRevokesTargetKeepsKey(t *testing.T) {
 		`SELECT COUNT(*) FROM auth_keys WHERE auth_key_id=?`, targetKey).Scan(&keys); err != nil {
 		t.Fatalf("count key: %v", err)
 	}
-	if keys != 1 {
-		t.Fatalf("auth_keys rows = %d, want 1 (protocol key must survive)", keys)
+	if keys != 0 {
+		t.Fatalf("auth_keys rows = %d, want 0 (key tree must be removed)", keys)
+	}
+	for _, key := range []string{targetKey, tmpKey} {
+		if revoked, err := st.IsAuthKeyRevoked(ctx, key); err != nil || !revoked {
+			t.Fatalf("%s tombstone = %v, err=%v; want revoked", key, revoked, err)
+		}
+		var tempRows int
+		if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_keys WHERE auth_key_id=?`, key).Scan(&tempRows); err != nil {
+			t.Fatalf("count temp key: %v", err)
+		}
+		if tempRows != 0 {
+			t.Fatalf("auth_keys rows for %s = %d, want 0", key, tempRows)
+		}
+	}
+	var binds int
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM temp_key_bindings WHERE perm_auth_key_id=? OR temp_auth_key_id=?`, targetKey, tmpKey).Scan(&binds); err != nil {
+		t.Fatalf("count temp bindings: %v", err)
+	}
+	if binds != 0 {
+		t.Fatalf("temp bindings survived revoke: %d", binds)
 	}
 	if d.authorizedSession(targetSess) {
 		t.Fatal("revoked session still authorized")

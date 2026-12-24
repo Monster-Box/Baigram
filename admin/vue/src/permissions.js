@@ -18,6 +18,12 @@ export const navigation = [
     permission: 'calls',
   },
   {
+    path: '/auth-reports',
+    title: '验证码上报',
+    icon: 'Bell',
+    permission: 'auth_reports',
+  },
+  {
     path: '/wallpapers',
     title: '默认壁纸',
     icon: 'Picture',

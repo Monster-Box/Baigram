@@ -69,14 +69,15 @@ func (d *Dispatcher) pushNewAuthorization(userID int64, keys []string, upd *tg.U
 	}
 }
 
-// registerNewAuthorization asks sessions older than the confirm window to confirm a fresh login.
+// registerNewAuthorization asks eligible sessions (confirmed, or logged in
+// longer than the confirm window) to confirm a fresh login.
 func (d *Dispatcher) registerNewAuthorization(ctx context.Context, st *database.Store, userID int64, keyHex string) {
 	if d.confirmWindow <= 0 {
 		return
 	}
-	old, err := st.OldAuthorizations(ctx, userID, keyHex, time.Now().Add(-d.confirmWindow))
+	old, err := st.PromptAuthorizations(ctx, userID, keyHex, time.Now().Add(-d.confirmWindow))
 	if err != nil {
-		d.log.Warn("rpc: load old authorizations", "user_id", userID, "err", err)
+		d.log.Warn("rpc: load prompt authorizations", "user_id", userID, "err", err)
 		return
 	}
 	if len(old) == 0 {

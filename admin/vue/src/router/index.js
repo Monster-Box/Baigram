@@ -9,6 +9,7 @@ import Applications from '../views/Applications.vue'
 import DefaultWallpapers from '../views/DefaultWallpapers.vue'
 import Users from '../views/Users.vue'
 import CallRatings from '../views/CallRatings.vue'
+import AuthReports from '../views/AuthReports.vue'
 
 const routes = [
   { path: '/', redirect: '/home' },
@@ -53,6 +54,12 @@ const routes = [
     name: 'calls',
     component: CallRatings,
     meta: { title: '通话评价', permission: 'calls' },
+  },
+  {
+    path: '/auth-reports',
+    name: 'auth-reports',
+    component: AuthReports,
+    meta: { title: '验证码上报', permission: 'auth_reports' },
   },
   { path: '/:pathMatch(.*)*', redirect: '/home' },
 ]

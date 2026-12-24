@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
@@ -60,9 +61,8 @@ func TestOnAuthorizationRevokedClosesConnsAndSessions(t *testing.T) {
 	if sess.UserID() != 0 || sess.IdentityKeyHex() != "" {
 		t.Fatalf("revoked session still bound: user=%d identity=%q", sess.UserID(), sess.IdentityKeyHex())
 	}
-	//会话保留, 重连吃401; 回收由延迟定时器负责
-	if _, err := mgr.GetSessionByAuthKeyID(sess.AuthKeyIDBytes()); err != nil {
-		t.Fatal("revoked session should stay until delayed cleanup")
+	if _, err := mgr.GetSessionByAuthKeyID(sess.AuthKeyIDBytes()); err == nil {
+		t.Fatal("revoked session must be removed from session manager immediately")
 	}
 }
 
@@ -99,5 +99,62 @@ func TestRevokedSessionGetsUnauthorized(t *testing.T) {
 	}
 	if msg := rpcErrorMessage(out); msg != "AUTH_KEY_UNREGISTERED" {
 		t.Fatalf("revoked session message = %q, want AUTH_KEY_UNREGISTERED", msg)
+	}
+}
+
+func newTempTestSession(t *testing.T) *mtp.Session {
+	t.Helper()
+	key := make([]byte, 256)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("rand temp key: %v", err)
+	}
+	id, _ := mtp.AuthKeyIDFromKey(key)
+	info := mtp.NewAuthKeyInfoWithSalt(id, key, mtp.AuthKeyTypeTemp, 1)
+	if info == nil {
+		t.Fatal("temp auth key info")
+	}
+	info.ExpiresAt = time.Now().Add(time.Hour).Unix()
+	return mtp.NewSession(info)
+}
+
+func TestLoginFallbackRejectsStaleOrRevokedKeys(t *testing.T) {
+	st := openTestStore(t)
+	d := newAuthFlowDispatcher(t, st)
+	d.SetSessions(mtp.NewSessionManager())
+	ctx := context.Background()
+	u := newTestUser(t, st, "RevF")
+	t.Cleanup(func() {
+		canonical, _ := normalizePhone(u.Phone)
+		_ = st.Redis.Del(ctx, "auth:sendcode:phone:"+canonical, "auth:sendcode:ip:unknown", "auth:sendcode:global").Err()
+	})
+
+	// Temp key without a valid perm binding must get 401, not INTERNAL.
+	code, hash, err := st.SaveCode(ctx, u.Phone, true)
+	if err != nil {
+		t.Fatalf("save code: %v", err)
+	}
+	tmpSess := newTempTestSession(t)
+	_, err = callRPCAsErr(t, d, tmpSess, &tg.AuthSignInRequest{
+		PhoneNumber: u.Phone, PhoneCodeHash: hash, PhoneCode: code,
+	})
+	requireRPCError(t, err, "AUTH_KEY_UNREGISTERED")
+
+	// A tombstoned permanent key must not be resurrected by login.
+	permSess := newAuthTestSession(t)
+	permKey := normalizeKeyHex(permSess.AuthKey.AuthKeyIDHex())
+	if _, err := st.DB.ExecContext(ctx,
+		`INSERT INTO revoked_auth_keys (auth_key_id, user_id, revoked_at) VALUES (?,?,NOW())`, permKey, u.ID); err != nil {
+		t.Fatalf("insert tombstone: %v", err)
+	}
+	code, hash, err = st.SaveCode(ctx, u.Phone, true)
+	if err != nil {
+		t.Fatalf("save code 2: %v", err)
+	}
+	_, err = callRPCAsErr(t, d, permSess, &tg.AuthSignInRequest{
+		PhoneNumber: u.Phone, PhoneCodeHash: hash, PhoneCode: code,
+	})
+	requireRPCError(t, err, "AUTH_KEY_UNREGISTERED")
+	if _, found, err := st.AuthorizationByKey(ctx, permKey); err != nil || found {
+		t.Fatalf("revoked key login created authorization: found=%v err=%v", found, err)
 	}
 }

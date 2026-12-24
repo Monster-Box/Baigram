@@ -127,10 +127,52 @@ func (s *Store) PruneStaleAuthArtifacts(ctx context.Context) (int64, error) {
 	}
 	n, _ := res.RowsAffected()
 	total += n
+	//清理绑定到已撤销和不存在的perm key的临时key与绑定
+	res, err = s.DB.ExecContext(ctx, `
+		DELETE k FROM auth_keys k
+		JOIN temp_key_bindings b ON b.temp_auth_key_id = k.auth_key_id
+		LEFT JOIN auth_keys p ON p.auth_key_id = b.perm_auth_key_id
+		LEFT JOIN revoked_auth_keys r ON r.auth_key_id = b.perm_auth_key_id
+		WHERE k.key_type IN (2,3) AND (p.auth_key_id IS NULL OR r.auth_key_id IS NOT NULL)`)
+	if err != nil {
+		return total, err
+	}
+	n, _ = res.RowsAffected()
+	total += n
+	res, err = s.DB.ExecContext(ctx, `
+		DELETE k FROM auth_keys k
+		JOIN revoked_auth_keys r ON r.auth_key_id = k.auth_key_id
+		WHERE k.key_type IN (2,3)`)
+	if err != nil {
+		return total, err
+	}
+	n, _ = res.RowsAffected()
+	total += n
+	res, err = s.DB.ExecContext(ctx, `
+		DELETE k FROM auth_keys k
+		JOIN revoked_auth_keys r ON r.auth_key_id = k.auth_key_id
+		WHERE k.key_type = 1
+		  AND NOT EXISTS (SELECT 1 FROM authorizations a WHERE a.auth_key_id = k.auth_key_id)`)
+	if err != nil {
+		return total, err
+	}
+	n, _ = res.RowsAffected()
+	total += n
 	res, err = s.DB.ExecContext(ctx,
 		`DELETE b FROM temp_key_bindings b
 		 LEFT JOIN auth_keys k ON k.auth_key_id = b.perm_auth_key_id
-		 WHERE k.auth_key_id IS NULL`)
+		 LEFT JOIN revoked_auth_keys r ON r.auth_key_id = b.perm_auth_key_id
+		 WHERE k.auth_key_id IS NULL OR r.auth_key_id IS NOT NULL`)
+	if err != nil {
+		return total, err
+	}
+	n, _ = res.RowsAffected()
+	total += n
+	//未绑定perm的临时key 无法用于登录，启动时一并清理
+	res, err = s.DB.ExecContext(ctx, `
+		DELETE k FROM auth_keys k
+		LEFT JOIN temp_key_bindings b ON b.temp_auth_key_id = k.auth_key_id
+		WHERE k.key_type IN (2,3) AND b.temp_auth_key_id IS NULL`)
 	if err != nil {
 		return total, err
 	}
@@ -247,13 +289,9 @@ func (s *Store) LookupTempBinding(ctx context.Context, tempHex string) (string, 
 	return perm, true, nil
 }
 
-// removes perm key
-func (s *Store) DeleteAuthKeyTree(ctx context.Context, permHex string) ([]string, error) {
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+// deleteAuthKeyTreeTx removes the permanent key, its bound temp keys and all
+// bindings, then tombstones every removed key so stale writes cannot resurrect them.
+func deleteAuthKeyTreeTx(ctx context.Context, tx *sql.Tx, permHex string, userID int64) ([]string, error) {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT temp_auth_key_id FROM temp_key_bindings WHERE perm_auth_key_id=?`, permHex)
 	if err != nil {
@@ -280,11 +318,35 @@ func (s *Store) DeleteAuthKeyTree(ctx context.Context, permHex string) ([]string
 		args[i] = id
 	}
 	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM auth_keys WHERE auth_key_id IN (`+placeholders(len(ids))+`)`, args...); err != nil {
+		`DELETE FROM temp_key_bindings WHERE perm_auth_key_id IN (`+placeholders(len(ids))+`)`, args...); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM temp_key_bindings WHERE perm_auth_key_id=?`, permHex); err != nil {
+		`DELETE FROM auth_keys WHERE auth_key_id IN (`+placeholders(len(ids))+`)`, args...); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if err := putAuthKeyTombstone(ctx, tx, id, userID); err != nil {
+			return nil, err
+		}
+	}
+	return temps, nil
+}
+
+// DeleteAuthKeyTree removes the perm key tree and tombstones every key.
+func (s *Store) DeleteAuthKeyTree(ctx context.Context, permHex string) ([]string, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var userID int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(user_id,0) FROM auth_keys WHERE auth_key_id=?`, permHex).Scan(&userID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	temps, err := deleteAuthKeyTreeTx(ctx, tx, permHex, userID)
+	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

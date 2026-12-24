@@ -82,7 +82,7 @@ func Open(cfg Config) (*Store, error) {
 		s.sendCodeCooldown = 60 * time.Second
 	}
 	if s.maxSendCodePerIP <= 0 {
-		s.maxSendCodePerIP = 3
+		s.maxSendCodePerIP = 7 // 支持新引入的功能 应放宽一些 实际应以生产需求为准
 	}
 	//maxSendCodeGlobal <= 0
 	if err := s.ensureSchema(ctx); err != nil {
@@ -394,6 +394,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureCallsSchema(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureAuthDeliveryReportsSchema(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureThemesSchema(ctx); err != nil {

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -108,7 +109,7 @@ func TestAuthorizationUpsertAndList(t *testing.T) {
 	}
 }
 
-func TestAuthorizationRebindMovesOwner(t *testing.T) {
+func TestAuthorizationUpsertRefusesOtherOwner(t *testing.T) {
 	st := openMediaTestStore(t)
 	ctx := context.Background()
 	a := authTestUser(t, st)
@@ -118,23 +119,121 @@ func TestAuthorizationRebindMovesOwner(t *testing.T) {
 	if _, err := st.UpsertAuthorization(ctx, Authorization{AuthKeyID: key, UserID: a.ID}); err != nil {
 		t.Fatalf("upsert a: %v", err)
 	}
-	if _, err := st.UpsertAuthorization(ctx, Authorization{AuthKeyID: key, UserID: b.ID}); err != nil {
-		t.Fatalf("upsert b: %v", err)
+	if _, err := st.UpsertAuthorization(ctx, Authorization{AuthKeyID: key, UserID: b.ID}); !errors.Is(err, ErrAuthKeyOwnerConflict) {
+		t.Fatalf("rebind to other user err = %v, want ErrAuthKeyOwnerConflict", err)
 	}
 
 	listA, err := st.ListAuthorizations(ctx, a.ID, 10)
 	if err != nil {
 		t.Fatalf("list a: %v", err)
 	}
-	if len(listA) != 0 {
-		t.Fatalf("user a still has %d rows", len(listA))
+	if len(listA) != 1 || listA[0].UserID != a.ID {
+		t.Fatalf("user a rows: %#v", listA)
 	}
 	listB, err := st.ListAuthorizations(ctx, b.ID, 10)
 	if err != nil {
 		t.Fatalf("list b: %v", err)
 	}
-	if len(listB) != 1 || listB[0].UserID != b.ID {
+	if len(listB) != 0 {
 		t.Fatalf("user b rows: %#v", listB)
+	}
+}
+
+func TestBindLoginKeyRefusesRevokedAndForeignKey(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	a := authTestUser(t, st)
+	b := authTestUser(t, st)
+	raw := make([]byte, 64)
+
+	// 墓碑 key 不能绑定登录
+	revokedKey := authTestKeyID(t)
+	if _, err := st.DB.ExecContext(ctx,
+		`INSERT INTO revoked_auth_keys (auth_key_id, user_id, revoked_at) VALUES (?,?,NOW())`, revokedKey, a.ID); err != nil {
+		t.Fatalf("insert tombstone: %v", err)
+	}
+	if _, _, err := st.BindLoginKey(ctx, Authorization{AuthKeyID: revokedKey, UserID: a.ID}, raw, 1, 0, 0, 0); !errors.Is(err, ErrAuthKeyRevoked) {
+		t.Fatalf("bind revoked key err = %v, want ErrAuthKeyRevoked", err)
+	}
+	if _, found, err := st.AuthorizationByKey(ctx, revokedKey); err != nil || found {
+		t.Fatalf("revoked key got authorization: found=%v err=%v", found, err)
+	}
+	var tomb int
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM revoked_auth_keys WHERE auth_key_id=?`, revokedKey).Scan(&tomb); err != nil || tomb != 1 {
+		t.Fatalf("tombstone count = %d err=%v, want 1", tomb, err)
+	}
+
+	//已属于他人的key不能被另一个账号绑定
+	foreignKey := authTestKeyID(t)
+	if _, _, err := st.BindLoginKey(ctx, Authorization{AuthKeyID: foreignKey, UserID: a.ID}, raw, 1, 7, 0, 0); err != nil {
+		t.Fatalf("bind foreign key for a: %v", err)
+	}
+	if _, _, err := st.BindLoginKey(ctx, Authorization{AuthKeyID: foreignKey, UserID: b.ID}, raw, 1, 7, 0, 0); !errors.Is(err, ErrAuthKeyOwnerConflict) {
+		t.Fatalf("bind foreign key for b err = %v, want ErrAuthKeyOwnerConflict", err)
+	}
+	if row, found, err := st.AuthorizationByKey(ctx, foreignKey); err != nil || !found || row.UserID != a.ID {
+		t.Fatalf("foreign key owner changed: found=%v err=%v row=%#v", found, err, row)
+	}
+	if rec, found, err := st.AuthKeyByID(ctx, foreignKey); err != nil || !found || rec.UserID != a.ID {
+		t.Fatalf("foreign auth_keys owner changed: found=%v err=%v rec=%#v", found, err, rec)
+	}
+
+	// 同一用户重复绑定返回existed=true 并刷新授权行
+	row, existed, err := st.BindLoginKey(ctx, Authorization{AuthKeyID: foreignKey, UserID: a.ID, DeviceModel: "new"}, raw, 1, 8, 0, 0)
+	if err != nil {
+		t.Fatalf("rebind same user: %v", err)
+	}
+	if !existed || row.UserID != a.ID || row.DeviceModel != "new" {
+		t.Fatalf("rebind same user = existed=%v row=%#v", existed, row)
+	}
+}
+
+func TestBindLoginKeyConcurrentRevoke(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	u := authTestUser(t, st)
+	raw := make([]byte, 64)
+	keys := make([]string, 0, 20)
+	t.Cleanup(func() {
+		for _, key := range keys {
+			_, _ = st.DB.ExecContext(context.Background(),
+				`DELETE FROM authorizations WHERE auth_key_id=?`, key)
+			_, _ = st.DB.ExecContext(context.Background(),
+				`DELETE FROM revoked_auth_keys WHERE auth_key_id=?`, key)
+			_, _ = st.DB.ExecContext(context.Background(),
+				`DELETE FROM auth_keys WHERE auth_key_id=?`, key)
+		}
+	})
+	for i := 0; i < 20; i++ {
+		key := authTestKeyID(t)
+		keys = append(keys, key)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _, _ = st.BindLoginKey(ctx, Authorization{AuthKeyID: key, UserID: u.ID}, raw, 1, 0, 0, 0)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = st.DeleteAuthorizationByKey(ctx, key)
+		}()
+		wg.Wait()
+
+		var rows, tombs int
+		if err := st.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM authorizations WHERE auth_key_id=?`, key).Scan(&rows); err != nil {
+			t.Fatalf("count rows: %v", err)
+		}
+		if err := st.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM revoked_auth_keys WHERE auth_key_id=?`, key).Scan(&tombs); err != nil {
+			t.Fatalf("count tombstones: %v", err)
+		}
+		if rows > 0 && tombs > 0 {
+			t.Fatalf("iteration %d: authorization row and tombstone coexist", i)
+		}
+		if rows == 0 && tombs != 1 {
+			t.Fatalf("iteration %d: row deleted without tombstone", i)
+		}
 	}
 }
 
@@ -650,5 +749,67 @@ func TestPruneStaleAuthArtifacts(t *testing.T) {
 	}
 	if permRows != 1 {
 		t.Fatal("perm key was pruned")
+	}
+}
+
+func TestPruneStaleAuthArtifactsCleansRevokedTree(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	u := authTestUser(t, st)
+	permKey := authTestKeyID(t)
+	tempKey := authTestKeyID(t)
+	raw := make([]byte, 64)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(context.Background(), `DELETE FROM auth_keys WHERE auth_key_id IN (?,?)`, permKey, tempKey)
+		_, _ = st.DB.ExecContext(context.Background(), `DELETE FROM temp_key_bindings WHERE temp_auth_key_id=? OR perm_auth_key_id=?`, tempKey, permKey)
+		_, _ = st.DB.ExecContext(context.Background(), `DELETE FROM revoked_auth_keys WHERE auth_key_id IN (?,?)`, permKey, tempKey)
+	})
+	expires := time.Now().Add(time.Hour).Unix()
+	if err := st.SaveAuthKey(ctx, permKey, raw, u.ID, 1, 0, 0, 0); err != nil {
+		t.Fatalf("save perm: %v", err)
+	}
+	if err := st.SaveAuthKey(ctx, tempKey, raw, 0, 2, 0, 0, expires); err != nil {
+		t.Fatalf("save temp: %v", err)
+	}
+	if err := st.SaveTempBinding(ctx, tempKey, permKey, expires); err != nil {
+		t.Fatalf("save binding: %v", err)
+	}
+	if _, err := st.DB.ExecContext(ctx,
+		`INSERT INTO revoked_auth_keys (auth_key_id, user_id, revoked_at) VALUES (?,?,NOW())`, permKey, u.ID); err != nil {
+		t.Fatalf("insert tombstone: %v", err)
+	}
+	if _, err := st.PruneStaleAuthArtifacts(ctx); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	for _, key := range []string{permKey, tempKey} {
+		var keys int
+		if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_keys WHERE auth_key_id=?`, key).Scan(&keys); err != nil {
+			t.Fatalf("count key %s: %v", key, err)
+		}
+		if keys != 0 {
+			t.Fatalf("auth_keys rows for %s = %d, want 0", key, keys)
+		}
+		var tombs int
+		if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM revoked_auth_keys WHERE auth_key_id=?`, key).Scan(&tombs); err != nil {
+			t.Fatalf("count tombstone %s: %v", key, err)
+		}
+		//墓碑必须保留，否则重启后被撤销的key可以复活
+		wantTombs := 0
+		if key == permKey {
+			wantTombs = 1
+		}
+		if tombs != wantTombs {
+			t.Fatalf("tombstone for %s = %d, want %d", key, tombs, wantTombs)
+		}
+	}
+	var binds int
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM temp_key_bindings WHERE temp_auth_key_id=?`, tempKey).Scan(&binds); err != nil {
+		t.Fatalf("count binding: %v", err)
+	}
+	if binds != 0 {
+		t.Fatalf("temp binding survived prune: %d", binds)
 	}
 }

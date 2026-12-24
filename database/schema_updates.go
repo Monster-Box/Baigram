@@ -29,6 +29,18 @@ func (s *Store) ensureUpdatesSchema(ctx context.Context) error {
 			hidden_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			PRIMARY KEY (user_id, message_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS message_auth_key_hidden (
+			message_id BIGINT NOT NULL,
+			auth_key_id VARCHAR(32) NOT NULL,
+			PRIMARY KEY (message_id, auth_key_id),
+			KEY idx_auth_key (auth_key_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS message_auth_key_visible (
+			message_id BIGINT NOT NULL,
+			auth_key_id VARCHAR(32) NOT NULL,
+			PRIMARY KEY (message_id, auth_key_id),
+			KEY idx_auth_key (auth_key_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range tables {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -36,6 +48,9 @@ func (s *Store) ensureUpdatesSchema(ctx context.Context) error {
 		}
 	}
 	if err := s.addColumn(ctx, `ALTER TABLE user_updates ADD COLUMN payload MEDIUMBLOB NULL`); err != nil {
+		return err
+	}
+	if err := s.addColumn(ctx, `ALTER TABLE user_updates ADD KEY idx_updates_message (message_id)`); err != nil {
 		return err
 	}
 	//seq must be0

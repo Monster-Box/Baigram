@@ -49,7 +49,11 @@ func callRPCAs(t *testing.T, d *Dispatcher, sess *mtp.Session, req bin.Object) l
 	if err != nil {
 		t.Fatalf("take request: %v", err)
 	}
-	out, err := d.table.Serve(withRPCSession(context.Background(), sess), taken)
+	ctx := withRPCSession(context.Background(), sess)
+	if key := d.identityKeyHex(sess); key != "" {
+		ctx = database.WithMessageAuthKey(ctx, key)
+	}
+	out, err := d.table.Serve(ctx, taken)
 	if err != nil {
 		t.Fatalf("rpc %s: %v", layerx.SymName(taken.Mark().Sym()), err)
 	}
