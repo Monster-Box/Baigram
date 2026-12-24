@@ -216,3 +216,109 @@ func (d *Dispatcher) pushReadBoundaryToUser(ctx context.Context, st *database.St
 	}
 	return sent
 }
+
+
+func (d *Dispatcher) pushReadInboxUpdateToUser(ctx context.Context, st *database.Store, userID, peerID, msgID int64, pts, now int) int {
+	if st == nil || msgID <= 0 {
+		return 0
+	}
+	keys, err := st.MessageVisibleAuthKeys(ctx, userID, msgID)
+	if err != nil {
+		d.log.Warn("rpc: resolve message visibility for read inbox push", "user_id", userID, "message_id", msgID, "err", err)
+		return 0
+	}
+	readInboxUpdates := func(bound int64, unread, pts, now int) bin.Object {
+		return &tg.Updates{
+			Updates: []tg.UpdateClass{
+				&tg.UpdateReadHistoryInbox{
+					Peer:             &tg.PeerUser{UserID: peerID},
+					MaxID:            int(bound),
+					StillUnreadCount: unread,
+					Pts:              pts,
+					PtsCount:         1,
+				},
+			},
+			Users: []tg.UserClass{},
+			Chats: []tg.ChatClass{},
+			Date:  now,
+			Seq:   0,
+		}
+	}
+	build := func(key string, bound int64, pts, now int) (bin.Object, bool) {
+		unread, uerr := st.UnreadCountForKey(ctx, userID, peerID, bound, key)
+		if uerr != nil {
+			d.log.Warn("rpc: unread count for read inbox push", "user_id", userID, "message_id", bound, "err", uerr)
+			return nil, false
+		}
+		return readInboxUpdates(bound, unread, pts, now), true
+	}
+	if keys == nil {
+		// The boundary itself is unrestricted. Count unread with the request's
+		// auth key only when it belongs to this user; server-generated
+		// corrections run under another user's key or no key at all and must
+		// use the device-agnostic count instead.
+		ctxKey := database.MessageAuthKey(ctx)
+		useKey := ""
+		if ctxKey != "" {
+			auth, found, aerr := st.AuthorizationByKey(ctx, ctxKey)
+			if aerr != nil {
+				d.log.Warn("rpc: resolve read inbox push key owner", "user_id", userID, "err", aerr)
+				return 0
+			}
+			if found && auth.UserID == userID {
+				useKey = ctxKey
+			}
+		}
+		var unread int
+		var uerr error
+		if useKey != "" {
+			unread, uerr = st.UnreadCountForKey(ctx, userID, peerID, msgID, useKey)
+		} else {
+			unread, uerr = st.UnreadCountForAnyAuthorization(ctx, userID, peerID, msgID)
+		}
+		if uerr != nil {
+			d.log.Warn("rpc: unread count for read inbox push", "user_id", userID, "message_id", msgID, "err", uerr)
+			return 0
+		}
+		return d.pushToUser(userID, readInboxUpdates(msgID, unread, pts, now))
+	}
+	if d.pushKeys == nil {
+		return 0
+	}
+	auths, err := st.ListAuthorizations(ctx, userID, 1000)
+	if err != nil {
+		d.log.Warn("rpc: list authorizations for read inbox push", "user_id", userID, "err", err)
+		return 0
+	}
+	visible := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		visible[k] = struct{}{}
+	}
+	sent := 0
+	for _, a := range auths {
+		key := strings.ToLower(strings.TrimSpace(a.AuthKeyID))
+		if key == "" {
+			continue
+		}
+		bound := msgID
+		if _, ok := visible[key]; !ok {
+			clamped, cerr := st.MaxVisibleMessageIDForKey(ctx, userID, peerID, msgID, key)
+			if cerr != nil {
+				d.log.Warn("rpc: clamp read inbox boundary for push", "user_id", userID, "message_id", msgID, "err", cerr)
+				continue
+			}
+			if clamped <= 0 {
+				continue
+			}
+			bound = clamped
+		}
+		// Unread is always counted with the device's own key so messages
+		// hidden from that device never inflate the count.
+		upd, ok := build(key, bound, pts, now)
+		if !ok {
+			continue
+		}
+		sent += d.pushKeys(userID, []string{key}, upd)
+	}
+	return sent
+}

@@ -204,6 +204,20 @@ func (d *Dispatcher) loginTokenTargetFor(ctx context.Context, sess *mtp.Session)
 		salt = perm.ServerSalt()
 		keyType = perm.AuthKey.AuthKeyType
 		expiresIn = int(perm.AuthKey.ExpiresIn)
+		// The permanent key is what will be persisted, so the identity key id
+		// must derive from it rather than from a possibly-evicted temp binding.
+		if permKeyHex := normalizeKeyHex(perm.AuthKey.AuthKeyIDHex()); permKeyHex != "" {
+			identityKeyHex = permKeyHex
+		}
+		if d.store != nil {
+			revoked, rerr := d.store.IsAuthKeyRevoked(ctx, identityKeyHex)
+			if rerr != nil {
+				return loginTokenTarget{}, loginTokenAuth{}, authErr(500, "AUTH_STORE_UNAVAILABLE")
+			}
+			if revoked {
+				return loginTokenTarget{}, loginTokenAuth{}, authErr(401, "AUTH_KEY_UNREGISTERED")
+			}
+		}
 	} else if d.store != nil {
 		rec, found, err := d.store.AuthKeyByIDActive(ctx, identityKeyHex)
 		if err != nil {
@@ -223,6 +237,11 @@ func (d *Dispatcher) loginTokenTargetFor(ctx context.Context, sess *mtp.Session)
 		return loginTokenTarget{}, loginTokenAuth{}, authErr(500, "INTERNAL")
 	}
 	if keyType != mtp.AuthKeyTypePerm || len(keyBytes) != 256 {
+		return loginTokenTarget{}, loginTokenAuth{}, authErr(500, "INTERNAL")
+	}
+	// The persisted identity key id must be the id derived from the key bytes
+	// itself; a mismatch would write a corrupt auth_keys row.
+	if _, derivedHex := mtp.AuthKeyIDFromKey(keyBytes); normalizeKeyHex(derivedHex) != identityKeyHex {
 		return loginTokenTarget{}, loginTokenAuth{}, authErr(500, "INTERNAL")
 	}
 	sessionID := int64(0)

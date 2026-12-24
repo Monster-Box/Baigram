@@ -218,6 +218,9 @@ func (s *Store) sendMessageExPtsOnce(ctx context.Context, req SendMessageRequest
 			}
 		}
 	}
+	if isOfficialConversation(req.FromID, req.ToID) {
+		ttlPeriod = 0
+	}
 	expiresAt := 0
 	if ttlPeriod > 0 {
 		expiresAt = req.Date + ttlPeriod
@@ -617,6 +620,9 @@ func addServiceMessageTx(ctx context.Context, tx *sql.Tx, req ServiceMessageRequ
 		if err != nil {
 			return nil, 0, 0, err
 		}
+	}
+	if isOfficialConversation(req.FromID, req.ToID) {
+		ttlPeriod = 0
 	}
 	expiresAt := 0
 	if ttlPeriod > 0 {

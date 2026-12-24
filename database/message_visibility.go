@@ -41,8 +41,8 @@ func messageAuthKeyFilterForKey(rawKey, alias string) (string, []any) {
 		return "", nil
 	}
 	return ` AND ((NOT EXISTS (SELECT 1 FROM message_auth_key_visible v WHERE v.message_id=` + alias + `.id)` +
-		` AND NOT EXISTS (SELECT 1 FROM message_auth_key_hidden hk WHERE hk.auth_key_id=? AND hk.message_id=` + alias + `.id))` +
-		` OR EXISTS (SELECT 1 FROM message_auth_key_visible v2 WHERE v2.message_id=` + alias + `.id AND v2.auth_key_id=?))`,
+			` AND NOT EXISTS (SELECT 1 FROM message_auth_key_hidden hk WHERE hk.auth_key_id=? AND hk.message_id=` + alias + `.id))` +
+			` OR EXISTS (SELECT 1 FROM message_auth_key_visible v2 WHERE v2.message_id=` + alias + `.id AND v2.auth_key_id=?))`,
 		[]any{key, key}
 }
 
@@ -161,6 +161,58 @@ func (s *Store) messageRestrictedKeys(ctx context.Context, table string, msgID i
 		return nil, nil
 	}
 	return out, nil
+}
+
+// CleanupOrphanMessageVisibility deletes up to limit rows per visibility table
+// whose message no longer exists and is no longer referenced by any
+// user_updates row. Rows referenced by the update log are kept because
+// getDifference uses them to suppress new/edit/delete events for devices that
+// could never see the message.
+func (s *Store) CleanupOrphanMessageVisibility(ctx context.Context, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	var total int64
+	for _, table := range []string{"message_auth_key_visible", "message_auth_key_hidden"} {
+		rows, err := s.DB.QueryContext(ctx,
+			`SELECT DISTINCT v.message_id FROM `+table+` v
+			 LEFT JOIN messages m ON m.id=v.message_id
+			 WHERE m.id IS NULL
+			   AND NOT EXISTS (SELECT 1 FROM user_updates u WHERE u.message_id=v.message_id)
+			 LIMIT ?`, limit)
+		if err != nil {
+			return total, err
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return total, err
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return total, err
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		res, err := s.DB.ExecContext(ctx, `DELETE FROM `+table+` WHERE message_id IN (`+ph+`)`, args...)
+		if err != nil {
+			return total, err
+		}
+		if n, aerr := res.RowsAffected(); aerr == nil {
+			total += n
+		}
+	}
+	return total, nil
 }
 
 // visibleForAnyAuthorizationCond returns a SQL condition (alias must be the

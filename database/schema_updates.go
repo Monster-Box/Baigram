@@ -50,6 +50,9 @@ func (s *Store) ensureUpdatesSchema(ctx context.Context) error {
 	if err := s.addColumn(ctx, `ALTER TABLE user_updates ADD COLUMN payload MEDIUMBLOB NULL`); err != nil {
 		return err
 	}
+	if err := s.addColumn(ctx, `ALTER TABLE user_updates ADD KEY idx_updates_message (message_id)`); err != nil {
+		return err
+	}
 	//seq must be0
 	//这里将整个表的seq改为0
 	if _, err := s.DB.ExecContext(ctx, `UPDATE user_state SET seq=0 WHERE seq<>0`); err != nil {

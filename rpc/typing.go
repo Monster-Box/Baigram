@@ -115,25 +115,7 @@ func registerTypingHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		unread, err := st.UnreadCount(ctx, viewerID, peer.ID, maxID)
-		if err != nil {
-			return nil, err
-		}
-		d.pushMessageUpdateToUser(ctx, st, viewerID, maxID, &tg.Updates{
-			Updates: []tg.UpdateClass{
-				&tg.UpdateReadHistoryInbox{
-					Peer:             &tg.PeerUser{UserID: peer.ID},
-					MaxID:            int(maxID),
-					StillUnreadCount: unread,
-					Pts:              ownerPts,
-					PtsCount:         1,
-				},
-			},
-			Users: []tg.UserClass{},
-			Chats: []tg.ChatClass{},
-			Date:  now,
-			Seq:   0,
-		})
+		d.pushReadInboxUpdateToUser(ctx, st, viewerID, peer.ID, maxID, ownerPts, now)
 		if peer.ID != viewerID {
 			//按设备进行过滤
 			d.pushReadBoundaryToUser(ctx, st, peer.ID, viewerID, maxID, func(bound int64) bin.Object {

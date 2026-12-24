@@ -11,12 +11,13 @@ import (
 	"os"
 	"time"
 
+	"github.com/Monster-Box/Baigram/database"
 	"github.com/Monster-Box/Baigram/media"
 )
 
 const (
 	// OfficialUserID is BaiGram's 777000 service account.
-	OfficialUserID    int64 = 777000
+	OfficialUserID    int64 = database.OfficialServiceUserID
 	officialPhone           = "42777"
 	officialFirstName       = "BaiGram"
 	// officialAvatarPhotoID keeps the seeded avatar photo stable across restarts

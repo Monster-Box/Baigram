@@ -12,7 +12,18 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-//history contains the database schema
+//官方服务账号ID
+const OfficialServiceUserID int64 = 777000
+
+
+
+var ErrOfficialHistoryTTLForbidden = errors.New("history ttl with official service account is forbidden")
+
+func isOfficialConversation(userA, userB int64) bool {
+	return userA == OfficialServiceUserID || userB == OfficialServiceUserID
+}
+
+// history contains the database schema
 func (s *Store) ensureHistoryTTLSchema(ctx context.Context) error {
 	if _, err := s.DB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS chat_history_ttl (
 		user_a BIGINT NOT NULL,
@@ -44,6 +55,18 @@ func (s *Store) ensureHistoryTTLSchema(ctx context.Context) error {
 		`UPDATE messages SET expires_at = date + ttl_period WHERE ttl_period > 0 AND expires_at = 0`); err != nil {
 		return err
 	}
+
+	if _, err := s.DB.ExecContext(ctx,
+		`DELETE FROM chat_history_ttl WHERE user_a=? OR user_b=?`,
+		OfficialServiceUserID, OfficialServiceUserID); err != nil {
+		return err
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE messages SET ttl_period=0, expires_at=0
+		 WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?)) AND (ttl_period>0 OR expires_at>0)`,
+		OfficialServiceUserID, OfficialServiceUserID, OfficialServiceUserID, OfficialServiceUserID); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -57,6 +80,9 @@ func historyTTLPair(userA, userB int64) (int64, int64) {
 // ChatHistoryTTL returns the shared auto-delete period of a conversation.
 // found is false when the conversation has no stored setting yet.
 func (s *Store) ChatHistoryTTL(ctx context.Context, userA, userB int64) (period int, found bool, err error) {
+	if isOfficialConversation(userA, userB) {
+		return 0, false, nil
+	}
 	a, b := historyTTLPair(userA, userB)
 	err = s.DB.QueryRowContext(ctx,
 		`SELECT ttl_period FROM chat_history_ttl WHERE user_a=? AND user_b=?`, a, b).Scan(&period)
@@ -78,7 +104,7 @@ func (s *Store) ChatHistoryTTLs(ctx context.Context, userID int64, peerIDs []int
 	want := make(map[int64]bool, len(peerIDs))
 	uniq := make([]int64, 0, len(peerIDs))
 	for _, id := range peerIDs {
-		if id == 0 || want[id] {
+		if id == 0 || want[id] || id == OfficialServiceUserID || userID == OfficialServiceUserID {
 			continue
 		}
 		want[id] = true
@@ -121,6 +147,9 @@ func (s *Store) ChatHistoryTTLs(ctx context.Context, userID int64, peerIDs []int
 
 // SetChatHistoryTTL stores the shared auto-delete period for a conversation.
 func (s *Store) SetChatHistoryTTL(ctx context.Context, userA, userB int64, period int) error {
+	if isOfficialConversation(userA, userB) && period > 0 {
+		return ErrOfficialHistoryTTLForbidden
+	}
 	a, b := historyTTLPair(userA, userB)
 	_, err := s.DB.ExecContext(ctx,
 		`INSERT INTO chat_history_ttl (user_a, user_b, ttl_period) VALUES (?,?,?)
@@ -145,6 +174,9 @@ func (s *Store) SetChatHistoryTTLWithService(ctx context.Context, viewerID, peer
 }
 
 func (s *Store) setChatHistoryTTLWithServiceOnce(ctx context.Context, viewerID, peerID int64, period, action, date int) (bool, *Message, int, int, error) {
+	if isOfficialConversation(viewerID, peerID) && period > 0 {
+		return false, nil, 0, 0, ErrOfficialHistoryTTLForbidden
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, nil, 0, 0, err
@@ -258,6 +290,9 @@ func (s *Store) PrecedingAutoTTLService(ctx context.Context, msg *Message, actio
 // chatHistoryTTLTx reads the conversation's explicit TTL inside a transaction.
 // found is false when no row exists.
 func chatHistoryTTLTx(ctx context.Context, tx *sql.Tx, fromID, toID int64) (period int, found bool, err error) {
+	if isOfficialConversation(fromID, toID) {
+		return 0, true, nil
+	}
 	a, b := historyTTLPair(fromID, toID)
 	err = tx.QueryRowContext(ctx,
 		`SELECT ttl_period FROM chat_history_ttl WHERE user_a=? AND user_b=?`, a, b).Scan(&period)

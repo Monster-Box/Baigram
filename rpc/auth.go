@@ -281,10 +281,15 @@ func registerResendCodeHandler(d *Dispatcher) {
 		}
 		testMode := testModeEnabled()
 		resend, err := st.ResendCode(ctx, hash, storedPhone, testMode)
-		if errors.Is(err, database.ErrCodeNotFound) {
-			return nil, errPhoneCodeExpired()
-		}
 		if err != nil {
+			
+			if rerr := st.ReleaseResendCode(ctx, phone, ip); rerr != nil {
+				d.log.Warn("rpc: release resend cooldown", "err", rerr)
+			}
+			if errors.Is(err, database.ErrCodeNotFound) {
+				return nil, errPhoneCodeExpired()
+			}
+		//if err != nil {
 			return nil, err
 		}
 		code := resend.Code

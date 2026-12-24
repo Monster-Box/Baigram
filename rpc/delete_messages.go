@@ -79,19 +79,7 @@ func registerDeleteMessagesHandler(d *Dispatcher) {
 			d.history.invalidate(c.UserID, c.PeerID)
 			d.history.invalidate(c.PeerID, c.UserID)
 			d.dialogs.invalidate(c.UserID)
-			d.pushMessageUpdateToUser(ctx, st, c.UserID, int64(c.MaxID), &tg.Updates{
-				Updates: []tg.UpdateClass{&tg.UpdateReadHistoryInbox{
-					Peer:             &tg.PeerUser{UserID: c.PeerID},
-					MaxID:            c.MaxID,
-					StillUnreadCount: c.StillUnreadCount,
-					Pts:              c.Pts,
-					PtsCount:         1,
-				}},
-				Users: []tg.UserClass{},
-				Chats: []tg.ChatClass{},
-				Date:  now,
-				Seq:   0,
-			})
+			d.pushReadInboxUpdateToUser(ctx, st, c.UserID, c.PeerID, int64(c.MaxID), c.Pts, now)
 		}
 		d.log.Debug("rpc: deleteMessages", "viewer", viewerID, "revoke", req.Revoke,
 			"ids", deletedIDs, "peers", res.Peers, "actor_pts", actorDeletePts,

@@ -9,9 +9,13 @@ import (
 )
 
 const (
-	loginTokenTTL        = 30 * time.Second
-	loginTokenBytes      = 32
-	loginTokenMaxRecords = 2048
+	loginTokenTTL = 30 * time.Second
+	// loginTokenAcceptedRetention keeps an accepted record (and its token)
+	// resolvable after acceptance, so a requester that polls late still learns
+	// the login succeeded instead of getting an expiry/conflict error.
+	loginTokenAcceptedRetention = 5 * time.Minute
+	loginTokenBytes             = 32
+	loginTokenMaxRecords        = 2048
 )
 
 type loginTokenTarget struct {
@@ -160,14 +164,21 @@ func (r *loginTokenRegistry) lookup(now time.Time, token []byte) (loginTokenExpo
 		r.cleanupExpiredLocked(now)
 		return loginTokenExport{}, errAuthTokenInvalid()
 	}
+	if rec.accepted {
+		// An accepted token stays resolvable for its retention window so the
+		// requester always receives the success even if it polls late.
+		if !rec.expires.After(now) {
+			r.deleteLocked(rec)
+			return loginTokenExport{}, errAuthTokenExpired()
+		}
+		r.cleanupExpiredLocked(now)
+		return loginTokenExport{accepted: true, acceptedUserID: rec.acceptedUserID}, nil
+	}
 	if !rec.expires.After(now) {
 		r.deleteLocked(rec)
 		return loginTokenExport{}, errAuthTokenExpired()
 	}
 	r.cleanupExpiredLocked(now)
-	if rec.accepted {
-		return loginTokenExport{accepted: true, acceptedUserID: rec.acceptedUserID}, nil
-	}
 	return loginTokenExport{token: append([]byte(nil), rec.token...), expires: rec.expires}, nil
 }
 
@@ -211,6 +222,13 @@ func (r *loginTokenRegistry) finishAccept(now time.Time, token []byte, userID in
 	rec.accepted = true
 	rec.acceptedUserID = userID
 	rec.acceptedAt = now
+	// Extend the record so a requester polling right after acceptance (or
+	// after a missed UpdateLoginToken push) still gets AuthLoginTokenSuccess.
+	rec.expires = now.Add(loginTokenAcceptedRetention)
+	if rec.elem != nil {
+		r.order.Remove(rec.elem)
+		rec.elem = r.order.PushBack(rec)
+	}
 }
 
 func (r *loginTokenRegistry) failAccept(token []byte) {

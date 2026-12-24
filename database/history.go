@@ -82,12 +82,12 @@ func (s *Store) MaxVisibleMessageID(ctx context.Context, userID, peerID int64) (
 	return s.MaxVisibleMessageIDAt(ctx, userID, peerID, 0)
 }
 
-//限定已读边界 确保隐藏的messageid绝不会成为MaxID
+// 限定已读边界 确保隐藏的messageid绝不会成为MaxID
 func (s *Store) MaxVisibleMessageIDAt(ctx context.Context, userID, peerID, maxID int64) (int64, error) {
 	return s.MaxVisibleMessageIDForKey(ctx, userID, peerID, maxID, MessageAuthKey(ctx))
 }
 
-//pash read state
+// pash read state
 func (s *Store) MaxVisibleMessageIDForKey(ctx context.Context, userID, peerID, maxID int64, key string) (int64, error) {
 	var id int64
 	af, afArgs := messageAuthKeyFilterForKey(key, "m")
@@ -117,12 +117,27 @@ func (s *Store) ReadState(ctx context.Context, ownerID, peerID int64) (inbox, ou
 	if err != nil {
 		return 0, 0, err
 	}
+	// Read state is shared per user while visibility is per auth key; clamp
+	// both boundaries to what the session's key can see so hidden message ids
+	// never leak through dialog ReadInboxMaxID/ReadOutboxMaxID.
+	if key := MessageAuthKey(ctx); key != "" {
+		if inbox > 0 {
+			if inbox, err = s.MaxVisibleMessageIDForKey(ctx, ownerID, peerID, inbox, key); err != nil {
+				return 0, 0, err
+			}
+		}
+		if outbox > 0 {
+			if outbox, err = s.MaxVisibleMessageIDForKey(ctx, ownerID, peerID, outbox, key); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
 	return inbox, outbox, nil
 }
 
-func (s *Store) UnreadCount(ctx context.Context, viewerID, peerID, readInboxMaxID int64) (int, error) {
+func (s *Store) UnreadCountForKey(ctx context.Context, viewerID, peerID, readInboxMaxID int64, key string) (int, error) {
 	var n int
-	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	af, afArgs := messageAuthKeyFilterForKey(key, "m")
 	args := []any{viewerID, peerID, peerID, viewerID, readInboxMaxID, viewerID, viewerID}
 	args = append(args, afArgs...)
 	err := s.DB.QueryRowContext(ctx,
@@ -132,6 +147,21 @@ func (s *Store) UnreadCount(ctx context.Context, viewerID, peerID, readInboxMaxI
 		   AND m.from_id <> ?`+hiddenFilter+af,
 		args...).Scan(&n)
 	return n, err
+}
+
+func (s *Store) UnreadCountForAnyAuthorization(ctx context.Context, viewerID, peerID, readInboxMaxID int64) (int, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM messages m
+		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))
+		   AND m.id > ?
+		   AND m.from_id <> ?`+hiddenFilter+` AND `+visibleForAnyAuthorizationCond("m"),
+		viewerID, peerID, peerID, viewerID, readInboxMaxID, viewerID, viewerID, viewerID).Scan(&n)
+	return n, err
+}
+
+func (s *Store) UnreadCount(ctx context.Context, viewerID, peerID, readInboxMaxID int64) (int, error) {
+	return s.UnreadCountForKey(ctx, viewerID, peerID, readInboxMaxID, MessageAuthKey(ctx))
 }
 
 func (s *Store) MarkReadTx(ctx context.Context, ownerID, peerID int64, maxID int64, date int) (ownerPts, peerPts int, err error) {
