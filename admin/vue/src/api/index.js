@@ -82,6 +82,10 @@ export const callsApi = {
   ratings: (params) => http.get('call-ratings', { params }),
 }
 
+export const authReportsApi = {
+  list: (params) => http.get('auth-delivery-reports', { params }),
+}
+
 export function apiError(e, fallback) {
   return e?.response?.data?.error || e?.message || fallback || '请求失败'
 }

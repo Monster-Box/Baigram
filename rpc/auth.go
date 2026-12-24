@@ -2,10 +2,13 @@ package rpc
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
@@ -19,14 +22,23 @@ import (
 
 // auth key rpcs
 func registerAuthHandlers(d *Dispatcher) {
-	registerCountriesHandler(d) //国家列表
-	registerConfigHandler(d)    //help.getConfig
-	registerAppConfigHandler(d) //help.getAppConfig
-	registerHelpHandlers(d)     //help.getNearestDC/getTermsOfServiceUpdate/getTimezonesList
-	registerSendCodeHandler(d)  //auth.sendCode
-	registerSignInHandler(d)    //auth.signIn
-	registerSignUpHandler(d)    //auth.signUp
+	registerCountriesHandler(d)         //国家列表
+	registerConfigHandler(d)            //help.getConfig
+	registerAppConfigHandler(d)         //help.getAppConfig
+	registerHelpHandlers(d)             //help.getNearestDC/getTermsOfServiceUpdate/getTimezonesList
+	registerSendCodeHandler(d)          //auth.sendCode
+	registerResendCodeHandler(d)        //auth.resendCode
+	registerCancelCodeHandler(d)        //auth.cancelCode
+	registerReportMissingCodeHandler(d) //auth.reportMissingCode
+	registerSignInHandler(d)            //auth.signIn
+	registerSignUpHandler(d)            //auth.signUp
+	registerQRLoginHandlers(d)          //auth.exportLoginToken/importLoginToken/acceptLoginToken
 }
+
+const (
+	codeChannelSMS    = "sms"
+	codeChannelDevice = "device"
+)
 
 func authErr(code int, msg string) error { return tgerr.New(code, msg) }
 
@@ -36,7 +48,6 @@ func authStore(d *Dispatcher) (*database.Store, error) {
 	}
 	return d.store, nil
 }
-
 
 func normalizePhone(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
@@ -58,9 +69,9 @@ func normalizePhone(raw string) (string, bool) {
 		return "", false
 	}
 	//手机号验证
-	num, err := phonenumbers.Parse("+"+digits, "") // 解析手机号
-	if err != nil || !phonenumbers.IsValidNumber(num) {// 解析失败或无效手机号
-		return "", false//返回空字符串和false表示无效手机号
+	num, err := phonenumbers.Parse("+"+digits, "")      // 解析手机号
+	if err != nil || !phonenumbers.IsValidNumber(num) { // 解析失败或无效手机号
+		return "", false //返回空字符串和false表示无效手机号
 	}
 	return strconv.FormatInt(int64(num.GetCountryCode()), 10) + strconv.FormatUint(num.GetNationalNumber(), 10), true // 返回国家代码和国家号码的组合字符串，以及true表示有效手机号
 }
@@ -134,8 +145,41 @@ func registerSendCodeHandler(d *Dispatcher) {
 			d.log.Info("auth: test verification code", "phone", phone, "code", code, "hash", hash)
 		}
 
+		sentType := tg.AuthSentCodeTypeClass(&tg.AuthSentCodeTypeSMS{Length: len(code)})
+		u, uerr := st.FindUserByPhone(ctx, phone)
+		if uerr != nil && !errors.Is(uerr, sql.ErrNoRows) {
+			d.rollbackSendCode(ctx, st, hash, phone, ip)
+			return nil, uerr
+		}
+		if uerr == nil && u != nil {
+			auths, lerr := st.ListAuthorizations(ctx, u.ID, 1)
+			if lerr != nil {
+				d.rollbackSendCode(ctx, st, hash, phone, ip)
+				return nil, lerr
+			}
+			if len(auths) > 0 {
+				// The account already has a logged-in device: deliver the code
+				// through the 777000 service chat instead of SMS.
+				if err := d.sendLoginCodeNotice(ctx, st, u.ID, code); err != nil {
+					d.log.Error("rpc: send login code notice", "user_id", u.ID, "err", err)
+					d.rollbackSendCode(ctx, st, hash, phone, ip)
+					return nil, authErr(500, "INTERNAL")
+				}
+				sentType = &tg.AuthSentCodeTypeApp{Length: len(code)}
+			}
+		}
+
+		channel := codeChannelSMS
+		if _, ok := sentType.(*tg.AuthSentCodeTypeApp); ok {
+			channel = codeChannelDevice
+		}
+		// 验证码已落库并送达, 渠道只用于投递诊断, 写入失败不阻断登录
+		if err := st.SetCodeChannel(ctx, hash, channel); err != nil {
+			d.log.Warn("rpc: set code channel", "hash", hash, "err", err)
+		}
+
 		out := &tg.AuthSentCode{
-			Type:          &tg.AuthSentCodeTypeSMS{Length: len(code)},
+			Type:          sentType,
 			PhoneCodeHash: hash,
 		}
 		out.SetNextType(&tg.AuthCodeTypeSMS{})
@@ -143,6 +187,289 @@ func registerSendCodeHandler(d *Dispatcher) {
 		return out, nil
 	}); err != nil {
 		d.log.Warn("rpc: register sendCode", "err", err)
+	}
+}
+
+// canonicalCodePhone returns the canonical phone stored for hash, PHONE_CODE_EXPIRED
+// when the hash is unknown or belongs to a different phone.
+func canonicalCodePhone(ctx context.Context, st *database.Store, hash, phone string) (string, error) {
+	stored, err := st.PhoneForHash(ctx, hash)
+	if errors.Is(err, redis.Nil) || errors.Is(err, database.ErrCodeNotFound) {
+		return "", errPhoneCodeExpired()
+	}
+	if err != nil {
+		return "", err
+	}
+	canonical := stored
+	if c, ok := normalizePhone(stored); ok {
+		canonical = c
+	}
+	if canonical != phone {
+		return "", errPhoneCodeExpired()
+	}
+	return stored, nil
+}
+
+func errPhoneCodeExpired() error { return authErr(400, "PHONE_CODE_EXPIRED") }
+
+// rollbackSendCode discards a code that could not be delivered and refunds the
+// send-code cooldown so the client can retry immediately.
+func (d *Dispatcher) rollbackSendCode(ctx context.Context, st *database.Store, hash, phone, ip string) {
+	if err := st.CancelCode(ctx, hash, phone); err != nil {
+		d.log.Warn("rpc: rollback undelivered code", "err", err)
+	}
+	if err := st.ReleaseSendCode(ctx, phone, ip); err != nil {
+		d.log.Warn("rpc: release sendcode cooldown", "err", err)
+	}
+}
+
+// auth.resendCode: premium accounts resend by SMS, regular accounts can only
+// resend through their already logged-in device (777000 service chat).
+func registerResendCodeHandler(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymAuthResendCode, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.AuthResendCodeRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		phone, ok := normalizePhone(req.PhoneNumber)
+		if !ok {
+			return nil, authErr(406, "PHONE_NUMBER_INVALID")
+		}
+		hash := req.PhoneCodeHash
+		if hash == "" {
+			return nil, authErr(400, "PHONE_CODE_HASH_EMPTY")
+		}
+		if !validCodeHash(hash) {
+			return nil, errPhoneCodeExpired()
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		storedPhone, err := canonicalCodePhone(ctx, st, hash, phone)
+		if err != nil {
+			return nil, err
+		}
+
+		u, uerr := st.FindUserByPhone(ctx, phone)
+		if uerr != nil && !errors.Is(uerr, sql.ErrNoRows) {
+			return nil, uerr
+		}
+		premium := uerr == nil && u != nil && u.Premium
+		if !premium {
+			if uerr != nil || u == nil {
+				return nil, authErr(406, "SEND_CODE_UNAVAILABLE")
+			}
+			auths, aerr := st.ListAuthorizations(ctx, u.ID, 1)
+			if aerr != nil {
+				return nil, aerr
+			}
+			if len(auths) == 0 {
+				return nil, authErr(406, "SEND_CODE_UNAVAILABLE")
+			}
+		}
+
+		ip := ""
+		if sess := rpcSession(ctx); sess != nil {
+			ip = sess.LastIP()
+		}
+		if err := st.AllowResendCode(ctx, phone, ip); err != nil {
+			if errors.Is(err, database.ErrSendCodeFlood) {
+				return nil, authErr(429, "FLOOD_WAIT_60")
+			}
+			return nil, err
+		}
+		testMode := testModeEnabled()
+		resend, err := st.ResendCode(ctx, hash, storedPhone, testMode)
+		if errors.Is(err, database.ErrCodeNotFound) {
+			return nil, errPhoneCodeExpired()
+		}
+		if err != nil {
+			return nil, err
+		}
+		code := resend.Code
+		if testMode {
+			d.log.Info("auth: test verification code", "phone", phone, "code", code, "hash", hash, "resend", true)
+		}
+
+		sentType := tg.AuthSentCodeTypeClass(&tg.AuthSentCodeTypeSMS{Length: len(code)})
+		channel := codeChannelSMS
+		if !premium {
+			channel = codeChannelDevice
+			if err := d.sendLoginCodeNotice(ctx, st, u.ID, code); err != nil {
+				d.log.Error("rpc: send login code notice", "user_id", u.ID, "err", err)
+				// 投递失败: 恢复旧验证码并退还冷却, 避免旧码已失效而新码不可达
+				if rerr := st.RestoreResendCode(ctx, hash, resend); rerr != nil {
+					d.log.Warn("rpc: restore resend code", "err", rerr)
+				}
+				if rerr := st.ReleaseResendCode(ctx, phone, ip); rerr != nil {
+					d.log.Warn("rpc: release resend cooldown", "err", rerr)
+				}
+				return nil, authErr(500, "INTERNAL")
+			}
+			sentType = &tg.AuthSentCodeTypeApp{Length: len(code)}
+		}
+		if err := st.SetCodeChannel(ctx, hash, channel); err != nil {
+			d.log.Warn("rpc: set code channel", "hash", hash, "err", err)
+		}
+
+		out := &tg.AuthSentCode{
+			Type:          sentType,
+			PhoneCodeHash: hash,
+		}
+		out.SetNextType(&tg.AuthCodeTypeSMS{})
+		out.SetTimeout(60)
+		return out, nil
+	}); err != nil {
+		d.log.Warn("rpc: register resendCode", "err", err)
+	}
+}
+
+// auth.cancelCode: invalidate a pending login code.
+func registerCancelCodeHandler(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymAuthCancelCode, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.AuthCancelCodeRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		phone, ok := normalizePhone(req.PhoneNumber)
+		if !ok {
+			return nil, authErr(406, "PHONE_NUMBER_INVALID")
+		}
+		hash := req.PhoneCodeHash
+		if !validCodeHash(hash) {
+			return nil, errPhoneCodeExpired()
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		storedPhone, err := canonicalCodePhone(ctx, st, hash, phone)
+		if err != nil {
+			return nil, err
+		}
+		if err := st.CancelCode(ctx, hash, storedPhone); err != nil {
+			if errors.Is(err, database.ErrCodeNotFound) {
+				return nil, errPhoneCodeExpired()
+			}
+			return nil, err
+		}
+		return &tg.BoolTrue{}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register cancelCode", "err", err)
+	}
+}
+
+// auth.reportMissingCode: official clients report that the login code SMS was
+// not delivered. It only records desensitized delivery diagnostics; it never
+// resends the code or mutates the login state.
+func registerReportMissingCodeHandler(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymAuthReportMissingCode, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.AuthReportMissingCodeRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		phone, ok := normalizePhone(req.PhoneNumber)
+		if !ok {
+			return nil, authErr(400, "PHONE_NUMBER_INVALID")
+		}
+		hash := req.PhoneCodeHash
+		if !validCodeHash(hash) {
+			return nil, authErr(400, "PHONE_CODE_INVALID")
+		}
+		authKeyHex := ""
+		sessionID := int64(0)
+		clientType := ""
+		if meta, ok := presenceMetaFromContext(ctx); ok {
+			authKeyHex = normalizeKeyHex(meta.authKeyHex)
+			sessionID = meta.sessionID
+		}
+		if sess := rpcSession(ctx); sess != nil {
+			// 记录永久 key: 临时 key 会话也能与 authorizations.auth_key_id 关联
+			if key := d.identityKeyHex(sess); key != "" {
+				authKeyHex = key
+			}
+			if sessionID == 0 {
+				sessionID = sess.LastSessionID()
+				if sessionID == 0 {
+					sessionID = sess.SessionID()
+				}
+			}
+			if _, _, _, apiID := sess.DeviceInfo(); apiID != 0 {
+				info := mtp.DeviceInfo{APID: apiID}
+				clientType = sanitizeAuthorizationText(info.ClientType(), database.MaxAuthDeliveryClientTypeBytes)
+			}
+		}
+		if authKeyHex == "" || sessionID == 0 {
+			return nil, authErr(500, "INTERNAL")
+		}
+		mnc := strings.TrimSpace(req.Mnc)
+		for _, r := range mnc {
+			if (r < '0' || r > '9') || len(mnc) > database.MaxAuthDeliveryMNCBytes {
+				return nil, authErr(400, "PHONE_CODE_INVALID")
+			}
+		}
+
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		storedPhone, err := st.PhoneForHash(ctx, hash)
+		if errors.Is(err, redis.Nil) || errors.Is(err, database.ErrCodeNotFound) {
+			return nil, errPhoneCodeExpired()
+		}
+		if err != nil {
+			return nil, err
+		}
+		canonical := storedPhone
+		if c, ok := normalizePhone(storedPhone); ok {
+			canonical = c
+		}
+		if canonical != phone {
+			return nil, authErr(400, "PHONE_CODE_INVALID")
+		}
+		channel, reportable, err := st.CodeReportable(ctx, hash)
+		if err != nil {
+			d.log.Error("rpc: check reportable code", "err", err)
+			return nil, authErr(500, "INTERNAL")
+		}
+		if !reportable {
+			return nil, authErr(400, "PHONE_CODE_INVALID")
+		}
+
+		issuedUserID := int64(0)
+		u, uerr := st.FindUserByPhone(ctx, phone)
+		if uerr == nil && u != nil {
+			issuedUserID = u.ID
+		} else if uerr != nil && !errors.Is(uerr, sql.ErrNoRows) {
+			return nil, uerr
+		}
+		phoneSum := sha256.Sum256([]byte(phone))
+		codeSum := sha256.Sum256([]byte(hash))
+		_, _, err = st.CreateAuthDeliveryReport(ctx, database.AuthDeliveryReport{
+			AuthKeyID:    authKeyHex,
+			SessionID:    sessionID,
+			ClientType:   clientType,
+			PhoneHash:    hex.EncodeToString(phoneSum[:]),
+			CodeHash:     hex.EncodeToString(codeSum[:]),
+			IssuedUserID: issuedUserID,
+			Channel:      channel,
+			MNC:          mnc,
+			CreatedAt:    time.Now(),
+		})
+		switch {
+		case err == nil:
+			return &tg.BoolTrue{}, nil
+		case errors.Is(err, database.ErrAuthDeliveryRateLimited):
+			return nil, authErr(429, "FLOOD_WAIT_60")
+		case errors.Is(err, database.ErrAuthDeliveryReportInvalid):
+			return nil, authErr(400, "PHONE_CODE_INVALID")
+		default:
+			d.log.Error("rpc: create auth delivery report", "err", err)
+			return nil, authErr(500, "INTERNAL")
+		}
+	}); err != nil {
+		d.log.Warn("rpc: register reportMissingCode", "err", err)
 	}
 }
 
@@ -287,35 +614,38 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 		d.persistUserLanguage(u.ID, pack, code)
 	}
 
+	rawKeyHex := normalizeKeyHex(sess.AuthKey.AuthKeyIDHex())
 	perm := sess
 	//fix: login rides the temp key, persist the perm key it was bound to
 	if sess.AuthKey.AuthKeyType != mtp.AuthKeyTypePerm {
 		perm = d.permSessionFor(ctx, sess)
+		if perm == nil || perm.AuthKey == nil {
+			d.log.Warn("rpc: login missing perm session", "session_key", rawKeyHex, "key_type", sess.AuthKey.AuthKeyType)
+			return authErr(401, "AUTH_KEY_UNREGISTERED")
+		}
 	}
 	if perm == nil || perm.AuthKey == nil {
-		d.log.Warn("rpc: login missing perm session", "session_key", sess.AuthKey.AuthKeyIDHex(), "key_type", sess.AuthKey.AuthKeyType)
 		return authErr(500, "INTERNAL")
 	}
 	permKeyHex := normalizeKeyHex(perm.AuthKey.AuthKeyIDHex())
+	// 兜底: 临时 key 已撤销(墓碑)的不允许再登录
+	if rawKeyHex != "" && rawKeyHex != permKeyHex {
+		revoked, rerr := st.IsAuthKeyRevoked(ctx, rawKeyHex)
+		if rerr != nil {
+			return authErr(500, "AUTH_STORE_UNAVAILABLE")
+		}
+		if revoked {
+			d.log.Warn("rpc: login with revoked auth key", "auth_key_id", rawKeyHex)
+			return authErr(401, "AUTH_KEY_UNREGISTERED")
+		}
+	}
 	perm.SetIdentityKeyHex(permKeyHex)
 	if sess != perm {
 		sess.SetIdentityKeyHex(permKeyHex)
 	}
-	//fix: salt must match the one used to encrypt this session
-	if err := st.SaveAuthKey(ctx, permKeyHex, perm.AuthKey.AuthKey,
-		u.ID, perm.AuthKey.AuthKeyType, perm.ServerSalt(), int(perm.AuthKey.ExpiresIn), perm.AuthKey.ExpiresAt); err != nil {
-		d.log.Warn("rpc: save auth key", "err", err)
-		return authErr(500, "AUTH_STORE_UNAVAILABLE")
-	}
-
 	deviceModel, systemVersion, appVersion, apiID := sess.DeviceInfo()
-	_, existed, exErr := st.AuthorizationByKey(ctx, permKeyHex)
-	if exErr != nil {
-		//fix: 预读失败就登录失败, 不能悄悄跳过未确认标记
-		d.log.Warn("rpc: read existing authorization", "user_id", u.ID, "err", exErr)
-		return authErr(500, "AUTH_STORE_UNAVAILABLE")
-	}
-	hash, err := st.UpsertAuthorization(ctx, database.Authorization{
+	// 墓碑/归属校验与写入在同一事务内完成, 登录与并发吊销不会互相覆盖
+	bound, existed, err := st.BindLoginKey(ctx, database.Authorization{
 		AuthKeyID:     permKeyHex,
 		UserID:        u.ID,
 		Layer:         int(perm.Layer()),
@@ -326,11 +656,21 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 		AppVersion:    sanitizeAuthorizationText(appVersion, 64),
 		IP:            sess.LastIP(),
 		TTLDays:       d.defaultTTLDays,
-	})
+	}, perm.AuthKey.AuthKey, perm.AuthKey.AuthKeyType, perm.ServerSalt(),
+		int(perm.AuthKey.ExpiresIn), perm.AuthKey.ExpiresAt)
 	if err != nil {
+		switch {
+		case errors.Is(err, database.ErrAuthKeyRevoked):
+			d.log.Warn("rpc: login with revoked auth key", "auth_key_id", permKeyHex)
+			return authErr(401, "AUTH_KEY_UNREGISTERED")
+		case errors.Is(err, database.ErrAuthKeyOwnerConflict):
+			d.log.Warn("rpc: login auth key already bound to another user", "auth_key_id", permKeyHex)
+			return authErr(401, "AUTH_KEY_UNREGISTERED")
+		}
 		d.log.Error("rpc: write authorization", "user_id", u.ID, "err", err)
 		return authErr(500, "AUTH_STORE_UNAVAILABLE")
 	}
+	hash := bound.Hash
 	if !existed {
 		d.registerNewAuthorization(ctx, st, u.ID, permKeyHex)
 	}
@@ -350,6 +690,23 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 	perm.SetUserID(u.ID)
 	if sess != perm {
 		sess.SetUserID(u.ID)
+	}
+	if !existed {
+		notice := database.Authorization{
+			AuthKeyID:     permKeyHex,
+			UserID:        u.ID,
+			Layer:         int(perm.Layer()),
+			DeviceModel:   sanitizeAuthorizationText(deviceModel, 128),
+			Platform:      authorizationPlatform(apiID),
+			SystemVersion: sanitizeAuthorizationText(systemVersion, 64),
+			APID:          int(apiID),
+			AppVersion:    sanitizeAuthorizationText(appVersion, 64),
+			IP:            sess.LastIP(),
+			CreatedAt:     time.Now(),
+		}
+		if err := d.sendNewLoginNotice(ctx, st, u, notice); err != nil {
+			d.log.Warn("rpc: send new login notice", "user_id", u.ID, "err", err)
+		}
 	}
 	d.bindPresenceConnUser(ctx, u.ID)
 	d.announceSessionOnline(ctx, u.ID)

@@ -59,13 +59,7 @@ func registerDeleteMessagesHandler(d *Dispatcher) {
 			}
 		}
 		actorFinalPts := res.LastPts[viewerID]
-		sentToActor := d.pushToUser(viewerID, &tg.Updates{
-			Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: deletedIDs, Pts: actorDeletePts, PtsCount: len(deletedIDs)}},
-			Users:   []tg.UserClass{},
-			Chats:   []tg.ChatClass{},
-			Date:    now,
-			Seq:     0,
-		})
+		sentToActor := d.pushDeleteUpdatesToUser(ctx, st, viewerID, deletedIDs, actorDeletePts, now)
 		for _, p := range res.Peers {
 			d.history.invalidate(viewerID, p)
 			d.history.invalidate(p, viewerID)
@@ -76,13 +70,7 @@ func registerDeleteMessagesHandler(d *Dispatcher) {
 					pts = res.LastPts[p]
 				}
 				if pts > 0 {
-					sentToPeer := d.pushToUser(p, &tg.Updates{
-						Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{Messages: deletedIDs, Pts: pts, PtsCount: len(deletedIDs)}},
-						Users:   []tg.UserClass{},
-						Chats:   []tg.ChatClass{},
-						Date:    now,
-						Seq:     0,
-					})
+					sentToPeer := d.pushDeleteUpdatesToUser(ctx, st, p, deletedIDs, pts, now)
 					d.log.Debug("rpc: deleteMessages peer push", "viewer", viewerID, "peer", p, "pts", pts, "sessions", sentToPeer)
 				}
 			}
@@ -91,7 +79,7 @@ func registerDeleteMessagesHandler(d *Dispatcher) {
 			d.history.invalidate(c.UserID, c.PeerID)
 			d.history.invalidate(c.PeerID, c.UserID)
 			d.dialogs.invalidate(c.UserID)
-			d.pushToUser(c.UserID, &tg.Updates{
+			d.pushMessageUpdateToUser(ctx, st, c.UserID, int64(c.MaxID), &tg.Updates{
 				Updates: []tg.UpdateClass{&tg.UpdateReadHistoryInbox{
 					Peer:             &tg.PeerUser{UserID: c.PeerID},
 					MaxID:            c.MaxID,

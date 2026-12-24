@@ -167,7 +167,7 @@ func main() {
 		RedisHost:     get("REDIS_HOST", "127.0.0.1"), RedisPort: redisPort,
 		RedisPassword: get("REDIS_PASSWORD", ""), RedisDB: redisDB,
 		SendCodeCooldown:  time.Duration(getInt("SENDCODE_COOLDOWN_SEC", 60)) * time.Second,
-		MaxSendCodePerIP:  getInt("MAX_SENDCODE_PER_IP", 3),
+		MaxSendCodePerIP:  getInt("MAX_SENDCODE_PER_IP", 7),
 		MaxSendCodeGlobal: getInt("MAX_SENDCODE_GLOBAL", 0),
 	})
 	if err != nil {
@@ -555,6 +555,11 @@ func main() {
 				}
 				if n, err := store.DeleteExpiredAlbumReservations(ctx, time.Now().Add(-24*time.Hour), 1000); err == nil && n > 0 {
 					slog.Debug("album reservations: deleted expired", "count", n)
+				}
+				if n, err := store.DeleteExpiredAuthDeliveryReports(ctx, time.Now().Add(-database.AuthDeliveryReportRetention)); err != nil {
+					slog.Warn("auth: delete expired delivery reports", "err", err)
+				} else if n > 0 {
+					slog.Debug("auth: deleted expired delivery reports", "count", n)
 				}
 				if n, err := store.DeleteOldUploadReceipts(ctx, time.Now().Add(-7*24*time.Hour), 500); err == nil && n > 0 {
 					slog.Debug("upload receipts: deleted old", "count", n)

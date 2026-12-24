@@ -210,8 +210,13 @@ func (s *Store) setChatHistoryTTLWithServiceOnce(ctx context.Context, viewerID, 
 func (s *Store) ConversationExists(ctx context.Context, userA, userB int64) (bool, error) {
 	var one int
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT 1 FROM messages WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?) LIMIT 1`,
-		userA, userB, userB, userA).Scan(&one)
+		`SELECT 1 FROM messages m WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))
+		   AND (NOT EXISTS (SELECT 1 FROM message_auth_key_visible v WHERE v.message_id=m.id)
+		        OR EXISTS (SELECT 1 FROM message_auth_key_visible v2
+		                   JOIN authorizations a ON a.auth_key_id=v2.auth_key_id AND a.user_id IN (?,?)
+		                   WHERE v2.message_id=m.id))
+		 LIMIT 1`,
+		userA, userB, userB, userA, userA, userB).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -317,8 +322,13 @@ func userDefaultHistoryTTLTx(ctx context.Context, tx *sql.Tx, userID int64) (int
 func conversationEmptyTx(ctx context.Context, tx *sql.Tx, fromID, toID int64) (bool, error) {
 	var one int
 	err := tx.QueryRowContext(ctx,
-		`SELECT 1 FROM messages WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?) LIMIT 1`,
-		fromID, toID, toID, fromID).Scan(&one)
+		`SELECT 1 FROM messages m WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))
+		   AND (NOT EXISTS (SELECT 1 FROM message_auth_key_visible v WHERE v.message_id=m.id)
+		        OR EXISTS (SELECT 1 FROM message_auth_key_visible v2
+		                   JOIN authorizations a ON a.auth_key_id=v2.auth_key_id AND a.user_id IN (?,?)
+		                   WHERE v2.message_id=m.id))
+		 LIMIT 1`,
+		fromID, toID, toID, fromID, fromID, toID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
@@ -560,6 +570,7 @@ func (s *Store) expireMessagesChunk(ctx context.Context, cands []expireCandidate
 		if _, err := tx.ExecContext(ctx, `DELETE FROM message_hidden WHERE message_id=?`, c.id); err != nil {
 			return nil, err
 		}
+		//getDifference删除分支利用这些行来抑制针对不可见设备的删除事件
 		res.Deleted = append(res.Deleted, c.id)
 		pair := [2]int64{c.fromID, c.toID}
 		if pair[0] > pair[1] {
@@ -618,13 +629,15 @@ func applyDeletedUnreadCorrectionsTx(ctx context.Context, tx *sql.Tx, deletedUnr
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
+		//dialog_read在同一用户的不同设备间共享 而消息的可见性则取决于具体的authkey
 		var minLive sql.NullInt64
 		if err := tx.QueryRowContext(ctx,
 			`SELECT MIN(m.id) FROM messages m
 			 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))
 			   AND m.id > ? AND m.from_id <> ?
-			   AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)`,
-			k.peer, k.user, k.user, k.peer, readMax, k.user, k.user).Scan(&minLive); err != nil {
+			   AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)
+			   AND `+visibleForAnyAuthorizationCond("m"),
+			k.peer, k.user, k.user, k.peer, readMax, k.user, k.user, k.user).Scan(&minLive); err != nil {
 			return nil, err
 		}
 		boundary := int64(0)
@@ -647,8 +660,9 @@ func applyDeletedUnreadCorrectionsTx(ctx context.Context, tx *sql.Tx, deletedUnr
 			`SELECT COUNT(*) FROM messages m
 			 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))
 			   AND m.id > ? AND m.from_id <> ?
-			   AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)`,
-			k.peer, k.user, k.user, k.peer, boundary, k.user, k.user).Scan(&stillUnread); err != nil {
+			   AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.user_id=? AND h.message_id=m.id)
+			   AND `+visibleForAnyAuthorizationCond("m"),
+			k.peer, k.user, k.user, k.peer, boundary, k.user, k.user, k.user).Scan(&stillUnread); err != nil {
 			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx,

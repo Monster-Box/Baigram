@@ -16,10 +16,13 @@ const hiddenFilterM2 = ` AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.
 
 func (s *Store) CountConversation(ctx context.Context, userID, peerID int64) (int, error) {
 	var n int
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{userID, peerID, peerID, userID, userID}
+	args = append(args, afArgs...)
 	err := s.DB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM messages m
-		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`+hiddenFilter,
-		userID, peerID, peerID, userID, userID).Scan(&n)
+		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`+hiddenFilter+af,
+		args...).Scan(&n)
 	return n, err
 }
 
@@ -42,11 +45,15 @@ func (s *Store) ConversationHasUserMessage(ctx context.Context, userA, userB int
 }
 
 func (s *Store) GetHistoryNewer(ctx context.Context, userID, peerID, minID int64, limit int) ([]Message, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{userID, peerID, peerID, userID, minID, userID}
+	args = append(args, afArgs...)
+	args = append(args, limit)
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT `+messageCols+` FROM messages m
 		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))
-		   AND m.id > ?`+hiddenFilter+` ORDER BY m.id ASC LIMIT ?`,
-		userID, peerID, peerID, userID, minID, userID, limit)
+		   AND m.id > ?`+hiddenFilter+af+` ORDER BY m.id ASC LIMIT ?`,
+		args...)
 	if err != nil {
 		return nil, err
 	}
@@ -55,11 +62,15 @@ func (s *Store) GetHistoryNewer(ctx context.Context, userID, peerID, minID int64
 }
 
 func (s *Store) GetHistoryBeforeDate(ctx context.Context, userID, peerID int64, offsetDate, limit int) ([]Message, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{userID, peerID, peerID, userID, offsetDate, userID}
+	args = append(args, afArgs...)
+	args = append(args, limit)
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT `+messageCols+` FROM messages m
 		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))
-		   AND m.date < ?`+hiddenFilter+` ORDER BY m.id DESC LIMIT ?`,
-		userID, peerID, peerID, userID, offsetDate, userID, limit)
+		   AND m.date < ?`+hiddenFilter+af+` ORDER BY m.id DESC LIMIT ?`,
+		args...)
 	if err != nil {
 		return nil, err
 	}
@@ -68,11 +79,28 @@ func (s *Store) GetHistoryBeforeDate(ctx context.Context, userID, peerID int64, 
 }
 
 func (s *Store) MaxVisibleMessageID(ctx context.Context, userID, peerID int64) (int64, error) {
+	return s.MaxVisibleMessageIDAt(ctx, userID, peerID, 0)
+}
+
+//限定已读边界 确保隐藏的messageid绝不会成为MaxID
+func (s *Store) MaxVisibleMessageIDAt(ctx context.Context, userID, peerID, maxID int64) (int64, error) {
+	return s.MaxVisibleMessageIDForKey(ctx, userID, peerID, maxID, MessageAuthKey(ctx))
+}
+
+//pash read state
+func (s *Store) MaxVisibleMessageIDForKey(ctx context.Context, userID, peerID, maxID int64, key string) (int64, error) {
 	var id int64
-	err := s.DB.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(m.id),0) FROM messages m
-		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`+hiddenFilter,
-		userID, peerID, peerID, userID, userID).Scan(&id)
+	af, afArgs := messageAuthKeyFilterForKey(key, "m")
+	args := []any{userID, peerID, peerID, userID, userID}
+	q := `SELECT COALESCE(MAX(m.id),0) FROM messages m
+		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter
+	if maxID > 0 {
+		q += ` AND m.id <= ?`
+		args = append(args, maxID)
+	}
+	q += af
+	args = append(args, afArgs...)
+	err := s.DB.QueryRowContext(ctx, q, args...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -94,12 +122,15 @@ func (s *Store) ReadState(ctx context.Context, ownerID, peerID int64) (inbox, ou
 
 func (s *Store) UnreadCount(ctx context.Context, viewerID, peerID, readInboxMaxID int64) (int, error) {
 	var n int
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{viewerID, peerID, peerID, viewerID, readInboxMaxID, viewerID, viewerID}
+	args = append(args, afArgs...)
 	err := s.DB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM messages m
 		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))
 		   AND m.id > ?
-		   AND m.from_id <> ?`+hiddenFilter,
-		viewerID, peerID, peerID, viewerID, readInboxMaxID, viewerID, viewerID).Scan(&n)
+		   AND m.from_id <> ?`+hiddenFilter+af,
+		args...).Scan(&n)
 	return n, err
 }
 
@@ -182,26 +213,31 @@ func (s *Store) markReadTxOnce(ctx context.Context, ownerID, peerID int64, maxID
 
 func (s *Store) CountDialogs(ctx context.Context, userID int64) (int, error) {
 	var n int
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{userID, userID, userID, userID}
+	args = append(args, afArgs...)
 	err := s.DB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM (
 			SELECT CASE WHEN m.from_id=? THEN m.to_id ELSE m.from_id END AS peer
 			FROM messages m
-			WHERE (m.from_id=? OR m.to_id=?)`+hiddenFilter+`
+			WHERE (m.from_id=? OR m.to_id=?)`+hiddenFilter+af+`
 			GROUP BY peer) x`,
-		userID, userID, userID, userID).Scan(&n)
+		args...).Scan(&n)
 	return n, err
 }
 
 func (s *Store) GetDialogsPage(ctx context.Context, userID, offsetID, offsetDate int64, limit int) ([]Message, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m2")
 	q := `SELECT ` + messageCols + ` FROM messages m
 		JOIN (
 			SELECT CASE WHEN from_id=? THEN to_id ELSE from_id END AS peer, MAX(id) AS mid
 			FROM messages m2
-			WHERE (from_id=? OR to_id=?)` + hiddenFilterM2 + `
+			WHERE (from_id=? OR to_id=?)` + hiddenFilterM2 + af + `
 			GROUP BY peer
 		) t ON m.id=t.mid
 		WHERE 1=1`
 	args := []any{userID, userID, userID, userID}
+	args = append(args, afArgs...)
 	if offsetID > 0 {
 		q += ` AND m.id < ?`
 		args = append(args, offsetID)
@@ -221,10 +257,13 @@ func (s *Store) GetDialogsPage(ctx context.Context, userID, offsetID, offsetDate
 }
 
 func (s *Store) GetVisibleMessage(ctx context.Context, userID, id int64) (*Message, error) {
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	args := []any{id, userID, userID, userID}
+	args = append(args, afArgs...)
 	row := s.DB.QueryRowContext(ctx,
 		`SELECT `+messageCols+` FROM messages m
-		 WHERE m.id=? AND (m.from_id=? OR m.to_id=?)`+hiddenFilter,
-		id, userID, userID, userID)
+		 WHERE m.id=? AND (m.from_id=? OR m.to_id=?)`+hiddenFilter+af,
+		args...)
 	return scanMessage(row)
 }
 

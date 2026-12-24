@@ -382,16 +382,22 @@ func (d *Dispatcher) onAuthorizationRevoked(ctx context.Context, a database.Auth
 	keys := append([]string{keyHex}, d.tempHexesFor(ctx, keyHex)...)
 	keys = append(keys, d.sessionKeysForIdentity(keyHex)...)
 	keys = dedupeKeys(keys)
+	for _, k := range keys {
+		d.removeAuthz(k)
+	}
+	d.forgetTempBindings(keys...)
 
 	closeFn := func() {
 		if d.closeConns != nil {
 			d.closeConns(keys)
 		}
 		d.clearSessionUser(keys)
-		//fix: 会话保留让重连吃401; 只回收仍处于撤销状态的会话
-		d.afterFunc(revokedSessionRetention, func() {
-			d.removeKeySessionsIfCleared(keys)
-		})
+		if d.presence != nil {
+			d.presence.clearSessionsForAuthKeys(keys)
+		}
+		d.unbindPresenceConns(keys)
+		// 撤销即回收, 不保留已撤销会话
+		d.removeKeySessions(keys)
 	}
 	if closeNow {
 		closeFn()

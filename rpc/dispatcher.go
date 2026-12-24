@@ -58,6 +58,8 @@ type Dispatcher struct {
 	gifTranscoder media.GIFTranscoder
 	//sessions resolves perm auth keys for auth.bindTempAuthKey
 	sessions *mtp.SessionManager
+	//loginTokens stores short-lived QR login tokens
+	loginTokens *loginTokenRegistry
 	//fix: temp auth_key hex -> perm auth_key hex (PFS binding)
 	tempMu            sync.Mutex
 	tempKeyBindings   map[string]tempKeyBinding
@@ -200,6 +202,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		touchEvery:             time.Minute,
 		authorizationListLimit: 200,
 		confirmWindow:          authorizationConfirmWindow,
+		loginTokens:            newLoginTokenRegistry(),
 		calls:                  phone.NewCallService(phone.Config{}),
 		callSignalingMaxBytes:  65536,
 		callNow:                time.Now,
@@ -227,7 +230,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerDialogMetaHandlers(d)
 	registerDialogFilterHandlers(d)
 	registerGlobalPrivacyHandlers(d)
-	registerHistoryTTLHandlers(d)//history ttl
+	registerHistoryTTLHandlers(d) //history ttl
 	registerDeleteMessagesHandler(d)
 	registerSearchMessagesHandler(d)
 	registerStatusHandlers(d)
@@ -443,7 +446,11 @@ func (d *Dispatcher) handleAtLayer(ctx context.Context, sess *mtp.Session, layer
 		}
 	}
 
-	out, err := d.table.Serve(withRPCSession(ctx, sess), taken)
+	serveCtx := withRPCSession(ctx, sess)
+	if key := d.identityKeyHex(sess); key != "" {
+		serveCtx = database.WithMessageAuthKey(serveCtx, key)
+	}
+	out, err := d.table.Serve(serveCtx, taken)
 	if err != nil {
 		var rpcErr *tgerr.Error
 		if errors.As(err, &rpcErr) {

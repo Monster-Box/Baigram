@@ -80,6 +80,13 @@ func authorizationHashRound(keyHex string, round int) int64 {
 
 const maxUpsertAttempts = 3
 
+var (
+	// ErrAuthKeyRevoked is returned when the auth key has a revocation tombstone.
+	ErrAuthKeyRevoked = errors.New("authorization: auth key revoked")
+	// ErrAuthKeyOwnerConflict is returned when the auth key is owned by another user.
+	ErrAuthKeyOwnerConflict = errors.New("authorization: auth key owned by another user")
+)
+
 // isRetryableTxErr 死锁(1213)/锁等待超时(1205) 可重试
 func isRetryableTxErr(err error) bool {
 	var me *mysql.MySQLError
@@ -139,67 +146,186 @@ func (s *Store) upsertAuthorizationOnce(ctx context.Context, a Authorization, ha
 	}
 	defer tx.Rollback()
 
+	if err := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM revoked_auth_keys WHERE auth_key_id = ? FOR UPDATE`, a.AuthKeyID).Scan(new(int)); err == nil {
+		return 0, ErrAuthKeyRevoked
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+
 	//已存在的key走UPDATE
-	var existingHash int64
+	var existingHash, existingUser int64
 	err = tx.QueryRowContext(ctx,
-		`SELECT hash FROM authorizations WHERE auth_key_id = ? FOR UPDATE`, a.AuthKeyID).Scan(&existingHash)
+		`SELECT user_id, hash FROM authorizations WHERE auth_key_id = ? FOR UPDATE`, a.AuthKeyID).Scan(&existingUser, &existingHash)
 	switch {
 	case err == nil:
+		if existingUser != a.UserID {
+			return 0, ErrAuthKeyOwnerConflict
+		}
 		hash = existingHash
 		if err := updateAuthorizationTx(ctx, tx, a, hash); err != nil {
 			return 0, err
 		}
 	case errors.Is(err, sql.ErrNoRows):
-		inserted := false
-		for round := 0; round < 8; round++ {
-			_, err := tx.ExecContext(ctx, `
-				INSERT INTO authorizations
-					(auth_key_id, user_id, hash, layer, device_model, platform, system_version,
-					 api_id, app_version, ip, password_pending, ttl_days, created_at, active_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NOW(),NOW())`,
-				a.AuthKeyID, a.UserID, hash, a.Layer, a.DeviceModel, a.Platform,
-				a.SystemVersion, a.APID, a.AppVersion, a.IP, boolInt(a.PasswordPending), a.TTLDays)
-			if err == nil {
-				inserted = true
-				break
-			}
-			var me *mysql.MySQLError
-			if !errors.As(err, &me) || me.Number != 1062 {
-				return 0, err
-			}
-			var holder string
-			if qerr := tx.QueryRowContext(ctx,
-				`SELECT auth_key_id FROM authorizations WHERE user_id = ? AND hash = ?`,
-				a.UserID, hash).Scan(&holder); qerr != nil {
-				return 0, err
-			}
-			if holder == a.AuthKeyID {
-				if err := updateAuthorizationTx(ctx, tx, a, hash); err != nil {
-					return 0, err
-				}
-				inserted = true
-				break
-			}
-			hash = authorizationHashRound(a.AuthKeyID, round+1)
-			if hash == 0 {
-				return 0, err
-			}
+		insertedHash, ierr := insertAuthorizationTx(ctx, tx, a, hash)
+		if ierr != nil {
+			return 0, ierr
 		}
-		if !inserted {
-			return 0, errors.New("authorization: hash collision not resolvable")
-		}
+		hash = insertedHash
 	default:
 		return 0, err
 	}
 
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM revoked_auth_keys WHERE auth_key_id = ?`, a.AuthKeyID); err != nil {
-		return 0, err
-	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	return hash, nil
+}
+
+//插入一条新的授权记录
+func insertAuthorizationTx(ctx context.Context, tx *sql.Tx, a Authorization, hash int64) (int64, error) {
+	inserted := false
+	for round := 0; round < 8; round++ {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO authorizations
+				(auth_key_id, user_id, hash, layer, device_model, platform, system_version,
+				 api_id, app_version, ip, password_pending, ttl_days, created_at, active_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NOW(),NOW())`,
+			a.AuthKeyID, a.UserID, hash, a.Layer, a.DeviceModel, a.Platform,
+			a.SystemVersion, a.APID, a.AppVersion, a.IP, boolInt(a.PasswordPending), a.TTLDays)
+		if err == nil {
+			inserted = true
+			break
+		}
+		var me *mysql.MySQLError
+		if !errors.As(err, &me) || me.Number != 1062 {
+			return 0, err
+		}
+		var holder string
+		if qerr := tx.QueryRowContext(ctx,
+			`SELECT auth_key_id FROM authorizations WHERE user_id = ? AND hash = ?`,
+			a.UserID, hash).Scan(&holder); qerr != nil {
+			return 0, err
+		}
+		if holder == a.AuthKeyID {
+			if err := updateAuthorizationTx(ctx, tx, a, hash); err != nil {
+				return 0, err
+			}
+			inserted = true
+			break
+		}
+		hash = authorizationHashRound(a.AuthKeyID, round+1)
+		if hash == 0 {
+			return 0, err
+		}
+	}
+	if !inserted {
+		return 0, errors.New("authorization: hash collision not resolvable")
+	}
+	return hash, nil
+}
+
+//原子持久化存储身份验证密钥及其针对 a.UserID 的授权
+func (s *Store) BindLoginKey(ctx context.Context, a Authorization, key []byte, keyType int,
+	salt int64, expiresIn int, expiresAt int64) (Authorization, bool, error) {
+	if a.AuthKeyID == "" || a.UserID == 0 {
+		return Authorization{}, false, errors.New("authorization: auth_key_id and user_id are required")
+	}
+	if keyType < 1 || keyType > 3 {
+		return Authorization{}, false, fmt.Errorf("refuse to persist auth key type=%d", keyType)
+	}
+	hash := a.Hash
+	if hash == 0 {
+		hash = AuthorizationHash(a.AuthKeyID)
+	}
+	if hash == 0 {
+		return Authorization{}, false, errors.New("authorization: bad auth_key_id")
+	}
+	for attempt := 0; attempt < maxUpsertAttempts; attempt++ {
+		row, existed, err := s.bindLoginKeyOnce(ctx, a, key, keyType, salt, expiresIn, expiresAt, hash)
+		if err == nil {
+			return row, existed, nil
+		}
+		if !isRetryableTxErr(err) || attempt == maxUpsertAttempts-1 {
+			return Authorization{}, false, err
+		}
+	}
+	return Authorization{}, false, errors.New("authorization: bind retry exhausted")
+}
+
+func (s *Store) bindLoginKeyOnce(ctx context.Context, a Authorization, key []byte, keyType int,
+	salt int64, expiresIn int, expiresAt int64, hash int64) (Authorization, bool, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Authorization{}, false, err
+	}
+	defer tx.Rollback()
+
+	if err := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM revoked_auth_keys WHERE auth_key_id = ? FOR UPDATE`, a.AuthKeyID).Scan(new(int)); err == nil {
+		return Authorization{}, false, ErrAuthKeyRevoked
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Authorization{}, false, err
+	}
+
+	var keyOwner sql.NullInt64
+	err = tx.QueryRowContext(ctx,
+		`SELECT user_id FROM auth_keys WHERE auth_key_id = ? FOR UPDATE`, a.AuthKeyID).Scan(&keyOwner)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO auth_keys (auth_key_id, auth_key, user_id, key_type, server_salt, expires_in, expires_at)
+			 VALUES (?,?,?,?,?,?,?)`,
+			a.AuthKeyID, key, a.UserID, keyType, salt, expiresIn, expiresAt); err != nil {
+			return Authorization{}, false, err
+		}
+	case err != nil:
+		return Authorization{}, false, err
+	default:
+		if keyOwner.Valid && keyOwner.Int64 != 0 && keyOwner.Int64 != a.UserID {
+			return Authorization{}, false, ErrAuthKeyOwnerConflict
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE auth_keys SET user_id = ?, server_salt = ?, expires_at = ? WHERE auth_key_id = ?`,
+			a.UserID, salt, expiresAt, a.AuthKeyID); err != nil {
+			return Authorization{}, false, err
+		}
+	}
+
+	existed := false
+	var existingUser, existingHash int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT user_id, hash FROM authorizations WHERE auth_key_id = ? FOR UPDATE`, a.AuthKeyID).
+		Scan(&existingUser, &existingHash)
+	switch {
+	case err == nil:
+		if existingUser != a.UserID {
+			return Authorization{}, false, ErrAuthKeyOwnerConflict
+		}
+		existed = true
+		hash = existingHash
+		if err := updateAuthorizationTx(ctx, tx, a, hash); err != nil {
+			return Authorization{}, false, err
+		}
+	case errors.Is(err, sql.ErrNoRows):
+		insertedHash, ierr := insertAuthorizationTx(ctx, tx, a, hash)
+		if ierr != nil {
+			return Authorization{}, false, ierr
+		}
+		hash = insertedHash
+	default:
+		return Authorization{}, false, err
+	}
+
+	row, err := scanAuthorization(tx.QueryRowContext(ctx,
+		`SELECT `+authorizationColumns+` FROM authorizations WHERE auth_key_id = ?`, a.AuthKeyID))
+	if err != nil {
+		return Authorization{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Authorization{}, false, err
+	}
+	return row, existed, nil
 }
 
 func updateAuthorizationTx(ctx context.Context, tx *sql.Tx, a Authorization, hash int64) error {
@@ -352,7 +478,37 @@ func putAuthKeyTombstone(ctx context.Context, tx *sql.Tx, keyHex string, userID 
 	return err
 }
 
+//用于判断 keyHex 是否存在撤销标记
+func (s *Store) IsAuthKeyRevoked(ctx context.Context, keyHex string) (bool, error) {
+	var one int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT 1 FROM revoked_auth_keys WHERE auth_key_id=?`, keyHex).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+//遇到数据库死锁 重试fn
+func retryDeadlock(fn func() error) error {
+	var err error
+	for attempt := 0; attempt < maxUpsertAttempts; attempt++ {
+		err = fn()
+		if err == nil || !isRetryableTxErr(err) || attempt == maxUpsertAttempts-1 {
+			return err
+		}
+	}
+	return err
+}
+
 func (s *Store) DeleteAuthorizationByKey(ctx context.Context, keyHex string) error {
+	return retryDeadlock(func() error { return s.deleteAuthorizationByKeyOnce(ctx, keyHex) })
+}
+
+func (s *Store) deleteAuthorizationByKeyOnce(ctx context.Context, keyHex string) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -375,6 +531,20 @@ func (s *Store) DeleteAuthorizationByKey(ctx context.Context, keyHex string) err
 }
 
 func (s *Store) DeleteAuthorizationByHash(ctx context.Context, userID, hash int64) (Authorization, bool, error) {
+	var row Authorization
+	var ok bool
+	err := retryDeadlock(func() error {
+		var derr error
+		row, ok, derr = s.deleteAuthorizationByHashOnce(ctx, userID, hash)
+		return derr
+	})
+	if err != nil {
+		return Authorization{}, false, err
+	}
+	return row, ok, nil
+}
+
+func (s *Store) deleteAuthorizationByHashOnce(ctx context.Context, userID, hash int64) (Authorization, bool, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Authorization{}, false, err
@@ -402,7 +572,7 @@ func (s *Store) DeleteAuthorizationByHash(ctx context.Context, userID, hash int6
 	} else if n != 1 {
 		return Authorization{}, false, nil
 	}
-	if err := putAuthKeyTombstone(ctx, tx, a.AuthKeyID, a.UserID); err != nil {
+	if _, err := deleteAuthKeyTreeTx(ctx, tx, a.AuthKeyID, a.UserID); err != nil {
 		return Authorization{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -412,6 +582,19 @@ func (s *Store) DeleteAuthorizationByHash(ctx context.Context, userID, hash int6
 }
 
 func (s *Store) DeleteAuthorizationsExcept(ctx context.Context, userID int64, keepKeyHex string) ([]Authorization, error) {
+	var deleted []Authorization
+	err := retryDeadlock(func() error {
+		var derr error
+		deleted, derr = s.deleteAuthorizationsExceptOnce(ctx, userID, keepKeyHex)
+		return derr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return deleted, nil
+}
+
+func (s *Store) deleteAuthorizationsExceptOnce(ctx context.Context, userID int64, keepKeyHex string) ([]Authorization, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -457,7 +640,7 @@ func (s *Store) DeleteAuthorizationsExcept(ctx context.Context, userID int64, ke
 		return nil, fmt.Errorf("authorization: revoke-all deleted %d of %d rows", n, len(deleted))
 	}
 	for _, a := range deleted {
-		if err := putAuthKeyTombstone(ctx, tx, a.AuthKeyID, a.UserID); err != nil {
+		if _, err := deleteAuthKeyTreeTx(ctx, tx, a.AuthKeyID, a.UserID); err != nil {
 			return nil, err
 		}
 	}
@@ -652,7 +835,7 @@ func (s *Store) ExpireAuthorizations(ctx context.Context, limit int) ([]Authoriz
 			return nil, err
 		}
 		if n == 1 {
-			if err := putAuthKeyTombstone(ctx, tx, a.AuthKeyID, a.UserID); err != nil {
+			if _, err := deleteAuthKeyTreeTx(ctx, tx, a.AuthKeyID, a.UserID); err != nil {
 				return nil, err
 			}
 			removed = append(removed, a)
@@ -716,6 +899,43 @@ func (s *Store) OldAuthorizations(ctx context.Context, userID int64, excludeKey 
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+
+func (s *Store) PromptAuthorizations(ctx context.Context, userID int64, excludeKey string, cutoff time.Time) ([]Authorization, error) {
+	rows, err := s.DB.QueryContext(ctx, // 执行带上下文的参数化查询
+		"SELECT "+authorizationColumns+` FROM authorizations
+		 WHERE user_id=? AND auth_key_id<>? AND (unconfirmed=0 OR created_at<=?)
+		 ORDER BY created_at`, userID, excludeKey, cutoff)
+	if err != nil {
+		return nil, err//返回空切片和错误
+	}
+	defer rows.Close()
+	out := make([]Authorization, 0, 4)
+	for rows.Next() {
+		a, err := scanAuthorization(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)// 追加到结果切片
+	}
+	return out, rows.Err()
+}
+
+// 检查用户是否存在除excludeKey 之外的已确认授权
+func (s *Store) HasConfirmedOtherAuthorization(ctx context.Context, userID int64, excludeKey string) (bool, error) {
+	var one int// 用于接收占位查询结果的变量
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT 1 FROM authorizations
+		 WHERE user_id=? AND auth_key_id<>? AND unconfirmed=0
+		 LIMIT 1`, userID, excludeKey).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) { //未查到任何记录
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) SetAuthorizationUnconfirmed(ctx context.Context, keyHex string, unconfirmed bool) error {

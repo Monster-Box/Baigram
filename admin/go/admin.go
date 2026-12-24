@@ -163,7 +163,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/admin/api/v1/users/", s.guard("users", s.handleUserByID))
 	s.mux.HandleFunc("/admin/api/v1/wallpapers", s.guard("wallpapers", s.handleWallpapers))
 	s.mux.HandleFunc("/admin/api/v1/wallpapers/", s.guard("wallpapers", s.handleWallPaperByID))
-	s.mux.HandleFunc("/admin/api/v1/call-ratings", s.guard("calls", s.handleCallRatings))//calls路由
+	s.mux.HandleFunc("/admin/api/v1/call-ratings", s.guard("calls", s.handleCallRatings)) //calls路由
+	s.mux.HandleFunc("/admin/api/v1/auth-delivery-reports", s.guard("auth_reports", s.handleAuthDeliveryReports))
 	s.mux.HandleFunc("/admin/api/v1/permissions", s.guard("admins", s.handlePermissionModules))
 	s.mux.HandleFunc("/admin/api/", func(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusNotFound, "not found")
@@ -282,7 +283,7 @@ func (s *Server) handleTwoFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if s.blocked(ip) {//ip层限流
+	if s.blocked(ip) { //ip层限流
 		respondErr(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
 		return
 	}
@@ -301,7 +302,7 @@ func (s *Server) handleTwoFA(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusUnauthorized, "动态验证码错误")
 		return
 	}
-	if _, ok := s.takeTicket(req.Ticket); !ok {//检查登录状态是否过期
+	if _, ok := s.takeTicket(req.Ticket); !ok { //检查登录状态是否过期
 		respondErr(w, http.StatusUnauthorized, "登录已过期，请重新登录") //返回错误
 		return
 	}

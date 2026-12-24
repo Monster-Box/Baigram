@@ -203,20 +203,10 @@ func (d *Dispatcher) SweepExpiredMessages(ctx context.Context) (int, error) {
 			d.pins.invalidate(pair[1], pair[0])
 		}
 		for _, del := range res.Deletions {
-			d.pushToUser(del.UserID, &tg.Updates{
-				Updates: []tg.UpdateClass{&tg.UpdateDeleteMessages{
-					Messages: []int{int(del.MsgID)},
-					Pts:      del.Pts,
-					PtsCount: 1,
-				}},
-				Users: []tg.UserClass{},
-				Chats: []tg.ChatClass{},
-				Date:  now,
-				Seq:   0,
-			})
+			d.pushDeleteUpdatesToUser(ctx, st, del.UserID, []int{int(del.MsgID)}, del.Pts, now)
 		}
 		for _, corr := range res.ReadCorrections {
-			d.pushToUser(corr.UserID, &tg.Updates{
+			d.pushMessageUpdateToUser(ctx, st, corr.UserID, int64(corr.MaxID), &tg.Updates{
 				Updates: []tg.UpdateClass{&tg.UpdateReadHistoryInbox{
 					Peer:             &tg.PeerUser{UserID: corr.PeerID},
 					MaxID:            corr.MaxID,

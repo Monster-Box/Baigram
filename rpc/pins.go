@@ -140,6 +140,14 @@ func registerPinHandlers(d *Dispatcher) {
 			return nil, authErr(400, "MESSAGE_ID_INVALID")
 		}
 
+		// A message restricted to some of the viewer's auth keys must not turn
+		// into an unrestricted pin service message; carry the same visibility
+		// onto the announcement and skip it when nobody can see the message.
+		msgVisibleKeys, err := st.MessageVisibleAuthKeys(ctx, viewerID, msgID)
+		if err != nil {
+			return nil, err
+		}
+
 		ownerPinned := d.isPinned(ctx, st, viewerID, peer.ID, msgID)
 		shared := peer.ID != viewerID && !req.PmOneside
 		peerPinned := false
@@ -186,8 +194,11 @@ func registerPinHandlers(d *Dispatcher) {
 
 		var svc *database.Message
 		ownerPts, peerPts := 0, 0
-		if !req.Unpin && shared && (ownerChanged || peerChanged) {
-			svc, ownerPts, peerPts, err = st.AddServiceMessage(ctx, viewerID, peer.ID, pinActionPinMsg, msgID, int(time.Now().Unix()))
+		if !req.Unpin && shared && (ownerChanged || peerChanged) && (msgVisibleKeys == nil || len(msgVisibleKeys) > 0) {
+			svc, ownerPts, peerPts, err = st.AddServiceMessageEx(ctx, database.ServiceMessageRequest{
+				FromID: viewerID, ToID: peer.ID, Action: pinActionPinMsg, ReplyTo: msgID,
+				Date: int(time.Now().Unix()), VisibleForAuthKeys: msgVisibleKeys,
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -377,6 +388,7 @@ func (d *Dispatcher) pinUpdates(ctx context.Context, st *database.Store, viewerI
 
 func (d *Dispatcher) pushPinUpdate(ctx context.Context, st *database.Store, targetID, fromID int64, svc *database.Message, pts int, pinned bool, msgID int64) {
 	d.asyncPush(targetID, func() {
+		ctx := context.WithoutCancel(ctx)
 		updates := make([]tg.UpdateClass, 0, 2)
 		if svc != nil {
 			updates = append(updates, &tg.UpdateNewMessage{
@@ -394,7 +406,9 @@ func (d *Dispatcher) pushPinUpdate(ctx context.Context, st *database.Store, targ
 		if to, err := st.GetUserByID(ctx, targetID); err == nil {
 			users = append(users, d.userTLFor(ctx, st, contactDisplay(to, aliases), targetID))
 		}
-		d.pushToUser(targetID, &tg.Updates{
+		// Pin updates about msgID must only reach devices that can see it;
+		// pushMessageUpdateToUser fails closed when visibility is unknown.
+		d.pushMessageUpdateToUser(ctx, st, targetID, msgID, &tg.Updates{
 			Updates: updates,
 			Users:   users,
 			Chats:   []tg.ChatClass{},

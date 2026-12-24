@@ -50,6 +50,17 @@ func (s *Store) deleteMessagesTxOnce(ctx context.Context, actorID int64, ids []i
 		if herr == nil {
 			return nil
 		}
+		//消息仅限于通过所有者已不再持有的授权密钥，那么它对所有设备而言都是不可见的，且不应被计入未读消息
+		var visible int
+		verr := tx.QueryRowContext(ctx,
+			`SELECT 1 FROM messages m WHERE m.id=? AND `+visibleForAnyAuthorizationCond("m"),
+			id, ownerID).Scan(&visible)
+		if verr != nil && !errors.Is(verr, sql.ErrNoRows) {
+			return verr
+		}
+		if errors.Is(verr, sql.ErrNoRows) {
+			return nil
+		}
 		var readMax int64
 		rerr := tx.QueryRowContext(ctx,
 			`SELECT read_inbox_max_id FROM dialog_read WHERE owner_id=? AND peer_id=?`,
@@ -79,6 +90,14 @@ func (s *Store) deleteMessagesTxOnce(ctx context.Context, actorID int64, ids []i
 		if fromID != actorID && toID != actorID {
 			continue
 		}
+		//对于当前会话而言 不可见的消息即视为不存在
+		invisible, verr := messageInvisibleForAuthKey(ctx, tx, id, MessageAuthKey(ctx))
+		if verr != nil {
+			return nil, verr
+		}
+		if invisible {
+			continue
+		}
 		peerID := toID
 		if actorID == toID {
 			peerID = fromID
@@ -92,6 +111,8 @@ func (s *Store) deleteMessagesTxOnce(ctx context.Context, actorID int64, ids []i
 			if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id=?`, id); err != nil {
 				return nil, err
 			}
+			// getDifference updates for all participants
+			// 针对某些设备的不可见消息，，抑制针对这些设备的删除事件
 			participants := []int64{fromID}
 			if toID != fromID {
 				participants = append(participants, toID)

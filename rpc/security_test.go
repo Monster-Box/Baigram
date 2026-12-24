@@ -237,8 +237,8 @@ func TestAuthResetAuthorizations(t *testing.T) {
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_keys WHERE user_id=?`, alice.ID).Scan(&aliceKeys); err != nil {
 		t.Fatalf("count alice keys: %v", err)
 	}
-	if aliceKeys != 2 {
-		t.Fatalf("reset must keep protocol keys for reconnect, got %d", aliceKeys)
+	if aliceKeys != 1 {
+		t.Fatalf("reset must remove revoked keys and keep only current, got %d", aliceKeys)
 	}
 	if _, found, err := st.AuthorizationByKey(ctx, bobHex); err != nil || !found {
 		t.Fatalf("reset must not touch other users: found=%v err=%v", found, err)
@@ -249,11 +249,14 @@ func TestAuthResetAuthorizations(t *testing.T) {
 	if !mgr.HasAuthKey(aliceSess.AuthKeyIDBytes()) || aliceSess.UserID() != alice.ID {
 		t.Fatal("calling session must survive reset")
 	}
-	if !mgr.HasAuthKey(otherSess.AuthKeyIDBytes()) {
-		t.Fatal("revoked session must stay until delayed cleanup so reconnect gets 401")
-	}
 	if otherSess.UserID() != 0 {
 		t.Fatal("revoked session must lose its user binding")
+	}
+	if mgr.HasAuthKey(otherSess.AuthKeyIDBytes()) {
+		t.Fatal("revoked session must be removed from session manager")
+	}
+	if revoked, err := st.IsAuthKeyRevoked(ctx, otherHex); err != nil || !revoked {
+		t.Fatalf("other key tombstone = %v, err=%v; want revoked", revoked, err)
 	}
 }
 

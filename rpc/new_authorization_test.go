@@ -9,6 +9,7 @@ import (
 	"github.com/gotd/td/tg"
 
 	"github.com/Monster-Box/Baigram/database"
+	"github.com/Monster-Box/Baigram/mtp"
 )
 
 func decodeUpdateNewAuthorization(t *testing.T, upd *tg.UpdateNewAuthorization) *tg.UpdateNewAuthorization {
@@ -190,30 +191,59 @@ func TestChangeAuthorizationSettingsConfirms(t *testing.T) {
 	}
 }
 
-func TestResetAuthorizationsBlockedUnconfirmed(t *testing.T) {
-	st := openTestStore(t)
-	d := newMediaDispatcher(t, st)
-	user := newTestUser(t, st, "AuthR")
-	ctx := context.Background()
-
-	sess := newAuthTestSession(t)
-	sess.SetUserID(user.ID)
-	keyHex := normalizeKeyHex(sess.AuthKey.AuthKeyIDHex())
-	seedAuthorization(t, st, user.ID, keyHex, "New Phone", 0, true)
-	other := seedAuthorization(t, st, user.ID, normalizeKeyHex(newAuthTestSession(t).AuthKey.AuthKeyIDHex()), "Old Phone", 25, false)
-
-	_, err := callRPCAsErr(t, d, sess, &tg.AuthResetAuthorizationsRequest{})
-	requireRPCError(t, err, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
-
-	_, err = callRPCAsErr(t, d, sess, &tg.AccountResetAuthorizationRequest{Hash: other.Hash})
-	requireRPCError(t, err, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
-
-	if err := st.SetAuthorizationUnconfirmed(ctx, keyHex, false); err != nil {
-		t.Fatalf("confirm: %v", err)
+func TestFreshResetAuthorizationRules(t *testing.T) {
+	setup := func(t *testing.T, newAgeHours int, newUnconfirmed bool, otherConfirmed *bool, otherAgeHours int) (*Dispatcher, *database.Store, *mtp.Session, *database.User, *database.Authorization) {
+		t.Helper()
+		st := openTestStore(t)
+		d := newMediaDispatcher(t, st)
+		d.SetAuthorizationLimits(0, 0, 0, 24*time.Hour)
+		user := newTestUser(t, st, "AuthR")
+		sess := newAuthTestSession(t)
+		sess.SetUserID(user.ID)
+		keyHex := normalizeKeyHex(sess.AuthKey.AuthKeyIDHex())
+		seedAuthorization(t, st, user.ID, keyHex, "New Phone", newAgeHours, newUnconfirmed)
+		var other database.Authorization
+		if otherConfirmed != nil {
+			other = seedAuthorization(t, st, user.ID,
+				normalizeKeyHex(newAuthTestSession(t).AuthKey.AuthKeyIDHex()), "Old Phone", otherAgeHours, !*otherConfirmed)
+		}
+		return d, st, sess, user, &other
 	}
-	if _, err := callRPCAsErr(t, d, sess, &tg.AccountResetAuthorizationRequest{Hash: other.Hash}); err != nil {
-		t.Fatalf("reset after confirm: %v", err)
-	}
+	confirmed := true
+	unconfirmed := false
+
+	t.Run("unconfirmed fresh device is forbidden even with a confirmed other device", func(t *testing.T) {
+		d, _, sess, _, other := setup(t, 0, true, &confirmed, 25)
+		_, err := callRPCAsErr(t, d, sess, &tg.AccountResetAuthorizationRequest{Hash: other.Hash})
+		requireRPCError(t, err, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+		d, _, sess, _, _ = setup(t, 0, true, &confirmed, 25)
+		_, err = callRPCAsErr(t, d, sess, &tg.AuthResetAuthorizationsRequest{})
+		requireRPCError(t, err, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+	})
+
+	t.Run("no confirmed other and fresh is forbidden", func(t *testing.T) {
+		d, _, sess, _, other := setup(t, 0, true, &unconfirmed, 0)
+		_, err := callRPCAsErr(t, d, sess, &tg.AuthResetAuthorizationsRequest{})
+		requireRPCError(t, err, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+		_, err = callRPCAsErr(t, d, sess, &tg.AccountResetAuthorizationRequest{Hash: other.Hash})
+		requireRPCError(t, err, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+
+		// Confirmed fresh device with no other confirmed device is still blocked.
+		d, _, sess, _, other = setup(t, 0, false, &unconfirmed, 0)
+		_, err = callRPCAsErr(t, d, sess, &tg.AccountResetAuthorizationRequest{Hash: other.Hash})
+		requireRPCError(t, err, "FRESH_RESET_AUTHORISATION_FORBIDDEN")
+	})
+
+	t.Run("login older than window allows operation without confirmation", func(t *testing.T) {
+		d, _, sess, _, other := setup(t, 25, true, &unconfirmed, 0)
+		if _, err := callRPCAsErr(t, d, sess, &tg.AccountResetAuthorizationRequest{Hash: other.Hash}); err != nil {
+			t.Fatalf("reset after window: %v", err)
+		}
+		d, _, sess, _, _ = setup(t, 25, true, &unconfirmed, 0)
+		if _, err := callRPCAsErr(t, d, sess, &tg.AuthResetAuthorizationsRequest{}); err != nil {
+			t.Fatalf("resetAll after window: %v", err)
+		}
+	})
 }
 
 func TestConfirmWindowFromConfig(t *testing.T) {
@@ -223,7 +253,7 @@ func TestConfirmWindowFromConfig(t *testing.T) {
 	ctx := context.Background()
 
 	oldKey := normalizeKeyHex(newAuthTestSession(t).AuthKey.AuthKeyIDHex())
-	seedAuthorization(t, st, user.ID, oldKey, "Old Phone", 30, false)
+	seedAuthorization(t, st, user.ID, oldKey, "Old Phone", 30, true)
 	newKey := normalizeKeyHex(newAuthTestSession(t).AuthKey.AuthKeyIDHex())
 	seedAuthorization(t, st, user.ID, newKey, "New Phone", 0, false)
 
@@ -236,7 +266,7 @@ func TestConfirmWindowFromConfig(t *testing.T) {
 	d.SetAuthorizationLimits(0, 0, 0, 48*time.Hour)
 	d.registerNewAuthorization(ctx, st, user.ID, newKey)
 	if row, _, _ := st.AuthorizationByKey(ctx, newKey); row.Unconfirmed {
-		t.Fatal("30h-old device must not count with a 48h window")
+		t.Fatal("unconfirmed 30h-old device must not count with a 48h window")
 	}
 	if pushed != 0 {
 		t.Fatalf("pushed %d times with 48h window", pushed)
@@ -259,4 +289,62 @@ func TestConfirmWindowFromConfig(t *testing.T) {
 	if pushed != 1 {
 		t.Fatalf("pushed %d times, want 1", pushed)
 	}
+
+	// Confirmed device counts even when younger than the window.
+	if err := st.SetAuthorizationUnconfirmed(ctx, newKey, false); err != nil {
+		t.Fatalf("reset unconfirmed: %v", err)
+	}
+	if err := st.SetAuthorizationUnconfirmed(ctx, oldKey, false); err != nil {
+		t.Fatalf("confirm old: %v", err)
+	}
+	pushed = 0
+	d.SetAuthorizationLimits(0, 0, 0, 48*time.Hour)
+	d.registerNewAuthorization(ctx, st, user.ID, newKey)
+	if row, _, _ := st.AuthorizationByKey(ctx, newKey); !row.Unconfirmed {
+		t.Fatal("confirmed other device must trigger prompt outside the window")
+	}
+	if pushed != 1 {
+		t.Fatalf("pushed %d times for confirmed device, want 1", pushed)
+	}
+}
+
+func TestPromptRecipientsConfirmedOrOld(t *testing.T) {
+	st := openTestStore(t)
+	d := newMediaDispatcher(t, st)
+	ctx := context.Background()
+	d.SetAuthorizationLimits(0, 0, 0, 24*time.Hour)
+	d.SetKeyPusher(func(userID int64, keys []string, obj bin.Object) int { return len(keys) })
+
+	t.Run("recent confirmed device receives prompt", func(t *testing.T) {
+		user := newTestUser(t, st, "AuthPC")
+		otherKey := normalizeKeyHex(newAuthTestSession(t).AuthKey.AuthKeyIDHex())
+		seedAuthorization(t, st, user.ID, otherKey, "Recent Confirmed", 0, false)
+		newKey := normalizeKeyHex(newAuthTestSession(t).AuthKey.AuthKeyIDHex())
+		seedAuthorization(t, st, user.ID, newKey, "New Phone", 0, false)
+		d.registerNewAuthorization(ctx, st, user.ID, newKey)
+		if row, _, _ := st.AuthorizationByKey(ctx, newKey); !row.Unconfirmed {
+			t.Fatal("new device not marked unconfirmed")
+		}
+	})
+
+	t.Run("recent unconfirmed device ignored", func(t *testing.T) {
+		user := newTestUser(t, st, "AuthPU")
+		otherKey := normalizeKeyHex(newAuthTestSession(t).AuthKey.AuthKeyIDHex())
+		seedAuthorization(t, st, user.ID, otherKey, "Recent Pending", 0, true)
+		newKey := normalizeKeyHex(newAuthTestSession(t).AuthKey.AuthKeyIDHex())
+		seedAuthorization(t, st, user.ID, newKey, "New Phone", 0, false)
+		pushed := 0
+		d.SetKeyPusher(func(userID int64, keys []string, obj bin.Object) int {
+			pushed++
+			return len(keys)
+		})
+		defer d.SetKeyPusher(func(userID int64, keys []string, obj bin.Object) int { return len(keys) })
+		d.registerNewAuthorization(ctx, st, user.ID, newKey)
+		if row, _, _ := st.AuthorizationByKey(ctx, newKey); row.Unconfirmed {
+			t.Fatal("recent unconfirmed device must not trigger prompt")
+		}
+		if pushed != 0 {
+			t.Fatalf("pushed %d times, want 0", pushed)
+		}
+	})
 }

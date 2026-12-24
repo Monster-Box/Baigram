@@ -18,8 +18,9 @@ const (
 )
 
 type convKey struct {
-	user int64
-	peer int64
+	user    int64
+	peer    int64
+	authKey string
 }
 
 type historyEntry struct {
@@ -38,7 +39,8 @@ func newHistoryCache() *historyCache {
 }
 
 func (c *historyCache) get(ctx context.Context, st *database.Store, userID, peerID int64) ([]database.Message, error) {
-	key := convKey{user: userID, peer: peerID}
+	authKey := database.MessageAuthKey(ctx)
+	key := convKey{user: userID, peer: peerID, authKey: authKey}
 	c.mu.Lock()
 	if e, ok := c.items[key]; ok && time.Now().Before(e.expires) {
 		msgs := e.msgs
@@ -47,7 +49,7 @@ func (c *historyCache) get(ctx context.Context, st *database.Store, userID, peer
 	}
 	c.mu.Unlock()
 
-	v, err, _ := c.sf.Do(strconv.FormatInt(userID, 10)+":"+strconv.FormatInt(peerID, 10), func() (any, error) {
+	v, err, _ := c.sf.Do(strconv.FormatInt(userID, 10)+":"+strconv.FormatInt(peerID, 10)+":"+authKey, func() (any, error) {
 		c.mu.Lock()
 		if e, ok := c.items[key]; ok && time.Now().Before(e.expires) {
 			c.mu.Unlock()
@@ -75,7 +77,11 @@ func (c *historyCache) get(ctx context.Context, st *database.Store, userID, peer
 
 func (c *historyCache) invalidate(userID, peerID int64) {
 	c.mu.Lock()
-	delete(c.items, convKey{user: userID, peer: peerID})
+	for k := range c.items {
+		if k.user == userID && k.peer == peerID {
+			delete(c.items, k)
+		}
+	}
 	c.mu.Unlock()
 }
 

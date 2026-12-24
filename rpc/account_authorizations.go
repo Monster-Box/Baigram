@@ -123,7 +123,7 @@ func (d *Dispatcher) onAccountResetAuthorization(ctx context.Context, hash int64
 	if found {
 		targetKey = normalizeKeyHex(target.AuthKeyID)
 	}
-	forbidden, ferr := d.freshResetForbidden(ctx, st, currentKey, targetKey)
+	forbidden, ferr := d.freshResetForbidden(ctx, st, userID, currentKey, targetKey)
 	if ferr != nil {
 		return false, ferr
 	}
@@ -142,20 +142,23 @@ func (d *Dispatcher) onAccountResetAuthorization(ctx context.Context, hash int64
 }
 
 func (d *Dispatcher) freshResetForbidden(ctx context.Context, st *database.Store,
-	currentKey, targetKey string) (bool, error) {
+	userID int64, currentKey, targetKey string) (bool, error) {
 	if currentKey == targetKey {
 		return false, nil
 	}
 	current, ok, err := st.AuthorizationByKey(ctx, currentKey)
 	if err != nil {
-		//fix: 查不到当前授权时不能放行
 		return false, authErr(500, "AUTH_STORE_UNAVAILABLE")
 	}
 	if !ok {
+		// 当前会话授权缺失时保守处理, 窗口开启则禁止
 		return d.freshResetWindow > 0, nil
 	}
-	//fix: 未确认的新设备不许踢别的设备
+	// 未确认的新设备在窗口期内不许踢别的设备, 不能因为存在其他已确认设备就放行
 	if current.Unconfirmed {
+		if d.freshResetWindow > 0 && time.Since(current.CreatedAt) >= d.freshResetWindow {
+			return false, nil
+		}
 		return true, nil
 	}
 	if d.freshResetWindow <= 0 {

@@ -143,7 +143,7 @@ func (d *Dispatcher) resetOtherAuthorizations(ctx context.Context) error {
 		return authErr(401, "AUTH_KEY_UNREGISTERED")
 	}
 
-	forbidden, err := d.freshResetForbidden(ctx, st, currentKey, "")
+	forbidden, err := d.freshResetForbidden(ctx, st, userID, currentKey, "")
 	if err != nil {
 		return err
 	}
