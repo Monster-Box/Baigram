@@ -246,6 +246,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerUploadHandlers(d)
 	registerEmptyDialogsHandlers(d)
 	registerLangPackHandlers(d)
+	registerPeerColorsHandlers(d) //help.getPeerColors/getPeerProfileColors
 	registerTranslateHandler(d)
 	registerPhoneHandlers(d)
 	d.initPushLanes()

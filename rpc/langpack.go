@@ -169,7 +169,23 @@ func normalizePlatform(p string) string {
 
 func normalizeLangCode(c string) string {
 	c = strings.ToLower(strings.TrimSpace(c))
-	return strings.ReplaceAll(c, "_", "-")
+	c = strings.ReplaceAll(c, "_", "-")
+	c = strings.TrimSuffix(c, "-raw")
+	switch c { //映射
+	case "zh", "zh-cn", "zh-sg", "zh-chs", "chs":
+		return "zh-hans"
+	case "zh-tw", "zh-hk", "zh-mo", "zh-cht", "cht":
+		return "zh-hant"
+	case "pt":
+		return "pt-br"
+	case "no", "nb-no":
+		return "nb"
+	case "in":
+		return "id"
+	case "iw":
+		return "he"
+	}
+	return c
 }
 
 func resolveLangPack(ctx context.Context, requested string) string {
@@ -350,6 +366,17 @@ func (s *langPackStore) entry(platform, lang string) (langPackEntry, bool) {
 	defer s.mu.Unlock()
 	e, ok := s.byKey[platform+"/"+lang]
 	return e, ok
+}
+
+// 兼容web客户端的措施
+func (s *langPackStore) lookupLang(platform, lang string) (langPackEntry, bool) {
+	if e, ok := s.entry(platform, lang); ok {
+		return e, true
+	}
+	if i := strings.IndexByte(lang, '-'); i > 0 {
+		return s.entry(platform, lang[:i])
+	}
+	return langPackEntry{}, false
 }
 
 func (s *langPackStore) pathFor(file string) string {
@@ -733,8 +760,9 @@ func (d *Dispatcher) handleLangPackLanguage(ctx context.Context, m *layerx.Mark)
 	}
 	platform := resolveLangPack(ctx, req.LangPack)
 	lang := resolveLangCode(ctx, req.LangCode)
-	e, ok := st.entry(platform, lang)
+	e, ok := st.lookupLang(platform, lang)
 	if !ok {
+		d.log.Debug("rpc: langpack not supported", "pack", platform, "lang", lang)
 		return nil, authErr(400, "LANG_CODE_NOT_SUPPORTED")
 	}
 	if viewer, err := requireUser(ctx); err == nil {
@@ -763,8 +791,9 @@ func (d *Dispatcher) langPackGet(ctx context.Context, requestedPack, requestedLa
 	}
 	platform := resolveLangPack(ctx, requestedPack)
 	lang := resolveLangCode(ctx, requestedLang)
-	e, ok := st.entry(platform, lang)
+	e, ok := st.lookupLang(platform, lang)
 	if !ok {
+		d.log.Debug("rpc: langpack not supported", "pack", platform, "lang", lang)
 		return nil, authErr(400, "LANG_CODE_NOT_SUPPORTED")
 	}
 	p, err := st.load(e)
@@ -801,8 +830,9 @@ func (d *Dispatcher) langPackStrings(ctx context.Context, requestedPack, request
 	}
 	platform := resolveLangPack(ctx, requestedPack)
 	lang := resolveLangCode(ctx, requestedLang)
-	e, ok := st.entry(platform, lang)
+	e, ok := st.lookupLang(platform, lang)
 	if !ok {
+		d.log.Debug("rpc: langpack not supported", "pack", platform, "lang", lang)
 		return nil, authErr(400, "LANG_CODE_NOT_SUPPORTED")
 	}
 	p, err := st.load(e)
@@ -877,8 +907,9 @@ func (d *Dispatcher) handleLangPackDifference(ctx context.Context, m *layerx.Mar
 	if lang == "" {
 		lang = defaultLangCode
 	}
-	e, ok := st.entry(platform, lang)
+	e, ok := st.lookupLang(platform, lang)
 	if !ok {
+		d.log.Debug("rpc: langpack difference not supported", "pack", platform, "lang", lang)
 		return nil, authErr(400, "LANG_PACK_INVALID")
 	}
 	p, err := st.load(e)
