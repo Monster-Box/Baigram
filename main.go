@@ -318,6 +318,9 @@ func main() {
 	if err := rpc.LoadTimezones("data/timezones.json"); err != nil {
 		slog.Warn("load timezones", "err", err)
 	}
+	if err := rpc.LoadPeerColors("data/peer_colors.json"); err != nil {
+		slog.Warn("load peer colors", "err", err)
+	}
 	if err := rpc.LoadLangPacks(get("LANGPACK_DIR", "data/langs")); err != nil {
 		slog.Warn("load langpacks", "err", err)
 	}

@@ -967,3 +967,33 @@ func TestLangPackDifferenceNegativeVersionNoSideEffect(t *testing.T) {
 		t.Fatal("invalid request bound the session language pack")
 	}
 }
+
+func TestLangPackLangCodeAliasesAndBaseFallback(t *testing.T) {
+	for in, want := range map[string]string{
+		"zh-CN": "zh-hans", "zh_cn": "zh-hans", "zh": "zh-hans", "zh-TW": "zh-hant",
+		"pt": "pt-br", "no": "nb", "in": "id", "iw": "he", "en-US": "en-us",
+		"en-raw": "en", "zh-Hans-raw": "zh-hans",
+	} {
+		if got := normalizeLangCode(in); got != want {
+			t.Fatalf("normalizeLangCode(%q)=%q, want %q", in, got, want)
+		}
+	}
+	langPackFixture(t)
+	d := NewDispatcher(nil)
+	for _, code := range []string{"de", "de-DE"} {
+		out, err := callRPCAtCanon(t, d, testSession(1), &tg.LangpackGetLangPackRequest{
+			LangPack: "ios", LangCode: code,
+		})
+		if err != nil {
+			t.Fatalf("getLangPack(%q): %v", code, err)
+		}
+		diff, ok := out.(*tg.LangPackDifference)
+		if !ok || diff.LangCode != "de" {
+			t.Fatalf("getLangPack(%q) = %#v, want de", code, out)
+		}
+	}
+	_, err := callRPCAtCanon(t, d, testSession(1), &tg.LangpackGetLangPackRequest{LangPack: "ios", LangCode: "zz"})
+	if msg := langPackErrMessage(t, err); msg != "LANG_CODE_NOT_SUPPORTED" {
+		t.Fatalf("getLangPack(zz) err=%q, want LANG_CODE_NOT_SUPPORTED", msg)
+	}
+}

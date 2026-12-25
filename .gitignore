@@ -50,3 +50,6 @@ data/timezones.json
 
 #macos 产物
 baigram
+
+# 背景颜色
+data/peer_colors.json
