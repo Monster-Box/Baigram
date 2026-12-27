@@ -401,7 +401,7 @@ func TestReplySnapshotImmutable(t *testing.T) {
 	}
 	sent := sendText(t, d, alice, bob, "answer", &tg.InputReplyToMessage{ReplyToMsgID: int(source.ID), ReplyToPeerID: peerOf(carol)})
 
-	if _, _, _, err := st.EditMessage(ctx, source.ID, carol.ID, "edited", true, false, nil, int(time.Now().Unix())); err != nil {
+	if _, _, _, err := st.EditMessage(ctx, source.ID, carol.ID, "edited", true, nil, int(time.Now().Unix()), database.MessageEditFlags{}); err != nil {
 		t.Fatalf("edit source: %v", err)
 	}
 	header := replyHeader(t, historyMessage(t, d, bob, alice, sent.ID))

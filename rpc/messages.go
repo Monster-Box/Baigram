@@ -22,6 +22,40 @@ const (
 )
 
 func registerMessageHandlers(d *Dispatcher) {
+	if err := d.table.Add(layerx.SymMessagesGetWebPagePreview, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
+		req, ok := m.Obj().(*tg.MessagesGetWebPagePreviewRequest)
+		if !ok {
+			return nil, authErr(400, "BAD_REQUEST")
+		}
+		viewerID, err := requireUser(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st, err := authStore(d)
+		if err != nil {
+			return nil, err
+		}
+		if req.Message == "" {
+			return nil, authErr(400, "MESSAGE_EMPTY")
+		}
+		if utf8.RuneCountInString(req.Message) > maxMessageChars {
+			return nil, authErr(400, "MESSAGE_TOO_LONG")
+		}
+		if err := d.allowWebPreviewRequest(ctx, st, viewerID); err != nil {
+			return nil, err
+		}
+		preview := d.webPreview(ctx, st, req.Message, req.Entities)
+		if preview == nil {
+			d.log.Debug("rpc: webpage preview unavailable", "chars", utf8.RuneCountInString(req.Message))
+			preview = &tg.MessageMediaEmpty{}
+		} else {
+			d.log.Debug("rpc: webpage preview ready", "chars", utf8.RuneCountInString(req.Message))
+		}
+		return &tg.MessagesWebPagePreview{Media: preview, Chats: []tg.ChatClass{}, Users: []tg.UserClass{}}, nil
+	}); err != nil {
+		d.log.Warn("rpc: register getWebPagePreview", "err", err)
+	}
+
 	if err := d.table.Add(layerx.SymMessagesSendMessage, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.MessagesSendMessageRequest)
 		if !ok {
@@ -46,13 +80,20 @@ func registerMessageHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		now := int(time.Now().Unix())
-		entities, err := encodeMessageEntities(req.Entities)
+		entitiesList := req.Entities
+		if len(entitiesList) == 0 {
+			entitiesList = autoMessageEntities(req.Message)
+		}
+		entities, err := encodeMessageEntities(entitiesList)
 		if err != nil {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
 		flags := 0
 		if req.Noforwards {
 			flags |= database.MediaFlagNoForwards
+		}
+		if req.InvertMedia {
+			flags |= database.MediaFlagInvert
 		}
 		if req.ScheduleRepeatPeriod != 0 {
 			return nil, authErr(400, "SCHEDULE_DATE_INVALID")
@@ -595,6 +636,26 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 			msg.SetMedia(media)
 		}
 	}
+	if m.MediaKind == "" {
+		ents := decodeMessageEntities(m.Entities)
+		if rawURL, ok := firstPreviewURL(m.Text, ents); ok {
+			var wp *tg.MessageMediaWebPage
+			if card, found := d.webPreviewCardForURL(ctx, st, rawURL); found {
+				if media, ok := card.media().(*tg.MessageMediaWebPage); ok {
+					applyWebPagePresentation(media, m.MediaFlags)
+					wp = media
+				}
+			} else if media := pendingWebPreview(m.Text, ents); media != nil {
+				if pending, ok := media.(*tg.MessageMediaWebPage); ok {
+					applyWebPagePresentation(pending, m.MediaFlags)
+					wp = pending
+				}
+			}
+			if wp != nil {
+				msg.SetMedia(wp)
+			}
+		}
+	}
 	if m.GroupedID != 0 {
 		msg.SetGroupedID(m.GroupedID)
 	}
@@ -667,6 +728,9 @@ func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store,
 	d.history.invalidate(peer.ID, viewerID)
 	d.dialogs.invalidate(viewerID)
 	d.dialogs.invalidate(peer.ID)
+	if !dup && p.mediaKind == "" {
+		d.maybeEnqueueWebPageResolve(ctx, viewerID, peer.ID, int(msg.ID), p.text, p.entities)
+	}
 	me, err := st.GetUserByID(ctx, viewerID)
 	if err != nil {
 		return nil, false, nil, err

@@ -47,13 +47,20 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		now := int(time.Now().Unix())
-		entities, err := encodeMessageEntities(req.Entities)
+		entitiesList := req.Entities
+		if len(entitiesList) == 0 {
+			entitiesList = autoMessageEntities(req.Message)
+		}
+		entities, err := encodeMessageEntities(entitiesList)
 		if err != nil {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
-		flags := 0
+		flags := webPageForceFlags(req.Media)
 		if req.Noforwards {
 			flags |= database.MediaFlagNoForwards
+		}
+		if req.InvertMedia {
+			flags |= database.MediaFlagInvert
 		}
 		scheduled := req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow)
 		fingerprint := withMediaFingerprint(sendFingerprint{

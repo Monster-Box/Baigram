@@ -83,7 +83,7 @@ type EditScheduledMessageRequest struct {
 	ID              int
 	Text            string
 	SetText         bool
-	Invert          bool
+	Flags           MessageEditFlags
 	Entities        []byte
 	ScheduleDate    int
 	SetScheduleDate bool
@@ -234,14 +234,14 @@ func (s *Store) EditScheduledMessage(ctx context.Context, req EditScheduledMessa
 		scheduleDate = req.ScheduleDate
 		sendWhenOnline = req.SendWhenOnline
 	}
-	invertValue := 0
-	if req.Invert {
-		invertValue = MediaFlagInvert
-	}
+	// invertValue := 0
+	// if req.Invert {
+	// 	invertValue = MediaFlagInvert
+	// }
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE scheduled_messages SET text=?, entities=?, schedule_date=?, send_when_online=?, media_flags=(media_flags & ~?) | ?, updated_at=?
 		 WHERE owner_id=? AND peer_id=? AND scheduled_id=? AND state=?`,
-		text, entities, scheduleDate, sendWhenOnline, MediaFlagInvert, invertValue, req.Date,
+		text, entities, scheduleDate, sendWhenOnline, req.Flags.Clear, req.Flags.Set, req.Date,
 		req.OwnerID, req.PeerID, req.ID, ScheduledStatePending); err != nil {
 		return ScheduledMessage{}, err
 	}

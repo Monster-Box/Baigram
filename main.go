@@ -556,6 +556,16 @@ func main() {
 				} else {
 					slog.Warn("media: expire photos", "err", err)
 				}
+				if photos, removed, err := store.CleanupOldWebPreviews(ctx, time.Now(), 100); err == nil {
+					for _, p := range photos {
+						ms.DeletePhoto(p.ID, p.Sizes)
+					}
+					if len(photos) > 0 || removed > 0 {
+						slog.Debug("web previews: cleaned old cache and photos", "cache", removed, "photos", len(photos))
+					}
+				} else {
+					slog.Warn("cleanup old cache and photos", "err", err)
+				}
 				if n, err := store.DeleteExpiredAlbumReservations(ctx, time.Now().Add(-24*time.Hour), 1000); err == nil && n > 0 {
 					slog.Debug("album reservations: deleted expired", "count", n)
 				}

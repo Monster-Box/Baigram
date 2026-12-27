@@ -87,7 +87,7 @@ func TestGetDifferenceDoesNotRevealHiddenEditsOrDeletes(t *testing.T) {
 	}
 	assertNoLeak("after read")
 
-	if _, _, _, err := st.EditMessage(ctx, msgID, sender.ID, "edited", true, false, nil, now+1); err != nil {
+	if _, _, _, err := st.EditMessage(ctx, msgID, sender.ID, "edited", true, nil, now+1, database.MessageEditFlags{}); err != nil {
 		t.Fatalf("edit: %v", err)
 	}
 	assertNoLeak("after edit")

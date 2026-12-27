@@ -2,10 +2,44 @@ package rpc
 
 import (
 	"errors"
+	"regexp"
+	"strings"
+	"unicode/utf16"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 )
+
+
+var autoEntityPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9_@./:+-])(https?://[^\s<>"'）】]+|www\.[^\s<>"'）】]+|@[a-z0-9_]{5,32}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})(?::[0-9]{1,5})?(?:[/?#][^\s<>"'）】]*)?)`)
+
+
+func autoMessageEntities(text string) []tg.MessageEntityClass {
+	var out []tg.MessageEntityClass
+	for _, loc := range autoEntityPattern.FindAllStringSubmatchIndex(text, -1) {
+		start, end := loc[4], loc[5]
+		if start < 0 || end <= start {
+			continue
+		}
+		value := strings.TrimRight(text[start:end], previewTrailingPunct)
+		if value == "" {
+			continue
+		}
+		if !strings.HasPrefix(value, "@") {
+			if _, ok := normalizePreviewURLCandidate(value); !ok {
+				continue
+			}
+		}
+		offset := len(utf16.Encode([]rune(text[:start])))
+		length := len(utf16.Encode([]rune(value)))
+		if strings.HasPrefix(value, "@") {
+			out = append(out, &tg.MessageEntityMention{Offset: offset, Length: length})
+		} else {
+			out = append(out, &tg.MessageEntityURL{Offset: offset, Length: length})
+		}
+	}
+	return out
+}
 
 func encodeMessageEntities(entities []tg.MessageEntityClass) ([]byte, error) {
 	if len(entities) == 0 {

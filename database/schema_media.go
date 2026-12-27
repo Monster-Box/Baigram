@@ -38,6 +38,29 @@ func (s *Store) ensureMediaSchema(ctx context.Context) error {
 			PRIMARY KEY (owner_id, file_id, part),
 			KEY idx_created (created_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS web_preview_cache (
+			url_hash CHAR(64) PRIMARY KEY,
+			url TEXT NOT NULL,
+			title TEXT NOT NULL,
+			description TEXT NOT NULL,
+			site_name VARCHAR(255) NOT NULL DEFAULT '',
+			image MEDIUMBLOB DEFAULT NULL,
+			image_width INT NOT NULL DEFAULT 0,
+			image_height INT NOT NULL DEFAULT 0,
+			photo_id BIGINT NOT NULL DEFAULT 0,
+			state VARCHAR(16) NOT NULL DEFAULT 'done',
+			refreshed_at BIGINT NOT NULL DEFAULT 0,
+			content_hash INT NOT NULL DEFAULT 0,
+			page_type VARCHAR(64) NOT NULL DEFAULT '',
+			author VARCHAR(255) NOT NULL DEFAULT '',
+			display_url VARCHAR(512) NOT NULL DEFAULT '',
+			expires_at BIGINT NOT NULL,
+			KEY idx_web_preview_expiry (expires_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS web_preview_photos (
+			photo_id BIGINT PRIMARY KEY,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS upload_receipts (
 			owner_id BIGINT NOT NULL,
 			file_id BIGINT NOT NULL,
@@ -77,6 +100,13 @@ func (s *Store) ensureMediaSchema(ctx context.Context) error {
 		}
 	}
 	columns := []string{
+		`ALTER TABLE web_preview_cache ADD COLUMN photo_id BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE web_preview_cache ADD COLUMN state VARCHAR(16) NOT NULL DEFAULT 'done'`,
+		`ALTER TABLE web_preview_cache ADD COLUMN refreshed_at BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE web_preview_cache ADD COLUMN content_hash INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE web_preview_cache ADD COLUMN page_type VARCHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE web_preview_cache ADD COLUMN author VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE web_preview_cache ADD COLUMN display_url VARCHAR(512) NOT NULL DEFAULT ''`,
 		`ALTER TABLE messages ADD COLUMN media_kind VARCHAR(16) NOT NULL DEFAULT ''`,
 		`ALTER TABLE messages ADD COLUMN media_id BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN media_flags INT NOT NULL DEFAULT 0`,
