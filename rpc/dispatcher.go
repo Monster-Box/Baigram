@@ -45,17 +45,19 @@ type Dispatcher struct {
 	//apiStore validates api credentials against the database app list
 	apiStore *database.Store
 	//store backs auth handlers
-	store         *database.Store
-	photos        *photoCache
-	userPhotos    *userPhotoCache
-	history       *historyCache
-	dialogs       *dialogsCache
-	pins          *pinCache
-	contacts      *contactsCache
-	privacy       *privacyRulesCache
-	media         *media.Store
-	thumbnailer   media.Thumbnailer
-	gifTranscoder media.GIFTranscoder
+	store          *database.Store
+	photos         *photoCache
+	userPhotos     *userPhotoCache
+	webPreviews    *webPreviewResolver
+	webPreviewRate webPreviewRateLimiter
+	history        *historyCache
+	dialogs        *dialogsCache
+	pins           *pinCache
+	contacts       *contactsCache
+	privacy        *privacyRulesCache
+	media          *media.Store
+	thumbnailer    media.Thumbnailer
+	gifTranscoder  media.GIFTranscoder
 	//sessions resolves perm auth keys for auth.bindTempAuthKey
 	sessions *mtp.SessionManager
 	//loginTokens stores short-lived QR login tokens
@@ -187,6 +189,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		rpcSlots:               make(chan struct{}, maxConcurrentRPCs),
 		photos:                 newPhotoCache(),
 		userPhotos:             newUserPhotoCache(),
+		webPreviews:            newWebPreviewResolver(false),
 		history:                newHistoryCache(),
 		dialogs:                newDialogsCache(),
 		pins:                   newPinCache(),

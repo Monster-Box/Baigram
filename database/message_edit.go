@@ -8,12 +8,12 @@ import (
 
 var ErrMessageNotOwned = errors.New("database: message not owned")
 
-func (s *Store) EditMessage(ctx context.Context, messageID, editorID int64, text string, setText, invert bool, entities []byte, date int) (*Message, int, int, error) {
+func (s *Store) EditMessage(ctx context.Context, messageID, editorID int64, text string, setText bool, entities []byte, date int, flags MessageEditFlags) (*Message, int, int, error) {
 	var msg *Message
 	var editorPts, peerPts int
 	err := retryOnLockConflict(ctx, 3, func() error {
 		var e error
-		msg, editorPts, peerPts, e = s.editMessageOnce(ctx, messageID, editorID, text, setText, invert, entities, date)
+		msg, editorPts, peerPts, e = s.editMessageOnce(ctx, messageID, editorID, text, setText, entities, date, flags)
 		return e
 	})
 	if err != nil {
@@ -22,7 +22,7 @@ func (s *Store) EditMessage(ctx context.Context, messageID, editorID int64, text
 	return msg, editorPts, peerPts, nil
 }
 
-func (s *Store) editMessageOnce(ctx context.Context, messageID, editorID int64, text string, setText, invert bool, entities []byte, date int) (*Message, int, int, error) {
+func (s *Store) editMessageOnce(ctx context.Context, messageID, editorID int64, text string, setText bool, entities []byte, date int, flags MessageEditFlags) (*Message, int, int, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, 0, 0, err
@@ -46,18 +46,18 @@ func (s *Store) editMessageOnce(ctx context.Context, messageID, editorID int64, 
 		return nil, 0, 0, ErrMessageNotOwned
 	}
 
-	invertValue := 0
-	if invert {
-		invertValue = MediaFlagInvert
-	}
+	// invertValue := 0
+	// if invert {
+	// 	invertValue = MediaFlagInvert
+	// }
 	if setText {
 		_, err = tx.ExecContext(ctx,
 			`UPDATE messages SET text=?, entities=?, edit_date=?, media_flags=(media_flags & ~?) | ? WHERE id=?`,
-			text, entities, date, MediaFlagInvert, invertValue, messageID)
+			text, entities, date, flags.Clear, flags.Set, messageID)
 	} else {
 		_, err = tx.ExecContext(ctx,
 			`UPDATE messages SET edit_date=?, media_flags=(media_flags & ~?) | ? WHERE id=?`,
-			date, MediaFlagInvert, invertValue, messageID)
+			date, flags.Clear, flags.Set, messageID)
 	}
 	if err != nil {
 		return nil, 0, 0, err

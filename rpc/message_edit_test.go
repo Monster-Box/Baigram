@@ -227,7 +227,7 @@ func TestEditServiceMessageRejected(t *testing.T) {
 		t.Fatalf("service message text mutated to %q", text)
 	}
 	// The store-level guard must reject service messages as well.
-	if _, _, _, err := st.EditMessage(ctx, svc.ID, alice.ID, "hacked-db", true, false, nil, int(time.Now().Unix())); !errors.Is(err, sql.ErrNoRows) {
+	if _, _, _, err := st.EditMessage(ctx, svc.ID, alice.ID, "hacked-db", true, nil, int(time.Now().Unix()), database.MessageEditFlags{}); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("EditMessage service error = %v, want sql.ErrNoRows", err)
 	}
 }

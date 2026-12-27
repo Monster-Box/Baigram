@@ -210,7 +210,7 @@ func registerScheduledHandlers(d *Dispatcher) {
 		}
 		msg, err := st.EditScheduledMessage(ctx, database.EditScheduledMessageRequest{
 			OwnerID: viewerID, PeerID: peer.ID, ID: req.ID,
-			Text: text, SetText: setText, Invert: req.InvertMedia, Entities: entities,
+			Text: text, SetText: setText, Flags: webPageEditFlags(req, setText), Entities: entities,
 			ScheduleDate: scheduleDate, SetScheduleDate: hasSchedule,
 			SendWhenOnline: sendWhenOnline, Date: now,
 		})

@@ -11,6 +11,28 @@ import (
 	"github.com/Monster-Box/Baigram/database"
 )
 
+
+func webPageEditFlags(req *tg.MessagesEditMessageRequest, setText bool) database.MessageEditFlags {
+	var flags database.MessageEditFlags
+	wp, webPageMedia := req.Media.(*tg.InputMediaWebPage)
+	if req.InvertMedia || webPageMedia || !setText {
+		flags.Clear |= database.MediaFlagInvert
+		if req.InvertMedia {
+			flags.Set |= database.MediaFlagInvert
+		}
+	}
+	if webPageMedia {
+		flags.Clear |= database.MediaFlagForceLarge | database.MediaFlagForceSmall
+		switch {
+		case wp.ForceLargeMedia:
+			flags.Set |= database.MediaFlagForceLarge
+		case wp.ForceSmallMedia:
+			flags.Set |= database.MediaFlagForceSmall
+		}
+	}
+	return flags
+}
+
 func (d *Dispatcher) editRegularMessage(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, req *tg.MessagesEditMessageRequest, text string, setText bool, now int) (layerx.Out, error) {
 	existing, err := st.GetMessageInConv(ctx, viewerID, peer.ID, int64(req.ID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -29,7 +51,8 @@ func (d *Dispatcher) editRegularMessage(ctx context.Context, st *database.Store,
 	if err != nil {
 		return nil, authErr(400, "BAD_REQUEST")
 	}
-	msg, editorPts, peerPts, err := st.EditMessage(ctx, int64(req.ID), viewerID, text, setText, req.InvertMedia, entities, now)
+	flags := webPageEditFlags(req, setText)
+	msg, editorPts, peerPts, err := st.EditMessage(ctx, int64(req.ID), viewerID, text, setText, entities, now, flags)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, authErr(400, "MESSAGE_ID_INVALID")
 	}

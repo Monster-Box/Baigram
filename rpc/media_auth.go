@@ -14,6 +14,11 @@ func (d *Dispatcher) canViewDocument(ctx context.Context, st *database.Store, ca
 }
 
 func (d *Dispatcher) canViewPhoto(ctx context.Context, st *database.Store, caller int64, p *database.Photo) (bool, error) {
+	if isPreview, err := st.IsWebPreviewPhoto(ctx, p.ID); err != nil {
+		return false, err
+	} else if isPreview {
+		return true, nil
+	}
 	if p.OwnerID == caller {
 		return true, nil
 	}

@@ -23,7 +23,16 @@ const (
 	MediaFlagNoSound    = 1 << 7
 	MediaFlagInvert     = 1 << 8
 	MediaFlagNoForwards = 1 << 9
+	MediaFlagForceLarge = 1 << 10
+	MediaFlagForceSmall = 1 << 11
 )
+
+// message edit use by url prev
+// edit by: @Showurl
+type MessageEditFlags struct {
+	Set   int
+	Clear int
+}
 
 func (s *Store) MessageReferencesMedia(ctx context.Context, userID int64, kind string, mediaID int64) (bool, error) {
 	if userID == 0 || kind == "" || mediaID == 0 {
