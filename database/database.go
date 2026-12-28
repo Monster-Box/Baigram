@@ -315,6 +315,14 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			date INT NOT NULL DEFAULT 0,
 			PRIMARY KEY (owner_id, target_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS saved_music (
+			user_id BIGINT NOT NULL,
+			document_id BIGINT NOT NULL,
+			sort_order INT NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, document_id),
+			KEY idx_saved_music_order (user_id, sort_order)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range schema {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {

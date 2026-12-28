@@ -221,6 +221,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerBindTempAuthKeyHandler(d)
 	registerProfileHandler(d)
 	registerFullUserHandler(d)
+	registerSavedMusicHandlers(d)
 	registerSearchHandlers(d)
 	registerContactsHandlers(d)
 	registerContactSuggestHandlers(d)
