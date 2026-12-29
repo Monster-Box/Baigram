@@ -227,6 +227,7 @@ func main() {
 		ms.SetSpaceGuard(media.NewMultiSpaceGuard(guards...))
 	}
 	slog.Info("media storage ready", "driver", driver, "dir", mediaDir, "cache_mb", cacheMB)
+	media.SetMapTileConfig(get("MAPBOX_TOKEN", ""), get("MAPTILE_CACHE_DIR", "data/maptiles")) //位置消息地图缩略图
 
 	relayEnabled := get("CALL_RELAY_ENABLE", "true") != "false" && get("CALL_RELAY_ENABLE", "true") != "0"
 	callRingTimeout := time.Duration(getInt("CALL_RING_TIMEOUT_SEC", 90)) * time.Second
@@ -296,6 +297,15 @@ func main() {
 		slog.Info("official account ready", "user_id", rpc.OfficialUserID)
 	}
 	cancelOfficial()
+	rpc.SetBotPrivacyPolicyURL(get("TPA", ""))
+	//场馆机器人
+	venueBotCtx, cancelVenueBot := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := dispatcher.SeedVenueBotAccount(venueBotCtx, get("VENUE_BOT_AVATAR", "view/foursquare.jpg")); err != nil {
+		slog.Warn("venue bot seed", "err", err) //播种
+	} else {
+		slog.Info("venue bot ready", "user_id", rpc.VenueBotUserID)
+	}
+	cancelVenueBot()
 	ffmpegPath := get("FFMPEG_PATH", "")
 	if thumbnailer, err := media.NewFFmpegThumbnailer(ffmpegPath, 0, 2); err == nil {
 		dispatcher.SetThumbnailer(thumbnailer)
@@ -337,6 +347,12 @@ func main() {
 	go watchLangPacks(get("LANGPACK_DIR", "data/langs"))
 	rpc.SetTranslateKey(get("TRANSLATE_API_KEY", ""))
 	rpc.SetTranslateEnabled(get("TRANSLATE_ENABLED", "true") != "false")
+	rpc.SetMapboxTokens(map[string]string{ //每个入口单独配置的mapbox public token
+		"maps":  get("MAPBOX_TOKEN_MAPS", ""),
+		"geo":   get("MAPBOX_TOKEN_GEO", ""),
+		"bmaps": get("MAPBOX_TOKEN_BMAPS", ""),
+		"bgeo":  get("MAPBOX_TOKEN_BGEO", ""),
+	})
 	rpc.SetMapboxToken(mapboxToken)                                 //注入mapbox public token
 	rpc.SetUploadQuotaBytes(int64(getInt("UPLOAD_QUOTA_BYTES", 0))) //上传限流
 	rpc.SetUploadInflightLimits(
@@ -601,6 +617,25 @@ func main() {
 					slog.Debug("media: orphan contact cards", "count", n)
 				} else if err != nil {
 					slog.Warn("media: orphan contact cards", "err", err)
+				}
+				//用独立的短超时
+				if n, err := func() (int64, error) {
+					gctx, gcancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer gcancel()
+					return store.DeleteOrphanGeoPoints(gctx, time.Now().Add(-24*time.Hour), 1000)
+				}(); err == nil && n > 0 {
+					slog.Debug("media: orphan geo points", "count", n)
+				} else if err != nil {
+					slog.Warn("media: orphan geo points", "err", err)
+				}
+				if n, err := func() (int64, error) {
+					vctx, vcancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer vcancel()
+					return store.DeleteOrphanVenues(vctx, time.Now().Add(-24*time.Hour), 1000)
+				}(); err == nil && n > 0 {
+					slog.Debug("media: orphan venues", "count", n)
+				} else if err != nil {
+					slog.Warn("media: orphan venues", "err", err)
 				}
 				cancel()
 			}

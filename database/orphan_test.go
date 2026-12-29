@@ -195,3 +195,94 @@ func TestDeleteOrphanContactCards(t *testing.T) {
 		t.Fatalf("referenced contact card disappeared: %v", err)
 	}
 }
+
+func TestDeleteOrphanGeoPoints(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	owner := time.Now().UnixNano() & 0x3fffffffffffffff
+	orphan := owner
+	used := owner + 1
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM geo_points WHERE id IN (?,?)`, orphan, used)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM messages WHERE from_id=?`, owner)
+	})
+
+	for _, id := range []int64{orphan, used} {
+		if err := st.CreateGeoPoint(ctx, &GeoPoint{
+			ID: id, OwnerID: owner, AccessHash: id ^ 0x55, Lat: 12.5, Lng: 34.5, AccuracyRadius: 10,
+		}); err != nil {
+			t.Fatalf("create geo %d: %v", id, err)
+		}
+	}
+	if _, _, err := st.SendMessageEx(ctx, SendMessageRequest{
+		FromID: owner, ToID: owner, Date: int(time.Now().Unix()),
+		MediaKind: MediaKindGeo, MediaID: used,
+	}); err != nil {
+		t.Fatalf("send geo message: %v", err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE geo_points SET created_at=? WHERE id IN (?,?)`, old, orphan, used); err != nil {
+		t.Fatalf("age geo points: %v", err)
+	}
+
+	n, err := st.DeleteOrphanGeoPoints(ctx, time.Now().Add(-24*time.Hour), 10)
+	if err != nil {
+		t.Fatalf("orphan geo points: %v", err)
+	}
+	if n < 1 {
+		t.Fatalf("deleted %d geo points, want at least 1", n)
+	}
+	if _, err := st.GetGeoPoint(ctx, orphan); err == nil {
+		t.Fatal("orphan geo point still present")
+	}
+	if _, err := st.GetGeoPoint(ctx, used); err != nil {
+		t.Fatalf("referenced geo point disappeared: %v", err)
+	}
+}
+
+func TestDeleteOrphanVenues(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	owner := time.Now().UnixNano() & 0x3fffffffffffffff
+	orphan := owner
+	used := owner + 1
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM venues WHERE id IN (?,?)`, orphan, used)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM messages WHERE from_id=?`, owner)
+	})
+
+	for _, id := range []int64{orphan, used} {
+		if err := st.CreateVenue(ctx, &Venue{
+			ID: id, OwnerID: owner, AccessHash: id ^ 0x33, Lat: 12.5, Lng: 34.5,
+			Title: "Cafe", Address: "1 Main St", Provider: "osm", VenueID: "osm-node-1", VenueType: "food/default",
+		}); err != nil {
+			t.Fatalf("create venue %d: %v", id, err)
+		}
+	}
+	if _, _, err := st.SendMessageEx(ctx, SendMessageRequest{
+		FromID: owner, ToID: owner, Date: int(time.Now().Unix()),
+		MediaKind: MediaKindVenue, MediaID: used,
+	}); err != nil {
+		t.Fatalf("send venue message: %v", err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE venues SET created_at=? WHERE id IN (?,?)`, old, orphan, used); err != nil {
+		t.Fatalf("age venues: %v", err)
+	}
+
+	n, err := st.DeleteOrphanVenues(ctx, time.Now().Add(-24*time.Hour), 10)
+	if err != nil {
+		t.Fatalf("orphan venues: %v", err)
+	}
+	if n < 1 {
+		t.Fatalf("deleted %d venues, want at least 1", n)
+	}
+	if _, err := st.GetVenue(ctx, orphan); err == nil {
+		t.Fatal("orphan venue still present")
+	}
+	if _, err := st.GetVenue(ctx, used); err != nil {
+		t.Fatalf("referenced venue disappeared: %v", err)
+	}
+}

@@ -479,6 +479,11 @@ func resolveUserRef(ctx context.Context, st *database.Store, v tg.InputUserClass
 		return nil, authErr(400, "USER_ID_INVALID")
 	}
 	user, err := st.GetUserByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) && id != self && id == venueSearchBotID {
+		// 场馆机器人播种失败（例如启动时头像路径异常）时仍让 users.getUsers / getFullUser 可用。
+		user = venueBotFallbackUser()
+		err = nil
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		if id == self {
 			return nil, authErr(401, "AUTH_KEY_UNREGISTERED")

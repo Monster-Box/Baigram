@@ -98,6 +98,10 @@ func registerPhoneHandlers(d *Dispatcher) {
 		if callee.ID == 0 || callee.ID == callerID {
 			return nil, authErr(400, "USER_ID_INVALID")
 		}
+		// 机器人不支持语音/视频通话，直接拒绝
+		if isVenueBotID(callee.ID) {
+			return nil, authErr(403, "USER_PRIVACY_RESTRICTED")
+		}
 		allowed, err := d.canViewPrivacy(ctx, st, callee.ID, callerID, database.PrivacyKeyPhoneCall)
 		if err != nil {
 			return nil, authErr(500, "INTERNAL")

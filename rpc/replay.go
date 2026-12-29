@@ -3,6 +3,8 @@ package rpc
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/gotd/td/layerx"
@@ -29,6 +31,9 @@ type sendFingerprint struct {
 	groupedIDKnown  bool
 	uploadFileID    int64
 	uploadKind      string
+	// mediaContent 是位置/场馆等无上传文件、无引用 ID 的媒体的内容指纹（用于 replay 时
+	// 与已存 message 的媒体行内容比对，防止同 random_id 但内容不同的重试被误判为重复）。
+	mediaContent string
 }
 
 func withMediaFingerprint(fp sendFingerprint, in tg.InputMediaClass, invert, noforwards bool) sendFingerprint {
@@ -89,6 +94,20 @@ func withMediaFingerprint(fp sendFingerprint, in tg.InputMediaClass, invert, nof
 			fp.mediaID = ref.ID
 			fp.mediaIDKnown = true
 		}
+	case *tg.InputMediaGeoPoint:
+		fp.mediaKind = database.MediaKindGeo
+		fp.mediaFlags = base
+		if invert {
+			fp.mediaFlags |= database.MediaFlagInvert
+		}
+		fp.mediaContent = geoInputFingerprint(v.GeoPoint)
+	case *tg.InputMediaVenue:
+		fp.mediaKind = database.MediaKindVenue
+		fp.mediaFlags = base
+		if invert {
+			fp.mediaFlags |= database.MediaFlagInvert
+		}
+		fp.mediaContent = venueInputFingerprint(v)
 	default:
 		fp.mediaKindKnown = false
 		fp.mediaFlagsKnown = false
@@ -234,6 +253,36 @@ func (d *Dispatcher) sameUploadedMedia(ctx context.Context, st *database.Store, 
 	return receipt.MediaID == storedMediaID, nil
 }
 
+// sameMediaContent 比对已存消息关联的 geo/venue 媒体行内容与本次请求的内容指纹；
+// 其他媒体（无 mediaContent 指纹）直接返回 true。
+func (d *Dispatcher) sameMediaContent(ctx context.Context, st *database.Store, fp sendFingerprint, mediaKind string, mediaID int64) (bool, error) {
+	if fp.mediaContent == "" {
+		return true, nil
+	}
+	switch mediaKind {
+	case database.MediaKindGeo:
+		g, err := st.GetGeoPoint(ctx, mediaID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return geoPointFingerprint(g.Lat, g.Lng, g.AccuracyRadius) == fp.mediaContent, nil
+	case database.MediaKindVenue:
+		v, err := st.GetVenue(ctx, mediaID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return venueFingerprint(v.Lat, v.Lng, v.Title, v.Address, v.Provider, v.VenueID, v.VenueType) == fp.mediaContent, nil
+	default:
+		return true, nil
+	}
+}
+
 func (d *Dispatcher) replaySentMessage(ctx context.Context, st *database.Store, viewerID, randomID int64, fp sendFingerprint) (*tg.Updates, bool, error) {
 	if randomID == 0 {
 		return nil, false, nil
@@ -256,6 +305,11 @@ func (d *Dispatcher) replaySentMessage(ctx context.Context, st *database.Store, 
 		} else if !same {
 			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
+		if same, err := d.sameMediaContent(ctx, st, fp, existing.MediaKind, existing.MediaID); err != nil {
+			return nil, false, err
+		} else if !same {
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
+		}
 		upd, err := d.replayMessageUpdates(ctx, st, viewerID, existing)
 		if err != nil {
 			return nil, false, err
@@ -273,6 +327,11 @@ func (d *Dispatcher) replaySentMessage(ctx context.Context, st *database.Store, 
 		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 	}
 	if same, err := d.sameUploadedMedia(ctx, st, viewerID, fp, scheduled.MediaID); err != nil {
+		return nil, false, err
+	} else if !same {
+		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
+	}
+	if same, err := d.sameMediaContent(ctx, st, fp, scheduled.MediaKind, scheduled.MediaID); err != nil {
 		return nil, false, err
 	} else if !same {
 		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
@@ -301,6 +360,11 @@ func (d *Dispatcher) replayScheduled(ctx context.Context, st *database.Store, vi
 		} else if !same {
 			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
+		if same, err := d.sameMediaContent(ctx, st, fp, existing.MediaKind, existing.MediaID); err != nil {
+			return nil, false, err
+		} else if !same {
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
+		}
 		upd, err := d.scheduledMessageUpdates(ctx, st, viewerID, existing, randomID, int(time.Now().Unix()))
 		if err != nil {
 			return nil, false, err
@@ -323,6 +387,11 @@ func (d *Dispatcher) replayScheduled(ctx context.Context, st *database.Store, vi
 		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 	}
 	if same, err := d.sameUploadedMedia(ctx, st, viewerID, fp, delivered.MediaID); err != nil {
+		return nil, false, err
+	} else if !same {
+		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
+	}
+	if same, err := d.sameMediaContent(ctx, st, fp, delivered.MediaKind, delivered.MediaID); err != nil {
 		return nil, false, err
 	} else if !same {
 		return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
@@ -424,6 +493,11 @@ func (d *Dispatcher) albumMessageReplay(ctx context.Context, st *database.Store,
 		} else if !same {
 			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
+		if same, err := d.sameMediaContent(ctx, st, items[i], msg.MediaKind, msg.MediaID); err != nil {
+			return nil, false, err
+		} else if !same {
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
+		}
 		if msg.GroupedID == 0 || (groupedID != 0 && groupedID != msg.GroupedID) {
 			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
@@ -464,6 +538,11 @@ func (d *Dispatcher) albumScheduledReplay(ctx context.Context, st *database.Stor
 			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
 		}
 		if same, err := d.sameUploadedMedia(ctx, st, viewerID, items[i], msg.MediaID); err != nil {
+			return nil, false, err
+		} else if !same {
+			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")
+		}
+		if same, err := d.sameMediaContent(ctx, st, items[i], msg.MediaKind, msg.MediaID); err != nil {
 			return nil, false, err
 		} else if !same {
 			return nil, false, authErr(500, "RANDOM_ID_DUPLICATE")

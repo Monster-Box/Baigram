@@ -313,6 +313,7 @@ func registerUploadHandlers(d *Dispatcher) {
 	}); err != nil {
 		d.log.Warn("rpc: register getFileHashes", "err", err)
 	}
+	registerUploadWebFileHandler(d)
 }
 
 func legacyPhotoSizeLetter(localID int) (string, bool) {

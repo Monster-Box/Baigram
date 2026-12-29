@@ -116,6 +116,7 @@ func (s *Store) ensureMediaSchema(ctx context.Context) error {
 		`ALTER TABLE messages ADD COLUMN read_outbox_at INT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD KEY idx_grouped (grouped_id)`,
 		`ALTER TABLE messages ADD KEY idx_media (media_kind, media_id)`,
+		`ALTER TABLE scheduled_messages ADD KEY idx_media (media_kind, media_id)`,
 		`ALTER TABLE scheduled_messages ADD COLUMN media_kind VARCHAR(16) NOT NULL DEFAULT ''`,
 		`ALTER TABLE scheduled_messages ADD COLUMN media_id BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE scheduled_messages ADD COLUMN media_flags INT NOT NULL DEFAULT 0`,

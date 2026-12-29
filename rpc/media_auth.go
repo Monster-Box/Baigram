@@ -10,7 +10,24 @@ func (d *Dispatcher) canViewDocument(ctx context.Context, st *database.Store, ca
 	if doc.OwnerID == caller {
 		return true, nil
 	}
-	return st.MessageReferencesMedia(ctx, caller, database.MediaKindDocument, doc.ID)
+	referenced, err := st.MessageReferencesMedia(ctx, caller, database.MediaKindDocument, doc.ID)
+	if err != nil || referenced {
+		return referenced, err
+	}
+	owners, err := st.SavedMusicOwners(ctx, doc.ID)
+	if err != nil {
+		return false, err
+	}
+	for _, ownerID := range owners {
+		visible, err := d.canViewPrivacy(ctx, st, ownerID, caller, privacyKeySavedMusic)
+		if err != nil {
+			return false, err
+		}
+		if visible {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (d *Dispatcher) canViewPhoto(ctx context.Context, st *database.Store, caller int64, p *database.Photo) (bool, error) {

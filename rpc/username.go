@@ -35,6 +35,9 @@ func registerUsernameHandler(d *Dispatcher) {
 		if username != "" && !validUsername(username) {
 			return nil, authErr(400, "USERNAME_INVALID")
 		}
+		if username != "" && reservedUsername(username) && userID != venueSearchBotID {
+			return nil, authErr(400, "USERNAME_OCCUPIED")
+		}
 		u, err := st.SetUsername(ctx, userID, username)
 		if errors.Is(err, database.ErrUsernameTaken) {
 			return nil, authErr(400, "USERNAME_OCCUPIED")
@@ -67,6 +70,9 @@ func registerCheckUsernameHandler(d *Dispatcher) {
 		}
 
 		if req.Username == "" || !validUsername(req.Username) {
+			return &tg.BoolFalse{}, nil
+		}
+		if reservedUsername(req.Username) && userID != venueSearchBotID {
 			return &tg.BoolFalse{}, nil
 		}
 		if err := d.allowUserRate(ctx, st, "check", userID, checkUsernameRateMax); err != nil {

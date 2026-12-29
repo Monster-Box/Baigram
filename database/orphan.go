@@ -149,3 +149,39 @@ func (s *Store) DeleteOrphanContactCards(ctx context.Context, before time.Time, 
 	}
 	return res.RowsAffected()
 }
+
+func (s *Store) DeleteOrphanGeoPoints(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	res, err := s.DB.ExecContext(ctx,
+		`DELETE FROM geo_points
+		 WHERE created_at < ?
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='geo' AND m.media_id=geo_points.id)
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='geo' AND m.reply_media_id=geo_points.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='geo' AND s.media_id=geo_points.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='geo' AND s.reply_media_id=geo_points.id)
+		 LIMIT ?`, before, limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Store) DeleteOrphanVenues(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	res, err := s.DB.ExecContext(ctx,
+		`DELETE FROM venues
+		 WHERE created_at < ?
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='venue' AND m.media_id=venues.id)
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='venue' AND m.reply_media_id=venues.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='venue' AND s.media_id=venues.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='venue' AND s.reply_media_id=venues.id)
+		 LIMIT ?`, before, limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

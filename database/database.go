@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"time"
@@ -315,6 +316,14 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			date INT NOT NULL DEFAULT 0,
 			PRIMARY KEY (owner_id, target_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS saved_music (
+			user_id BIGINT NOT NULL,
+			document_id BIGINT NOT NULL,
+			sort_order INT NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, document_id),
+			KEY idx_saved_music_order (user_id, sort_order)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range schema {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -368,6 +377,10 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	}
 	if err := s.ensureMediaSchema(ctx); err != nil {
 		return err
+	}
+	// 失败降级为警告 不影响启动
+	if err := s.ensureGeoSchema(ctx); err != nil {
+		slog.Warn("database: geo/venue tables unavailable, location messages disabled", "err", err)
 	}
 	if err := s.ensureReplySchema(ctx); err != nil {
 		return err
