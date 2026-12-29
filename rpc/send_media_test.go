@@ -267,7 +267,7 @@ func TestSendMediaErrors(t *testing.T) {
 
 	if _, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.MessagesSendMediaRequest{
 		Peer: inputPeerOf(bob), RandomID: 602,
-		Media: &tg.InputMediaGeoPoint{GeoPoint: &tg.InputGeoPoint{Lat: 1, Long: 2}},
+		Media: &tg.InputMediaDice{Emoticon: "🎲"},
 	}); err == nil {
 		t.Fatal("unsupported media must fail")
 	} else {

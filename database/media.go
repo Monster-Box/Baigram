@@ -10,6 +10,8 @@ const (
 	MediaKindPhoto    = "photo"
 	MediaKindDocument = "document"
 	MediaKindContact  = "contact"
+	MediaKindGeo      = "geo"
+	MediaKindVenue    = "venue"
 )
 
 const (

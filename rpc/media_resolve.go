@@ -15,6 +15,8 @@ type resolvedMedia struct {
 	photo    *database.Photo
 	document *database.Document
 	contact  *database.ContactCard
+	geo      *database.GeoPoint
+	venue    *database.Venue
 	flags    int
 }
 
@@ -31,6 +33,12 @@ func (m *resolvedMedia) mediaID() int64 {
 	if m.contact != nil {
 		return m.contact.ID
 	}
+	if m.geo != nil {
+		return m.geo.ID
+	}
+	if m.venue != nil {
+		return m.venue.ID
+	}
 	return 0
 }
 
@@ -45,6 +53,10 @@ func (m *resolvedMedia) tl() tg.MessageMediaClass {
 		return documentMessageMedia(m.document, m.flags)
 	case m.contact != nil:
 		return contactMessageMedia(m.contact, m.contact.Phone)
+	case m.geo != nil:
+		return geoMessageMedia(m.geo)
+	case m.venue != nil:
+		return venueMessageMedia(m.venue)
 	}
 	return nil
 }
@@ -127,6 +139,18 @@ func (d *Dispatcher) resolveInputMedia(ctx context.Context, st *database.Store, 
 			return nil, err
 		}
 		return &resolvedMedia{kind: database.MediaKindContact, contact: card}, nil
+	case *tg.InputMediaGeoPoint:
+		geo, err := d.createGeoPoint(ctx, st, userID, v.GeoPoint)
+		if err != nil {
+			return nil, err
+		}
+		return &resolvedMedia{kind: database.MediaKindGeo, geo: geo}, nil
+	case *tg.InputMediaVenue:
+		venue, err := d.createVenue(ctx, st, userID, v)
+		if err != nil {
+			return nil, err
+		}
+		return &resolvedMedia{kind: database.MediaKindVenue, venue: venue}, nil
 	default:
 		return nil, authErr(400, "MEDIA_INVALID")
 	}

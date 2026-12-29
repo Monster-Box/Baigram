@@ -72,7 +72,13 @@ func (d *Dispatcher) SeedOfficialAccount(ctx context.Context, avatarPath string)
 		u.Phone = officialPhone
 	}
 
-	photo, err := st.GetLivePhoto(ctx, officialAvatarPhotoID)
+	return d.seedAccountAvatar(ctx, st, u, officialAvatarPhotoID, avatar)
+}
+
+// seedAccountAvatar 确保服务号以固定 photoID 拥有 avatar 头像（写入 sizes/blob 并设置 profile photo）。
+// 幂等：blob 缺失或内容长度变化时重新写入；只接管默认头像，保留手动改过的头像。
+func (d *Dispatcher) seedAccountAvatar(ctx context.Context, st *database.Store, u *database.User, photoID int64, avatar []byte) error {
+	photo, err := st.GetLivePhoto(ctx, photoID)
 	needSeed := false
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -80,20 +86,20 @@ func (d *Dispatcher) SeedOfficialAccount(ctx context.Context, avatarPath string)
 	case err != nil:
 		return err
 	case photo.OwnerID != u.ID:
-		return fmt.Errorf("official avatar photo %d owned by user %d", officialAvatarPhotoID, photo.OwnerID)
+		return fmt.Errorf("account avatar photo %d owned by user %d", photoID, photo.OwnerID)
 	case photo.Size != int64(len(avatar)):
 		needSeed = true
 	default:
 		// blobs may be missing after switching media dir
 		for _, sizeType := range []string{"s", "a", "c"} {
-			if _, ok := d.media.ReadPhoto(officialAvatarPhotoID, sizeType, 0, 1); !ok {
+			if _, ok := d.media.ReadPhoto(photoID, sizeType, 0, 1); !ok {
 				needSeed = true
 				break
 			}
 		}
 	}
 	if needSeed {
-		sizes, thumb, err := d.media.WritePhoto(ctx, officialAvatarPhotoID, avatar)
+		sizes, thumb, err := d.media.WritePhoto(ctx, photoID, avatar)
 		if err != nil {
 			if errors.Is(err, media.ErrStorageFull) {
 				return errors.New("media: storage full")
@@ -118,23 +124,23 @@ func (d *Dispatcher) SeedOfficialAccount(ctx context.Context, avatarPath string)
 			   file_reference=VALUES(file_reference), date=VALUES(date), dc_id=VALUES(dc_id),
 			   width=VALUES(width), height=VALUES(height), size=VALUES(size), sizes=VALUES(sizes),
 			   thumb=VALUES(thumb), deleted_at=NULL`,
-			officialAvatarPhotoID, u.ID, officialAvatarPhotoID, accessHash, fileRef, int(time.Now().Unix()), serverDC,
+			photoID, u.ID, photoID, accessHash, fileRef, int(time.Now().Unix()), serverDC,
 			original.W, original.H, int64(len(avatar)), sizesJSON, thumb); err != nil {
-			return fmt.Errorf("seed official avatar: %w", err)
+			return fmt.Errorf("seed account avatar: %w", err)
 		}
-		photo, err = st.GetLivePhoto(ctx, officialAvatarPhotoID)
+		photo, err = st.GetLivePhoto(ctx, photoID)
 		if err != nil {
 			return err
 		}
 	}
 
 	// only take over default avatar, keep manually changed one
-	if u.ProfilePhotoID == 0 || u.ProfilePhotoID == officialAvatarPhotoID {
-		if _, err := st.SetProfilePhoto(ctx, u.ID, officialAvatarPhotoID, photo.AccessHash); err != nil {
-			return fmt.Errorf("set official avatar: %w", err)
+	if u.ProfilePhotoID == 0 || u.ProfilePhotoID == photoID {
+		if _, err := st.SetProfilePhoto(ctx, u.ID, photoID, photo.AccessHash); err != nil {
+			return fmt.Errorf("set account avatar: %w", err)
 		}
 	}
-	d.photos.invalidate(officialAvatarPhotoID)
+	d.photos.invalidate(photoID)
 	d.userPhotos.invalidate(u.ID)
 	return nil
 }

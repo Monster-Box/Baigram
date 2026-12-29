@@ -31,6 +31,18 @@ func (d *Dispatcher) messageMediaTL(ctx context.Context, st *database.Store, kin
 			return nil
 		}
 		return contactMessageMedia(card, card.Phone)
+	case database.MediaKindGeo:
+		geo, err := st.GetGeoPoint(ctx, id)
+		if err != nil {
+			return nil
+		}
+		return geoMessageMedia(geo)
+	case database.MediaKindVenue:
+		venue, err := st.GetVenue(ctx, id)
+		if err != nil {
+			return nil
+		}
+		return venueMessageMedia(venue)
 	}
 	return nil
 }

@@ -179,6 +179,10 @@ func registerSearchHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		u, err := st.GetUserByUsername(ctx, name)
+		if errors.Is(err, sql.ErrNoRows) && name == venueSearchBotUsername {
+			u = venueBotFallbackUser()
+			err = nil
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, authErr(400, "USERNAME_NOT_OCCUPIED")
 		}

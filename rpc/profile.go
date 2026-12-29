@@ -223,6 +223,13 @@ func userTLVisible(u *database.User, self, showPhoto bool, vc *viewerContacts) *
 		user.SetVerified(true)
 		user.SetSupport(true)
 	}
+	// 内置场馆搜索机器人（foursquare）
+	if isVenueBotID(u.ID) {
+		user.SetBot(true)
+		user.SetBotInlineGeo(true)
+		// TDesktop 用 bot_info_version >= 0 才会创建 BotInfo（isBot() 依赖它）
+		user.SetBotInfoVersion(1)
+	}
 	if u.Premium {
 		user.SetPremium(true)
 	}

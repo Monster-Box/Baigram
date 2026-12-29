@@ -50,6 +50,7 @@ type Dispatcher struct {
 	userPhotos     *userPhotoCache
 	webPreviews    *webPreviewResolver
 	webPreviewRate webPreviewRateLimiter
+	geoRate        geoRateLimiter
 	history        *historyCache
 	dialogs        *dialogsCache
 	pins           *pinCache
@@ -223,6 +224,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerFullUserHandler(d)
 	registerSavedMusicHandlers(d)
 	registerSearchHandlers(d)
+	registerInlineVenueHandlers(d)
 	registerContactsHandlers(d)
 	registerContactSuggestHandlers(d)
 	registerMessageHandlers(d)

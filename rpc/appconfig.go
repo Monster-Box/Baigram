@@ -65,26 +65,65 @@ func computeConfigHash(v interface{}) int {
 	return int(int32(h.Sum32()))
 }
 
-// SetMapboxToken fills tdesktop_config_map placeholders with public token.
-func SetMapboxToken(token string) {
-	if token == "" {
+// appconfig need map data
+var defaultMapboxTokens = map[string]string{
+	"maps":  "",
+	"geo":   "",
+	"bmaps": "",
+	"bgeo":  "",
+}
+
+// appconfig need map data
+func fillMapboxTokens(token string) {
+	m, ok := anonAppConfigData["tdesktop_config_map"].(map[string]interface{})
+	if !ok {
 		return
 	}
-	if m, ok := anonAppConfigData["tdesktop_config_map"].(map[string]interface{}); ok {
-		for _, k := range []string{"bgeo", "bmaps", "geo", "maps"} {
+	for k, fallback := range defaultMapboxTokens {
+		if token != "" {
 			m[k] = token
+			continue
+		}
+		if current, _ := m[k].(string); current == "" {
+			m[k] = fallback
 		}
 	}
 }
 
-func InitAnonAppConfig() {
-	value := nativeToJSONValue(anonAppConfigData)
-	hash := computeConfigHash(anonAppConfigData)
+// SetMapboxTokens sets per-key map tokens (from env); empty values keep the current token.
+func SetMapboxTokens(tokens map[string]string) {
 	appConfigMu.Lock()
-	anonConfigJSONValue = value
-	anonConfigHash = hash
+	defer appConfigMu.Unlock()
+	for k, v := range tokens {
+		if _, known := defaultMapboxTokens[k]; known && v != "" {
+			defaultMapboxTokens[k] = v
+		}
+	}
+	fillMapboxTokens("")
+	if anonConfigReady {
+		anonConfigJSONValue = nativeToJSONValue(anonAppConfigData)
+		anonConfigHash = computeConfigHash(anonAppConfigData)
+	}
+}
+
+//back map token
+func SetMapboxToken(token string) {
+	appConfigMu.Lock()
+	defer appConfigMu.Unlock()
+	fillMapboxTokens(token)
+	if anonConfigReady {
+		anonConfigJSONValue = nativeToJSONValue(anonAppConfigData)
+		anonConfigHash = computeConfigHash(anonAppConfigData)
+	}
+}
+
+func InitAnonAppConfig() {
+	appConfigMu.Lock()
+	defer appConfigMu.Unlock()
+	fillMapboxTokens("")
+	anonConfigJSONValue = nativeToJSONValue(anonAppConfigData)
+	anonConfigHash = computeConfigHash(anonAppConfigData)
 	anonConfigReady = true
-	appConfigMu.Unlock()
 }
 
 // registerAppConfigHandler wires help.getAppConfig for unauthenticated clients

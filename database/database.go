@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"time"
@@ -376,6 +377,10 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	}
 	if err := s.ensureMediaSchema(ctx); err != nil {
 		return err
+	}
+	// 失败降级为警告 不影响启动
+	if err := s.ensureGeoSchema(ctx); err != nil {
+		slog.Warn("database: geo/venue tables unavailable, location messages disabled", "err", err)
 	}
 	if err := s.ensureReplySchema(ctx); err != nil {
 		return err

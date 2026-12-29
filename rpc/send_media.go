@@ -33,6 +33,9 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.checkGeoWriteRate(ctx, st, viewerID, req.Media); err != nil {
+			return nil, err
+		}
 		if req.RandomID == 0 {
 			return nil, authErr(400, "RANDOM_ID_EMPTY")
 		}
@@ -146,6 +149,13 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		}
 		if len(req.MultiMedia) == 0 || len(req.MultiMedia) > maxAlbumItems {
 			return nil, authErr(400, "MULTI_MEDIA_TOO_LONG")
+		}
+		albumMedias := make([]tg.InputMediaClass, len(req.MultiMedia))
+		for i := range req.MultiMedia {
+			albumMedias[i] = req.MultiMedia[i].Media
+		}
+		if err := d.checkGeoWriteRate(ctx, st, viewerID, albumMedias...); err != nil {
+			return nil, err
 		}
 		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
 		if err != nil {
@@ -291,6 +301,9 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.checkGeoWriteRate(ctx, st, viewerID, req.Media); err != nil {
+			return nil, err
+		}
 		if _, empty := req.Peer.(*tg.InputPeerEmpty); !empty {
 			if _, err := resolvePeerUser(ctx, st, req.Peer, viewerID); err != nil {
 				return nil, err
@@ -354,6 +367,10 @@ func mediaFingerprint(in tg.InputMediaClass) string {
 		}
 	case *tg.InputMediaContact:
 		return fmt.Sprintf("contact:%s:%s:%s:%s", v.PhoneNumber, v.FirstName, v.LastName, v.Vcard)
+	case *tg.InputMediaGeoPoint:
+		return geoInputFingerprint(v.GeoPoint)
+	case *tg.InputMediaVenue:
+		return venueInputFingerprint(v)
 	}
 	return fmt.Sprintf("%T", in)
 }

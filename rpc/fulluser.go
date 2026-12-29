@@ -106,17 +106,29 @@ func registerFullUserHandler(d *Dispatcher) {
 		}
 		// 语音/视频能力 + 是否被隐私拦：phone_calls_available 表示对方支持通话，
 		// phone_calls_private 表示对方隐私设置禁止你打（跟 P2P 无关，P2P 在 confirmCall 时另算）
-		if !self {
+		// 机器人不支持通话：不设置 phone_calls_available/video_calls_available，客户端因此不显示呼叫按钮。
+		if !self && !isVenueBotID(u.ID) {
 			callsAllowed, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, database.PrivacyKeyPhoneCall)
 			if err != nil {
 				return nil, err
 			}
 			// 对方支持通话（能力位，恒真）；是否被隐私拦截由 phone_calls_private 表达
-			full.SetPhoneCallsAvailable(true)  // 语音
-			full.SetVideoCallsAvailable(true)  // 视频
+			full.SetPhoneCallsAvailable(true) // 语音
+			full.SetVideoCallsAvailable(true) // 视频
 			if !callsAllowed {
 				full.SetPhoneCallsPrivate(true)
 			}
+		}
+		// 机器人资料：简介（What can this bot do）与隐私政策链接（.env TPA）；不设置 description_photo，
+		// 避免 "What can this bot do" 区域重复显示头像图片。
+		if isVenueBotID(u.ID) {
+			info := tg.BotInfo{}
+			info.SetUserID(u.ID)
+			info.SetDescription(venueSearchBotBio)
+			if policy := botPrivacyPolicy(); policy != "" {
+				info.SetPrivacyPolicyURL(policy)
+			}
+			full.SetBotInfo(info)
 		}
 		if showBirthday && u.BirthdayDay != 0 && u.BirthdayMonth != 0 {
 			b := tg.Birthday{Day: u.BirthdayDay, Month: u.BirthdayMonth}
