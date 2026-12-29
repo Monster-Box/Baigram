@@ -66,6 +66,19 @@ func registerFullUserHandler(d *Dispatcher) {
 		if showAbout && u.Bio != "" {
 			full.SetAbout(u.Bio) //bio简介
 		}
+		if showMusic, err := d.canViewPrivacy(ctx, st, u.ID, viewerID, privacyKeySavedMusic); err != nil {
+			return nil, err
+		} else if showMusic {
+			if ids, err := st.SavedMusicIDs(ctx, u.ID); err != nil {
+				return nil, err
+			} else if len(ids) > 0 {
+				if docs, err := orderedSavedMusicDocuments(ctx, st, ids[:1]); err != nil {
+					return nil, err
+				} else if len(docs) > 0 {
+					full.SetSavedMusic(docs[0])
+				}
+			}
+		}
 		if showPhoto && u.ProfilePhotoID != 0 {
 			if p, err := d.photos.get(ctx, st, u.ProfilePhotoID); err == nil && p != nil {
 				full.SetProfilePhoto(photoTL(p)) //头像
