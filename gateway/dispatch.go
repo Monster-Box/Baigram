@@ -67,7 +67,7 @@ type RPCDispatcher interface {
 	Handle(ctx context.Context, sess *mtp.Session, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error)
 }
 
-//layerx更新了
+// layerx更新了
 type layeredRPCDispatcher interface {
 	HandleAtLayer(ctx context.Context, sess *mtp.Session, layer int32, env *mtp.Envelope, msgID int64, ctor uint32, body []byte) ([]byte, error)
 }
@@ -101,6 +101,11 @@ type v1Dispatch struct {
 
 	httpHSMu sync.Mutex
 	httpHS   map[string]*httpHandshakeState
+
+	bulkSched *rpcScheduler
+
+	authPendingMu sync.Mutex
+	authPending   map[int64]int
 }
 
 func newV1Dispatch(
@@ -131,7 +136,10 @@ func newV1Dispatch(
 		metrics:   NewMetrics(),
 		httpHS:    make(map[string]*httpHandshakeState),
 	}
-	d.sched = newRPCScheduler(ctx, defaultRPCWorkers, defaultRPCGlobalBytes, log, d.runRPC)
+	budget := newRPCBudget(defaultRPCGlobalBytes)
+	d.sched = newRPCSchedulerWithBudget(ctx, defaultRPCWorkers, budget, log, d.runRPC)
+	d.bulkSched = newRPCSchedulerWithBudget(ctx, defaultRPCBulkWorkers, budget, log, d.runRPC)
+	d.authPending = make(map[int64]int)
 	return d
 }
 
@@ -337,7 +345,8 @@ func (d *v1Dispatch) OnEncrypted(c *Conn, authKeyID []byte, encrypted []byte, ne
 		d.binding.Bind(c.ID(), sess)
 	}
 
-	env, padded, err := sess.DecryptIncomingFrame(encrypted)
+	env, padded, scratch, err := sess.DecryptIncomingFrameInto(encrypted, c.plainBuf)
+	c.plainBuf = scratch
 	if env != nil {
 		d.claimSession(c, sess, env.SessionID)
 	}

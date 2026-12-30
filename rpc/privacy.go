@@ -146,6 +146,9 @@ func (d *Dispatcher) invalidatePrivacy(ownerID int64) {
 		return
 	}
 	d.privacy.invalidate(ownerID)
+	if d.dialogs != nil {
+		d.dialogs.invalidateAll()
+	}
 }
 
 func (d *Dispatcher) canViewProfilePhoto(ctx context.Context, st *database.Store, ownerID, viewerID int64) (bool, error) {

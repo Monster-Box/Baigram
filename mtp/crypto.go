@@ -14,16 +14,16 @@ import (
 	"math/big"
 )
 
-//aes-ige infinite garble extension use by握手和消息
+// aes-ige infinite garble extension use by握手和消息
 // 握手时加解密server_DH_inner_data client_DH_inner_data
-//消息体在算出 msg_key之后也走这个
+// 消息体在算出 msg_key之后也走这个
 // C_i = E(P_i xor C_{i-1}) xor P_{i-1}
 // P_i = D(C_i xor P_{i-1}) xor C_{i-1}
 type IGE struct {
 	block cipher.Block
 }
 
-//确保key为32字节
+// 确保key为32字节
 func NewIGE(key []byte) (*IGE, error) {
 	if len(key) != 32 { //判定
 		return nil, fmt.Errorf("aes-ige: key must be 32 bytes, got %d", len(key)) //回nil
@@ -37,100 +37,103 @@ func NewIGE(key []byte) (*IGE, error) {
 
 // data必须是16的倍数 iv 32字节 前16 后16
 func (a *IGE) EncryptIGE(data, iv []byte) ([]byte, error) {
-	if len(data)%aes.BlockSize != 0 {
-		return nil, fmt.Errorf("aes-ige: data length %d not multiple of %d", len(data), aes.BlockSize)
-	}
-	if len(iv) != 2*aes.BlockSize {
-		return nil, fmt.Errorf("aes-ige: iv must be %d bytes, got %d", 2*aes.BlockSize, len(iv))
-	}
-
-	blockSize := aes.BlockSize
 	result := make([]byte, len(data))
 	copy(result, data)
+	if err := a.EncryptIGEInPlace(result, iv); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
 
-	cPrev := make([]byte, blockSize)
-	pPrev := make([]byte, blockSize)
-	copy(cPrev, iv[:blockSize])
-	copy(pPrev, iv[blockSize:])
-
-	for i := 0; i < len(result); i += blockSize {
-		cur := result[i : i+blockSize]
-		plainCopy := append([]byte(nil), cur...)
-
-		//x = P_i xor C_{i-1}
-		for j := 0; j < blockSize; j++ {
-			cur[j] ^= cPrev[j]
-		}
-		//y = E(x)
-		a.block.Encrypt(cur, cur)
-		//C_i = y xor P_{i-1}
-		for j := 0; j < blockSize; j++ {
-			cur[j] ^= pPrev[j]
-		}
-		copy(cPrev, cur)
-		copy(pPrev, plainCopy)
+// EncryptIGEInPlace encrypts data in place, allocating nothing per block.
+func (a *IGE) EncryptIGEInPlace(data, iv []byte) error {
+	blockSize := aes.BlockSize
+	if len(data)%blockSize != 0 {
+		return fmt.Errorf("aes-ige: data length %d not multiple of %d", len(data), blockSize)
+	}
+	if len(iv) != 2*blockSize {
+		return fmt.Errorf("aes-ige: iv must be %d bytes, got %d", 2*blockSize, len(iv))
 	}
 
-	return result, nil
+	previousCipher := iv[:blockSize]
+	var previousPlain [aes.BlockSize]byte
+	copy(previousPlain[:], iv[blockSize:])
+	for offset := 0; offset < len(data); offset += blockSize {
+		current := data[offset : offset+blockSize]
+		var currentPlain [aes.BlockSize]byte
+		copy(currentPlain[:], current)
+		for i := range current {
+			current[i] ^= previousCipher[i]
+		}
+		a.block.Encrypt(current, current)
+		for i := range current {
+			current[i] ^= previousPlain[i]
+		}
+		previousCipher = current
+		previousPlain = currentPlain
+	}
+	return nil
 }
 
 // 解密参数同加密
 func (a *IGE) DecryptIGE(data, iv []byte) ([]byte, error) {
-	if len(data)%aes.BlockSize != 0 {
-		return nil, fmt.Errorf("aes-ige: data length %d not multiple of %d", len(data), aes.BlockSize)
-	}
-	if len(iv) != 2*aes.BlockSize {
-		return nil, fmt.Errorf("aes-ige: iv must be %d bytes, got %d", 2*aes.BlockSize, len(iv))
-	}
-
-	blockSize := aes.BlockSize
 	result := make([]byte, len(data))
 	copy(result, data)
+	if err := a.DecryptIGEInPlace(result, iv); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
 
-	cPrev := make([]byte, blockSize)
-	pPrev := make([]byte, blockSize)
-	copy(cPrev, iv[:blockSize])
-	copy(pPrev, iv[blockSize:])
-
-	for i := 0; i < len(result); i += blockSize {
-		cipherBlock := append([]byte(nil), result[i:i+blockSize]...)
-		cur := result[i : i+blockSize]
-
-		//y = C_i xor P_{i-1}
-		for j := 0; j < blockSize; j++ {
-			cur[j] ^= pPrev[j]
-		}
-		//x = D(y)
-		a.block.Decrypt(cur, cur)
-		//P_i = x xor C_{i-1}
-		for j := 0; j < blockSize; j++ {
-			cur[j] ^= cPrev[j]
-		}
-		copy(pPrev, cur)
-		copy(cPrev, cipherBlock)
+// DecryptIGEInPlace decrypts data in place, allocating nothing per block.
+func (a *IGE) DecryptIGEInPlace(data, iv []byte) error {
+	blockSize := aes.BlockSize
+	if len(data)%blockSize != 0 {
+		return fmt.Errorf("aes-ige: data length %d not multiple of %d", len(data), blockSize)
+	}
+	if len(iv) != 2*blockSize {
+		return fmt.Errorf("aes-ige: iv must be %d bytes, got %d", 2*blockSize, len(iv))
 	}
 
-	return result, nil
+	var previousCipher [aes.BlockSize]byte
+	copy(previousCipher[:], iv[:blockSize])
+	var previousPlain [aes.BlockSize]byte
+	copy(previousPlain[:], iv[blockSize:])
+	for offset := 0; offset < len(data); offset += blockSize {
+		current := data[offset : offset+blockSize]
+		var cipherBlock [aes.BlockSize]byte
+		copy(cipherBlock[:], current)
+		for i := range current {
+			current[i] ^= previousPlain[i]
+		}
+		a.block.Decrypt(current, current)
+		for i := range current {
+			current[i] ^= previousCipher[i]
+		}
+		copy(previousPlain[:], current)
+		previousCipher = cipherBlock
+	}
+	return nil
 }
 
 //hash
 
-//sha256摘要
+// sha256摘要
 func SHA256Sum(data []byte) []byte {
 	h := sha256.Sum256(data)
 	return h[:]
 }
 
-//sha1摘要
+// sha1摘要
 func SHA1Sum(data []byte) []byte {
 	h := sha1.Sum(data)
 	return h[:]
 }
 
-//流式sha256
+// 流式sha256
 func SHA256() hashWrapper { return sha256.New() }
 
-//包一层hash.Hash
+// 包一层hash.Hash
 type hashWrapper interface {
 	Write(p []byte) (n int, err error)
 	Sum(b []byte) []byte
@@ -142,8 +145,8 @@ type hashWrapper interface {
 //rsa 裸运算没有pkcs padding
 
 // 裸 rsa 解密 m = c^d mod n
-//结果固定 256 字节 大端，左边补0
-//req_DH_params 里encrypted_data = key^e mod n
+// 结果固定 256 字节 大端，左边补0
+// req_DH_params 里encrypted_data = key^e mod n
 func RSADecrypt(priv *rsa.PrivateKey, c []byte) []byte {
 	m := new(big.Int).Exp(new(big.Int).SetBytes(c), priv.D, priv.N)
 	out := make([]byte, 256)
@@ -152,8 +155,8 @@ func RSADecrypt(priv *rsa.PrivateKey, c []byte) []byte {
 	return out
 }
 
-//dh 参数 2048bit
-//所有客户端共用
+// dh 参数 2048bit
+// 所有客户端共用
 var DH2048P = func() *big.Int {
 	p, _ := new(big.Int).SetString(
 		"c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f"+
@@ -193,7 +196,7 @@ func NewPQ() (pq, p, q []byte, err error) {
 
 //nonce
 
-//n字节随机数
+// n字节随机数
 func RandBytes(n int) []byte {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
@@ -202,9 +205,9 @@ func RandBytes(n int) []byte {
 
 //bytes or string base
 
-//按 mtproto wire 格式写 bytes or string
-//短格式 len<=253 1 字节长度 + data + 0-3 padding
-//长格式 len>253 0xfe + 3 字节小端长度 + data + 0-3 padding
+// 按 mtproto wire 格式写 bytes or string
+// 短格式 len<=253 1 字节长度 + data + 0-3 padding
+// 长格式 len>253 0xfe + 3 字节小端长度 + data + 0-3 padding
 func PutBytes(dst, v []byte) []byte {
 	l := len(v)
 	if l <= 253 {
@@ -259,7 +262,7 @@ var (
 	ErrDecryptFail  = errors.New("mtp: decryption failed")
 )
 
-//AuthKeyIDFromKey returns the wire auth_key_id and its hex form for a 256-byte key.
+// AuthKeyIDFromKey returns the wire auth_key_id and its hex form for a 256-byte key.
 func AuthKeyIDFromKey(key []byte) (int64, string) {
 	if len(key) != 256 {
 		return 0, ""

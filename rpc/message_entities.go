@@ -10,9 +10,7 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-
 var autoEntityPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9_@./:+-])(https?://[^\s<>"'）】]+|www\.[^\s<>"'）】]+|@[a-z0-9_]{5,32}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})(?::[0-9]{1,5})?(?:[/?#][^\s<>"'）】]*)?)`)
-
 
 func autoMessageEntities(text string) []tg.MessageEntityClass {
 	var out []tg.MessageEntityClass

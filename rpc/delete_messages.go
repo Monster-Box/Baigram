@@ -36,11 +36,40 @@ func registerDeleteMessagesHandler(d *Dispatcher) {
 			ids = append(ids, int64(id))
 		}
 		now := int(time.Now().Unix())
-		res, err := st.DeleteMessagesTx(ctx, viewerID, ids, req.Revoke, now)
+		groupRes, groupDeleted, groupIDs, err := d.deleteBasicGroupMessages(ctx, st, viewerID, ids, now)
+		if err != nil {
+			return nil, err
+		}
+		if len(groupDeleted) == len(ids) && len(groupDeleted) > 0 {
+			return groupRes, nil
+		}
+		// Group messages (deleted or rejected by group authorization) must
+		// never fall through to the private delete path.
+		handledGroup := make(map[int64]bool, len(groupIDs))
+		for _, id := range groupIDs {
+			handledGroup[id] = true
+		}
+		privateIDs := make([]int64, 0, len(ids)-len(groupDeleted))
+		for _, id := range ids {
+			if !handledGroup[id] {
+				privateIDs = append(privateIDs, id)
+			}
+		}
+		if len(privateIDs) == 0 {
+			if groupRes != nil {
+				return groupRes, nil
+			}
+			pts, _, _, _ := st.GetUserState(ctx, viewerID)
+			return &tg.MessagesAffectedMessages{Pts: pts, PtsCount: 0}, nil
+		}
+		res, err := st.DeleteMessagesTx(ctx, viewerID, privateIDs, req.Revoke, now)
 		if err != nil {
 			return nil, err
 		}
 		if len(res.Deleted) == 0 {
+			if groupRes != nil {
+				return groupRes, nil
+			}
 			pts, _, _, _ := st.GetUserState(ctx, viewerID)
 			return &tg.MessagesAffectedMessages{Pts: pts, PtsCount: 0}, nil
 		}
@@ -84,8 +113,12 @@ func registerDeleteMessagesHandler(d *Dispatcher) {
 		d.log.Debug("rpc: deleteMessages", "viewer", viewerID, "revoke", req.Revoke,
 			"ids", deletedIDs, "peers", res.Peers, "actor_pts", actorDeletePts,
 			"actor_final_pts", actorFinalPts, "actor_sessions", sentToActor)
+		ptsCount := len(deletedIDs) + actorCorrections
+		if groupRes != nil {
+			ptsCount += groupRes.PtsCount
+		}
 		d.dialogs.invalidate(viewerID)
-		return &tg.MessagesAffectedMessages{Pts: actorFinalPts, PtsCount: len(deletedIDs) + actorCorrections}, nil
+		return &tg.MessagesAffectedMessages{Pts: actorFinalPts, PtsCount: ptsCount}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register deleteMessages", "err", err)
 	}

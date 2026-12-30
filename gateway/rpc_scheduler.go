@@ -9,16 +9,57 @@ import (
 
 const (
 	defaultRPCWorkers     = 256
+	defaultRPCBulkWorkers = 128
 	defaultRPCGlobalBytes = 512 << 20
-	maxQueuedRPCJobs      = 256
+	maxQueuedRPCJobs      = 64
 )
 
+// rpcBudget is the shared inbound request-byte budget across the ordinary and
+// bulk schedulers (reference: one global 512MB ceiling).
+type rpcBudget struct {
+	mu    sync.Mutex
+	bytes int64
+	max   int64
+}
+
+func newRPCBudget(max int64) *rpcBudget {
+	if max <= 0 {
+		max = defaultRPCGlobalBytes
+	}
+	return &rpcBudget{max: max}
+}
+
+func (b *rpcBudget) reserve(n int64) bool {
+	if b == nil || n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.bytes+n > b.max {
+		return false
+	}
+	b.bytes += n
+	return true
+}
+
+func (b *rpcBudget) release(n int64) {
+	if b == nil || n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.bytes -= n
+	if b.bytes < 0 {
+		b.bytes = 0
+	}
+	b.mu.Unlock()
+}
+
 type rpcScheduler struct {
-	ctx      context.Context
-	log      *slog.Logger
-	workers  int
-	maxBytes int64
-	run      func(context.Context, *Conn, rpcJob)
+	ctx     context.Context
+	log     *slog.Logger
+	workers int
+	budget  *rpcBudget
+	run     func(context.Context, *Conn, rpcJob)
 
 	once sync.Once
 
@@ -26,20 +67,18 @@ type rpcScheduler struct {
 	ready      *list.List
 	readyIndex map[*Conn]*list.Element
 	wake       chan struct{}
-
-	budgetMu sync.Mutex
-	bytes    int64
 }
 
 func newRPCScheduler(ctx context.Context, workers int, maxBytes int64, log *slog.Logger, run func(context.Context, *Conn, rpcJob)) *rpcScheduler {
+	return newRPCSchedulerWithBudget(ctx, workers, newRPCBudget(maxBytes), log, run)
+}
+
+func newRPCSchedulerWithBudget(ctx context.Context, workers int, budget *rpcBudget, log *slog.Logger, run func(context.Context, *Conn, rpcJob)) *rpcScheduler {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if workers <= 0 {
 		workers = defaultRPCWorkers
-	}
-	if maxBytes <= 0 {
-		maxBytes = defaultRPCGlobalBytes
 	}
 	if log == nil {
 		log = slog.Default()
@@ -48,7 +87,7 @@ func newRPCScheduler(ctx context.Context, workers int, maxBytes int64, log *slog
 		ctx:        ctx,
 		log:        log,
 		workers:    workers,
-		maxBytes:   maxBytes,
+		budget:     budget,
 		run:        run,
 		ready:      list.New(),
 		readyIndex: make(map[*Conn]*list.Element),
@@ -130,7 +169,7 @@ func (s *rpcScheduler) runJob(c *Conn, job rpcJob) {
 			s.log.Error("rpc: scheduler panic", "conn", c.ID(), "panic", r)
 		}
 		s.releaseBytes(int64(len(job.body)))
-		c.finishJob(s)
+		c.finishJob()
 	}()
 	ctx := c.rpcCtx
 	if ctx == nil {
@@ -139,34 +178,21 @@ func (s *rpcScheduler) runJob(c *Conn, job rpcJob) {
 	s.run(ctx, c, job)
 }
 
-func (s *rpcScheduler) reserveBytes(n int64) bool {
-	if n <= 0 {
-		return true
-	}
-	s.budgetMu.Lock()
-	defer s.budgetMu.Unlock()
-	if s.bytes+n > s.maxBytes {
-		return false
-	}
-	s.bytes += n
-	return true
-}
+func (s *rpcScheduler) reserveBytes(n int64) bool { return s.budget.reserve(n) }
 
-func (s *rpcScheduler) releaseBytes(n int64) {
-	if n <= 0 {
-		return
-	}
-	s.budgetMu.Lock()
-	s.bytes -= n
-	if s.bytes < 0 {
-		s.bytes = 0
-	}
-	s.budgetMu.Unlock()
-}
+func (s *rpcScheduler) releaseBytes(n int64) { s.budget.release(n) }
 
 func (c *Conn) setScheduler(s *rpcScheduler) {
 	c.rpcMu.Lock()
 	c.rpcSched = s
+	c.rpcMu.Unlock()
+}
+
+func (c *Conn) setSchedulers(normal, bulk *rpcScheduler, dropJob func(rpcJob)) {
+	c.rpcMu.Lock()
+	c.rpcSched = normal
+	c.bulkSched = bulk
+	c.rpcDropJob = dropJob
 	c.rpcMu.Unlock()
 }
 
@@ -178,6 +204,9 @@ func (c *Conn) pushRPC(job rpcJob, n int64) (schedule, ok, closed bool) {
 	}
 	if c.rpcQueued+n > maxQueuedRPCBytes || len(c.rpcQueue) >= maxQueuedRPCJobs {
 		return false, false, false
+	}
+	if job.sched == nil {
+		job.sched = c.rpcSched
 	}
 	c.rpcQueue = append(c.rpcQueue, job)
 	c.rpcQueued += n
@@ -200,13 +229,16 @@ func (c *Conn) takeJob() (rpcJob, bool) {
 	return job, true
 }
 
-func (c *Conn) finishJob(s *rpcScheduler) {
+func (c *Conn) finishJob() {
 	c.rpcMu.Lock()
 	c.rpcRunning = false
-	more := !c.rpcClosed && len(c.rpcQueue) > 0
+	var next *rpcScheduler
+	if !c.rpcClosed && len(c.rpcQueue) > 0 {
+		next = c.rpcQueue[0].sched
+	}
 	c.rpcMu.Unlock()
-	if more {
-		s.enqueue(c)
+	if next != nil {
+		next.enqueue(c)
 	}
 }
 
@@ -221,15 +253,25 @@ func (c *Conn) closeRPC() {
 	c.rpcQueue = nil
 	c.rpcQueued = 0
 	s := c.rpcSched
+	bulk := c.bulkSched
+	dropJob := c.rpcDropJob
 	c.rpcMu.Unlock()
 
 	for _, job := range queued {
 		job.sess.AbortRPC(job.env.SessionID, job.msgID)
-		if s != nil {
+		if job.sched != nil {
+			job.sched.releaseBytes(int64(len(job.body)))
+		} else if s != nil {
 			s.releaseBytes(int64(len(job.body)))
+		}
+		if dropJob != nil && job.counted {
+			dropJob(job)
 		}
 	}
 	if s != nil {
 		s.remove(c)
+	}
+	if bulk != nil {
+		bulk.remove(c)
 	}
 }

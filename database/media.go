@@ -34,7 +34,14 @@ const (
 type MessageEditFlags struct {
 	Set   int
 	Clear int
+	// SetMedia replaces the message's media (including clearing it when MediaKind is empty).
+	SetMedia   bool
+	MediaKind  string
+	MediaID    int64
+	MediaFlags int
 }
+
+var basicGroupMediaVisibility = basicGroupVisibleFilter("m")
 
 func (s *Store) MessageReferencesMedia(ctx context.Context, userID int64, kind string, mediaID int64) (bool, error) {
 	if userID == 0 || kind == "" || mediaID == 0 {
@@ -42,10 +49,10 @@ func (s *Store) MessageReferencesMedia(ctx context.Context, userID int64, kind s
 	}
 	var found int
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT 1 FROM messages
-		 WHERE ((media_kind=? AND media_id=?) OR (reply_media_kind=? AND reply_media_id=?))
-		   AND (from_id=? OR to_id=?) LIMIT 1`,
-		kind, mediaID, kind, mediaID, userID, userID).Scan(&found)
+		`SELECT 1 FROM messages m
+		 WHERE ((m.media_kind=? AND m.media_id=?) OR (m.reply_media_kind=? AND m.reply_media_id=?))
+		   AND ((m.from_id=? OR m.to_id=?) AND m.to_id>-1000000000 OR `+basicGroupMediaVisibility+`) LIMIT 1`,
+		kind, mediaID, kind, mediaID, userID, userID, userID).Scan(&found)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
@@ -79,12 +86,12 @@ func (s *Store) MediaReusableByUser(ctx context.Context, userID int64, kind stri
 	}
 	var found int
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT 1 FROM messages
-		 WHERE ((media_kind=? AND media_id=? AND (media_flags & ?)=0)
-		     OR (reply_media_kind=? AND reply_media_id=? AND (reply_media_flags & ?)=0))
-		   AND (from_id=? OR to_id=?) LIMIT 1`,
+		`SELECT 1 FROM messages m
+		 WHERE ((m.media_kind=? AND m.media_id=? AND (m.media_flags & ?)=0)
+		     OR (m.reply_media_kind=? AND m.reply_media_id=? AND (m.reply_media_flags & ?)=0))
+		   AND ((m.from_id=? OR m.to_id=?) AND m.to_id>-1000000000 OR `+basicGroupMediaVisibility+`) LIMIT 1`,
 		kind, mediaID, MediaFlagNoForwards, kind, mediaID, MediaFlagNoForwards,
-		userID, userID).Scan(&found)
+		userID, userID, userID).Scan(&found)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil

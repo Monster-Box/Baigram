@@ -20,6 +20,62 @@ const (
 	maxScheduledIDsPerRequest = 100
 )
 
+func isBasicGroupPeerID(id int64) bool {
+	return id <= database.BasicGroupIDStart && id > -1000000000000
+}
+
+// scheduledPeerTL maps a stored peer id (negative for basic groups) to the
+// MTProto peer class used in scheduled message updates.
+func scheduledPeerTL(peerID int64) tg.PeerClass {
+	if isBasicGroupPeerID(peerID) {
+		return &tg.PeerChat{ChatID: -peerID}
+	}
+	return &tg.PeerUser{UserID: peerID}
+}
+
+type scheduledPeer struct {
+	id      int64
+	user    *database.User
+	group   *database.BasicGroup
+	members []database.BasicGroupMember
+}
+
+func (d *Dispatcher) resolveScheduledPeer(ctx context.Context, st *database.Store, viewerID int64, peer tg.InputPeerClass, needMembers bool) (*scheduledPeer, error) {
+	if needMembers {
+		group, members, err := resolveBasicGroup(ctx, st, viewerID, peer)
+		if err != nil {
+			return nil, err
+		}
+		if group != nil {
+			return &scheduledPeer{id: group.ID, group: group, members: members}, nil
+		}
+	} else {
+		group, err := resolveBasicGroupViewer(ctx, st, viewerID, peer)
+		if err != nil {
+			return nil, err
+		}
+		if group != nil {
+			return &scheduledPeer{id: group.ID, group: group}, nil
+		}
+	}
+	user, err := resolvePeerUser(ctx, st, peer, viewerID)
+	if err != nil {
+		return nil, err
+	}
+	return &scheduledPeer{id: user.ID, user: user}, nil
+}
+
+func (d *Dispatcher) scheduledGroupChatTL(ctx context.Context, st *database.Store, viewerID, peerID int64) tg.ChatClass {
+	if !isBasicGroupPeerID(peerID) {
+		return nil
+	}
+	group, err := st.GetBasicGroupViewer(ctx, viewerID, peerID)
+	if err != nil || group == nil {
+		return nil
+	}
+	return basicGroupChatTL(group, viewerID, group.MemberCount, group.ViewerRole)
+}
+
 func registerScheduledHandlers(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymMessagesGetScheduledHistory, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.MessagesGetScheduledHistoryRequest)
@@ -34,11 +90,11 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		peer, err := d.resolveScheduledPeer(ctx, st, viewerID, req.Peer, false)
 		if err != nil {
 			return nil, err
 		}
-		msgs, err := st.ListScheduledMessages(ctx, viewerID, peer.ID, nil, maxScheduledPerPeer)
+		msgs, err := st.ListScheduledMessages(ctx, viewerID, peer.id, nil, maxScheduledPerPeer)
 		if err != nil {
 			return nil, err
 		}
@@ -63,7 +119,7 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		peer, err := d.resolveScheduledPeer(ctx, st, viewerID, req.Peer, false)
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +129,7 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if len(req.ID) == 0 {
 			return d.scheduledMessagesResult(ctx, st, viewerID, nil), nil
 		}
-		msgs, err := st.ListScheduledMessages(ctx, viewerID, peer.ID, req.ID, maxScheduledPerPeer)
+		msgs, err := st.ListScheduledMessages(ctx, viewerID, peer.id, req.ID, maxScheduledPerPeer)
 		if err != nil {
 			return nil, err
 		}
@@ -95,7 +151,7 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		peer, err := d.resolveScheduledPeer(ctx, st, viewerID, req.Peer, true)
 		if err != nil {
 			return nil, err
 		}
@@ -106,7 +162,25 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if len(req.ID) == 0 {
 			return emptyUpdates(now), nil
 		}
-		claimed, err := st.ClaimScheduledMessages(ctx, viewerID, peer.ID, req.ID, now, now+scheduledLeaseSeconds)
+		if peer.group != nil {
+			if !basicGroupMemberCan(peer.group, peer.members, viewerID, database.BasicGroupBanViewMessages) {
+				return nil, authErr(400, "CHAT_RESTRICTED")
+			}
+			pending, err := st.ListScheduledMessages(ctx, viewerID, peer.id, req.ID, maxScheduledPerPeer)
+			if err != nil {
+				return nil, err
+			}
+			for _, item := range pending {
+				required := uint64(database.BasicGroupBanSendMessages | database.BasicGroupBanSendPlain)
+				if item.MediaKind != "" {
+					required = database.BasicGroupBanSendMessages | database.BasicGroupBanSendMedia
+				}
+				if !basicGroupMemberCan(peer.group, peer.members, viewerID, required) {
+					return nil, authErr(403, "CHAT_WRITE_FORBIDDEN")
+				}
+			}
+		}
+		claimed, err := st.ClaimScheduledMessages(ctx, viewerID, peer.id, req.ID, now, now+scheduledLeaseSeconds)
 		if err != nil {
 			return nil, err
 		}
@@ -128,7 +202,7 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		peer, err := d.resolveScheduledPeer(ctx, st, viewerID, req.Peer, false)
 		if err != nil {
 			return nil, err
 		}
@@ -139,7 +213,7 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if len(req.ID) == 0 {
 			return emptyUpdates(now), nil
 		}
-		deleted, err := st.DeleteScheduledMessages(ctx, viewerID, peer.ID, req.ID, now)
+		deleted, err := st.DeleteScheduledMessages(ctx, viewerID, peer.id, req.ID, now)
 		if err != nil {
 			return nil, err
 		}
@@ -150,7 +224,7 @@ func registerScheduledHandlers(d *Dispatcher) {
 		for _, msg := range deleted {
 			ids = append(ids, msg.ID)
 		}
-		upd := deleteScheduledUpdate(&tg.PeerUser{UserID: peer.ID}, ids, nil, now)
+		upd := deleteScheduledUpdate(scheduledPeerTL(peer.id), ids, nil, now)
 		d.pushToUser(viewerID, upd)
 		return upd, nil
 	}); err != nil {
@@ -170,21 +244,77 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		if req.Media != nil {
-			switch req.Media.(type) {
-			case *tg.InputMediaEmpty, *tg.InputMediaWebPage:
-			default:
-				return nil, authErr(400, "MEDIA_INVALID")
-			}
-		}
 		text, setText := req.GetMessage()
 		if setText {
-			if text == "" {
+			if text == "" && req.Media == nil {
 				return nil, authErr(400, "MESSAGE_EMPTY")
 			}
 			if len(utf16.Encode([]rune(text))) > maxMessageChars {
 				return nil, authErr(400, "MESSAGE_TOO_LONG")
 			}
+		}
+		group, members, err := resolveBasicGroup(ctx, st, viewerID, req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		if group != nil {
+			now := int(time.Now().Unix())
+			if req.ScheduleRepeatPeriod != 0 {
+				return nil, authErr(400, tg.ErrScheduleDateInvalid)
+			}
+			scheduleDate, hasSchedule := req.GetScheduleDate()
+			if hasSchedule && scheduleDate == scheduleUntilOnline {
+				return nil, authErr(400, tg.ErrScheduleDateInvalid)
+			}
+			if hasSchedule && scheduleDate <= 0 {
+				hasSchedule = false
+			}
+			if hasSchedule && scheduleDate < now {
+				return nil, authErr(400, tg.ErrScheduleDateInvalid)
+			}
+			if !hasSchedule {
+				return d.editBasicGroupMessage(ctx, st, viewerID, group, members, req, text, setText, now)
+			}
+			if !basicGroupMemberCan(group, members, viewerID, database.BasicGroupBanViewMessages|database.BasicGroupBanSendMessages) {
+				return nil, authErr(403, "CHAT_WRITE_FORBIDDEN")
+			}
+			switch req.Media.(type) {
+			case nil, *tg.InputMediaEmpty, *tg.InputMediaWebPage:
+			default:
+				return nil, authErr(400, "MEDIA_INVALID")
+			}
+			entities, err := encodeMessageEntities(req.Entities)
+			if err != nil {
+				return nil, authErr(400, "BAD_REQUEST")
+			}
+			msg, err := st.EditScheduledMessage(ctx, database.EditScheduledMessageRequest{
+				OwnerID: viewerID, PeerID: group.ID, ID: req.ID,
+				Text: text, SetText: setText, Flags: webPageEditFlags(req, setText), Entities: entities,
+				ScheduleDate: scheduleDate, SetScheduleDate: hasSchedule,
+				SendWhenOnline: false, Date: now,
+			})
+			if err != nil {
+				if errors.Is(err, database.ErrScheduledNotFound) {
+					return nil, authErr(400, "MESSAGE_ID_INVALID")
+				}
+				return nil, err
+			}
+			me, err := st.GetUserByID(ctx, viewerID)
+			if err != nil {
+				return nil, err
+			}
+			users := d.appendReplyUsers(ctx, st, []tg.UserClass{d.userTLFor(ctx, st, me, viewerID)}, viewerID, msg.Reply)
+			users = d.appendForwardUsers(ctx, st, users, viewerID, database.Message{FromID: msg.OwnerID, ToID: msg.PeerID, Forward: msg.Forward})
+			users = d.appendContactUser(ctx, st, users, viewerID, msg.MediaKind, msg.MediaID)
+			upd := &tg.Updates{
+				Updates: []tg.UpdateClass{&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(ctx, st, msg, viewerID)}},
+				Users:   users,
+				Chats:   []tg.ChatClass{basicGroupChatTL(group, viewerID, len(members), basicGroupMemberRole(members, viewerID))},
+				Date:    now,
+				Seq:     0,
+			}
+			d.pushToUser(viewerID, upd)
+			return upd, nil
 		}
 		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
 		if err != nil {
@@ -203,6 +333,11 @@ func registerScheduledHandlers(d *Dispatcher) {
 		}
 		if !hasSchedule {
 			return d.editRegularMessage(ctx, st, viewerID, peer, req, text, setText, now)
+		}
+		switch req.Media.(type) {
+		case nil, *tg.InputMediaEmpty, *tg.InputMediaWebPage:
+		default:
+			return nil, authErr(400, "MEDIA_INVALID")
 		}
 		entities, err := encodeMessageEntities(req.Entities)
 		if err != nil {
@@ -264,10 +399,10 @@ type scheduledSend struct {
 	entities             []byte
 }
 
-func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, p scheduledSend, now int) (*tg.Updates, error) {
+func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, viewerID int64, peerID int64, p scheduledSend, now int) (*tg.Updates, error) {
 	msg, _, err := st.CreateScheduledMessage(ctx, database.CreateScheduledMessageRequest{
 		OwnerID:              viewerID,
-		PeerID:               peer.ID,
+		PeerID:               peerID,
 		RandomID:             p.randomID,
 		Text:                 p.text,
 		Silent:               p.silent,
@@ -310,7 +445,7 @@ func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, v
 func (d *Dispatcher) scheduledMessageTL(ctx context.Context, st *database.Store, m database.ScheduledMessage, viewerID int64) *tg.Message {
 	msg := &tg.Message{
 		ID:      m.ID,
-		PeerID:  &tg.PeerUser{UserID: m.PeerID},
+		PeerID:  scheduledPeerTL(m.PeerID),
 		Date:    m.ScheduleDate,
 		Message: m.Text,
 	}
@@ -363,6 +498,13 @@ func (d *Dispatcher) scheduledMessagesResult(ctx context.Context, st *database.S
 		if seen[m.PeerID] {
 			continue
 		}
+		if isBasicGroupPeerID(m.PeerID) {
+			seen[m.PeerID] = true
+			if chat := d.scheduledGroupChatTL(ctx, st, viewerID, m.PeerID); chat != nil {
+				out.Chats = append(out.Chats, chat)
+			}
+			continue
+		}
 		u, err := st.GetUserByID(ctx, m.PeerID)
 		if err != nil || u == nil {
 			continue
@@ -395,7 +537,7 @@ func (d *Dispatcher) scheduledMessagesResult(ctx context.Context, st *database.S
 	return out
 }
 
-func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, claimed []database.ScheduledMessage, now int) (*tg.Updates, error) {
+func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Store, viewerID int64, peer *scheduledPeer, claimed []database.ScheduledMessage, now int) (*tg.Updates, error) {
 	if len(claimed) == 0 {
 		return emptyUpdates(now), nil
 	}
@@ -430,7 +572,7 @@ func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Stor
 			releaseFrom(i)
 			break
 		}
-		msg, _, upd, err := d.sendPrivateMessage(ctx, st, scheduled.OwnerID, peer, privateSend{
+		p := privateSend{
 			text: scheduled.Text, silent: scheduled.Silent, reply: reply,
 			forward: scheduled.Forward, forwardSourceID: scheduled.ForwardSourceID,
 			forwardSourcePeerID: scheduled.ForwardSourcePeerID, forwardDropCaptions: scheduled.ForwardDropCaptions,
@@ -438,32 +580,77 @@ func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Stor
 			randomID: scheduled.RandomID, date: now,
 			mediaKind: scheduled.MediaKind, mediaID: scheduled.MediaID, mediaFlags: scheduled.MediaFlags,
 			groupedID: scheduled.GroupedID, entities: scheduled.Entities,
-		})
-		if err != nil {
-			_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
-			releaseFrom(i + 1)
-			break
+		}
+		var sentID int64
+		var upd *tg.Updates
+		if peer.group != nil {
+			required := uint64(database.BasicGroupBanViewMessages | database.BasicGroupBanSendMessages | database.BasicGroupBanSendPlain)
+			if scheduled.MediaKind != "" {
+				required = database.BasicGroupBanViewMessages | database.BasicGroupBanSendMessages | database.BasicGroupBanSendMedia
+			}
+			if !basicGroupMemberCan(peer.group, peer.members, scheduled.OwnerID, required) {
+				_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, "CHAT_WRITE_FORBIDDEN", now)
+				releaseFrom(i + 1)
+				break
+			}
+			var err error
+			upd, err = d.sendBasicGroupMessage(ctx, st, scheduled.OwnerID, peer.group, peer.members, p)
+			if err != nil {
+				_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
+				releaseFrom(i + 1)
+				break
+			}
+			sentID = sentMessageIDFromUpdates(upd)
+			if sentID == 0 {
+				_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, "sent message missing", now)
+				releaseFrom(i + 1)
+				break
+			}
+			d.pushUpdatesExceptCurrent(ctx, scheduled.OwnerID, upd)
+		} else {
+			msg, _, pUpd, err := d.sendPrivateMessage(ctx, st, scheduled.OwnerID, peer.user, p)
+			if err != nil {
+				_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
+				releaseFrom(i + 1)
+				break
+			}
+			upd = pUpd
+			sentID = msg.ID
 		}
 		if upd != nil {
 			combined.Updates = append(combined.Updates, upd.Updates...)
 			combined.Users = mergeUsers(combined.Users, upd.Users)
 			combined.Chats = mergeChats(combined.Chats, upd.Chats)
 		}
-		if err := st.MarkScheduledMessageSent(ctx, scheduled.OwnerID, scheduled.ID, msg.ID, now); err != nil {
+		if err := st.MarkScheduledMessageSent(ctx, scheduled.OwnerID, scheduled.ID, sentID, now); err != nil {
 			releaseFrom(i + 1)
 			break
 		}
 		deletedIDs = append(deletedIDs, scheduled.ID)
-		sentIDs = append(sentIDs, int(msg.ID))
+		sentIDs = append(sentIDs, int(sentID))
 	}
 	if len(deletedIDs) > 0 {
-		del := deleteScheduledUpdate(&tg.PeerUser{UserID: peer.ID}, deletedIDs, sentIDs, now)
+		del := deleteScheduledUpdate(scheduledPeerTL(peer.id), deletedIDs, sentIDs, now)
 		combined.Updates = append(combined.Updates, del.Updates...)
 		combined.Users = mergeUsers(combined.Users, del.Users)
 		combined.Chats = mergeChats(combined.Chats, del.Chats)
 		d.pushToUser(viewerID, del)
 	}
 	return combined, nil
+}
+
+func sentMessageIDFromUpdates(upd *tg.Updates) int64 {
+	if upd == nil {
+		return 0
+	}
+	for _, item := range upd.Updates {
+		if v, ok := item.(*tg.UpdateNewMessage); ok {
+			if msg, ok := v.Message.(*tg.Message); ok {
+				return int64(msg.ID)
+			}
+		}
+	}
+	return 0
 }
 
 func deleteScheduledUpdate(peer tg.PeerClass, ids, sentIDs []int, date int) *tg.Updates {
@@ -588,7 +775,7 @@ func (d *Dispatcher) recheckScheduledForward(ctx context.Context, st *database.S
 		return err
 	}
 	item.Forward = fwd
-	if item.MediaKind != "" {
+	if item.MediaKind != "" && !isBasicGroupPeerID(item.PeerID) {
 		if err := d.checkVoicePrivacy(ctx, st, ownerID, item.PeerID, item.MediaFlags); err != nil {
 			return err
 		}

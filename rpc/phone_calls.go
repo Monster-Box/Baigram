@@ -249,16 +249,28 @@ func registerPhoneHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		reason := phoneCallDiscardReasonFromTL(req.Reason)
+		reasonSlug := phoneCallDiscardReasonSlugFromTL(req.Reason)
 		if reason == phone.DiscardReasonMigrateConference {
-			return nil, authErr(400, "GROUPCALL_INVALID")
+			if reasonSlug == "" {
+				return nil, authErr(400, "GROUPCALL_INVALID")
+			}
+			conf, found, err := st.GetGroupCallBySlug(ctx, reasonSlug)
+			if err != nil {
+				return nil, authErr(500, "INTERNAL")
+			}
+			if !found || !conf.Conference() || !conf.Active() {
+				return nil, authErr(400, "GROUPCALL_INVALID")
+			}
 		}
-		call, already, err := d.calls.Hangup(ctx, userID, req.Peer.ID, req.Peer.AccessHash, reason, req.Duration)
+		call, already, err := d.calls.HangupWithSlug(ctx, userID, req.Peer.ID, req.Peer.AccessHash, reason, reasonSlug, req.Duration)
 		if err != nil {
 			return nil, phoneCallErr(err)
 		}
 		if !already {
 			d.pushPhoneCallDiscardedBoth(ctx, st, call)
-			d.sendPhoneCallServiceMessage(ctx, st, call)
+			if reason != phone.DiscardReasonMigrateConference {
+				d.sendPhoneCallServiceMessage(ctx, st, call)
+			}
 		}
 		return d.phoneCallUpdates(ctx, st, call, userID), nil
 	}); err != nil {

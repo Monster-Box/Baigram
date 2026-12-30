@@ -12,10 +12,8 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-//官方服务账号ID
+// 官方服务账号ID
 const OfficialServiceUserID int64 = 777000
-
-
 
 var ErrOfficialHistoryTTLForbidden = errors.New("history ttl with official service account is forbidden")
 
@@ -40,6 +38,7 @@ func (s *Store) ensureHistoryTTLSchema(ctx context.Context) error {
 		`ALTER TABLE user_dialog_settings ADD COLUMN default_history_ttl INT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN ttl_period INT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_groups ADD COLUMN ttl_period INT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD KEY idx_ttl_expires (expires_at)`,
 		`ALTER TABLE messages ADD KEY idx_conv_pair (from_id, to_id, id)`,
 		`ALTER TABLE message_pins ADD KEY idx_pin_msg (msg_id)`,
@@ -479,7 +478,7 @@ func (s *Store) ExpireMessages(ctx context.Context, now, limit int) (*ExpireMess
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	res := &ExpireMessagesResult{}
+	res := &ExpireMessagesResult{Candidates: len(cands)}
 	if len(cands) == 0 {
 		return res, nil
 	}
@@ -554,6 +553,59 @@ func (s *Store) expireMessagesChunk(ctx context.Context, cands []expireCandidate
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM message_pins WHERE msg_id=?`, c.id); err != nil {
 			return nil, err
+		}
+		if isBasicGroupPeerID(c.toID) {
+			rows, err := tx.QueryContext(ctx, `SELECT user_id,available_min_id FROM basic_group_members WHERE chat_id=? ORDER BY user_id`, c.toID)
+			if err != nil {
+				return nil, err
+			}
+			type groupMember struct {
+				uid   int64
+				minID int64
+			}
+			var members []groupMember
+			for rows.Next() {
+				var m groupMember
+				if err := rows.Scan(&m.uid, &m.minID); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				members = append(members, m)
+			}
+			if err := rows.Close(); err != nil {
+				return nil, err
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			for _, m := range members {
+				if c.id < m.minID {
+					continue
+				}
+				pts, err := nextPtsTx(ctx, tx, m.uid, now)
+				if err != nil {
+					return nil, err
+				}
+				if err := appendUpdateTx(ctx, tx, m.uid, pts, now, UpdateKindDelete, c.id, c.toID); err != nil {
+					return nil, err
+				}
+				res.Deletions = append(res.Deletions, ExpiredDeletion{
+					UserID: m.uid, PeerID: c.toID, MsgID: c.id, Pts: pts,
+				})
+				pair := [2]int64{m.uid, c.toID}
+				if pair[0] > pair[1] {
+					pair[0], pair[1] = pair[1], pair[0]
+				}
+				if !seenPairs[pair] {
+					seenPairs[pair] = true
+					res.Pairs = append(res.Pairs, pair)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM message_hidden WHERE message_id=?`, c.id); err != nil {
+				return nil, err
+			}
+			res.Deleted = append(res.Deleted, c.id)
+			continue
 		}
 		participants := []int64{c.fromID}
 		if c.toID != c.fromID {

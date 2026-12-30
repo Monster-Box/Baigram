@@ -96,7 +96,6 @@ func (d *Dispatcher) webPreview(ctx context.Context, st *database.Store, text st
 	return card.media()
 }
 
-
 func (d *Dispatcher) maybeEnqueueWebPageResolve(ctx context.Context, senderID, peerID int64, msgID int, text string, entities []byte) {
 	if d.webPreviews == nil || msgID <= 0 || senderID == 0 || peerID == 0 {
 		return

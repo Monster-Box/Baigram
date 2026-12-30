@@ -217,3 +217,73 @@ func normalizeAdminOffset(offset int) int {
 }
 
 const maxAdminOffset = 100000
+
+// SearchPhoneCallMessages returns private phone-call service messages visible
+// to userID, newest first. peerID==0 searches every private conversation.
+// missedOnly keeps only incoming calls whose discard reason is "missed".
+func (s *Store) SearchPhoneCallMessages(ctx context.Context, userID, peerID int64, query string, missedOnly bool, offsetID, maxID, minID int64, addOffset, limit int) (int, []Message, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	base := ` FROM messages m`
+	args := make([]any, 0, 16)
+	base += ` WHERE m.service_action=? AND m.to_id>-1000000000 AND (m.from_id=? OR m.to_id=?)`
+	args = append(args, ServiceActionPhoneCall, userID, userID)
+	if peerID > 0 {
+		base += ` AND ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`
+		args = append(args, userID, peerID, peerID, userID)
+	}
+	if missedOnly {
+		// action_int layout: bit0 video, bits1-4 discard reason, bits5+ duration.
+		base += ` AND m.to_id=? AND m.from_id<>? AND ((m.action_int >> 1) & 15) = 1`
+		args = append(args, userID, userID)
+	}
+	if query != "" {
+		base += ` AND m.text LIKE ?`
+		args = append(args, "%"+escapeLike(query)+"%")
+	}
+	if maxID > 0 {
+		base += ` AND m.id<=?`
+		args = append(args, maxID)
+	}
+	if minID > 0 {
+		base += ` AND m.id>=?`
+		args = append(args, minID)
+	}
+	af, afArgs := messageAuthKeyFilter(ctx, "m")
+	base += hiddenFilter + af
+	args = append(args, userID)
+	args = append(args, afArgs...)
+
+	// Total count ignores the offset_id paging anchor, matching Telegram's
+	// search count semantics.
+	var total int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*)`+base, args...).Scan(&total); err != nil {
+		return 0, nil, err
+	}
+	pageBase := base
+	pageArgs := append([]any{}, args...)
+	if offsetID > 0 {
+		pageBase += ` AND m.id<?`
+		pageArgs = append(pageArgs, offsetID)
+	}
+	pageArgs = append(pageArgs, limit)
+	q := `SELECT ` + messageColsM + pageBase + ` ORDER BY m.id DESC LIMIT ?`
+	if addOffset > 0 {
+		q += ` OFFSET ?`
+		pageArgs = append(pageArgs, addOffset)
+	}
+	rows, err := s.DB.QueryContext(ctx, q, pageArgs...)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return 0, nil, err
+	}
+	return total, msgs, nil
+}

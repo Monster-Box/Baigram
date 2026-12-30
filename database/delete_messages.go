@@ -87,6 +87,10 @@ func (s *Store) deleteMessagesTxOnce(ctx context.Context, actorID int64, ids []i
 		if err != nil {
 			return nil, err
 		}
+		if isBasicGroupPeerID(toID) {
+			// Basic group messages are deleted through the group path.
+			continue
+		}
 		if fromID != actorID && toID != actorID {
 			continue
 		}

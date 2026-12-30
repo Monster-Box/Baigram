@@ -29,10 +29,10 @@ const (
 	defaultWriteTimeout              = 10 * time.Second
 	defaultInboundBudget             = 512 << 20
 	defaultWSReadLimit               = 4 << 20
-	defaultOutboundQueue             = 256
-	defaultMaxConnsPerIP             = 16    //降低
-	defaultMaxTotalConns             = 16384 //提高
-	defaultHandshakeConcurrencyLimit = 64
+	defaultOutboundQueue             = 128
+	defaultMaxConnsPerIP             = 4096
+	defaultMaxTotalConns             = 200000
+	defaultHandshakeConcurrencyLimit = 256
 	limitRenewInterval               = 10 * time.Minute
 	maxRetainedConnBuffer            = 2 << 20
 )
@@ -619,6 +619,9 @@ func (s *Server) serveConnection(c *Conn) {
 		}()
 		if t, ok := w.(interface{ Trim() }); ok {
 			t.Trim()
+		}
+		if cap(c.plainBuf) > maxRetainedConnBuffer {
+			c.plainBuf = nil
 		}
 		if err != nil {
 			if unencrypted {

@@ -9,6 +9,8 @@ import (
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
+
+	"github.com/Monster-Box/Baigram/database"
 )
 
 func registerTypingHandlers(d *Dispatcher) {
@@ -24,6 +26,15 @@ func registerTypingHandlers(d *Dispatcher) {
 		st, err := authStore(d)
 		if err != nil {
 			return nil, err
+		}
+		group, members, err := resolveBasicGroup(ctx, st, viewerID, req.Peer)
+		if err != nil {
+			d.log.Debug("rpc: setTyping resolve failed", "err", err)
+			return &tg.BoolTrue{}, nil
+		}
+		if group != nil {
+			d.setBasicGroupTyping(ctx, st, viewerID, group, members, req.Action)
+			return &tg.BoolTrue{}, nil
 		}
 		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
 		if err != nil {
@@ -93,6 +104,16 @@ func registerTypingHandlers(d *Dispatcher) {
 		st, err := authStore(d)
 		if err != nil {
 			return nil, err
+		}
+		group, members, err := resolveBasicGroup(ctx, st, viewerID, req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		if group != nil {
+			if !basicGroupMemberCan(group, members, viewerID, database.BasicGroupBanViewMessages) {
+				return nil, authErr(400, "PEER_ID_INVALID")
+			}
+			return d.readBasicGroupHistory(ctx, st, viewerID, group, members, req)
 		}
 		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
 		if err != nil {

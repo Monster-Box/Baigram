@@ -25,16 +25,15 @@ const (
 	// expiredMessageMaxBatches bounds work done by one sweep call.
 	expiredMessageMaxBatches = 8
 	// expiry sweep idle polling bounds.
-	expirySweepBaseInterval = time.Second
-	expirySweepMaxIdle      = 5 * time.Second
-	expirySweepTimeout      = 10 * time.Second
+	expirySweepBaseInterval         = time.Second
+	expirySweepMaxIdle              = 5 * time.Second
+	expirySweepTimeout              = 10 * time.Second
 	expiryVisibilityCleanupInterval = time.Minute
 )
 
 func validHistoryTTLPeriod(period int) bool {
 	return period == 0 || (period >= minHistoryTTLSeconds && period <= maxHistoryTTLSeconds)
 }
-
 
 func (d *Dispatcher) pushUpdatesExceptCurrent(ctx context.Context, userID int64, upd *tg.Updates) int {
 	if meta, ok := presenceMetaFromContext(ctx); ok && meta.authKeyHex != "" && meta.sessionID != 0 && d.sessionPushExcept != nil {
@@ -43,16 +42,43 @@ func (d *Dispatcher) pushUpdatesExceptCurrent(ctx context.Context, userID int64,
 	return d.pushToUser(userID, upd)
 }
 
-
 func ttlUpdate(peerID int64, period int) *tg.UpdatePeerHistoryTTL {
-	upd := &tg.UpdatePeerHistoryTTL{Peer: &tg.PeerUser{UserID: peerID}}
+	return ttlUpdateForPeer(&tg.PeerUser{UserID: peerID}, period)
+}
+
+func ttlUpdateForPeer(peer tg.PeerClass, period int) *tg.UpdatePeerHistoryTTL {
+	upd := &tg.UpdatePeerHistoryTTL{Peer: peer}
 	if period > 0 {
 		upd.SetTTLPeriod(period)
 	}
 	return upd
 }
 
-//builds the updates for the rpc response
+// basicGroupTTLUpdates builds the update batch one basic group member receives
+// after the shared auto-delete period changes.
+func (d *Dispatcher) basicGroupTTLUpdates(ctx context.Context, st *database.Store, viewerID int64, group *database.BasicGroup, members []database.BasicGroupMember, period, date int, svc *database.Message, svcPts int) *tg.Updates {
+	updates := []tg.UpdateClass{ttlUpdateForPeer(&tg.PeerChat{ChatID: -group.ID}, period)}
+	users := []tg.UserClass{}
+	if svc != nil {
+		updates = append(updates, &tg.UpdateNewMessage{
+			Message:  d.messageTL(ctx, st, svc, viewerID),
+			Pts:      svcPts,
+			PtsCount: 1,
+		})
+		if user, err := st.GetUserByID(ctx, svc.FromID); err == nil && user != nil {
+			users = append(users, d.userTLFor(ctx, st, user, viewerID))
+		}
+	}
+	return &tg.Updates{
+		Updates: updates,
+		Users:   users,
+		Chats:   []tg.ChatClass{basicGroupChatTL(group, viewerID, len(members), basicGroupMemberRole(members, viewerID))},
+		Date:    date,
+		Seq:     0,
+	}
+}
+
+// builds the updates for the rpc response
 func (d *Dispatcher) ttlUpdatesFor(ctx context.Context, st *database.Store, viewerID, peerID int64, period, date int, svc *database.Message, svcPts int) *tg.Updates {
 	updates := []tg.UpdateClass{ttlUpdate(peerID, period)}
 	users := []tg.UserClass{}
@@ -89,6 +115,49 @@ func registerHistoryTTLHandlers(d *Dispatcher) {
 		}
 		if !validHistoryTTLPeriod(req.Period) {
 			return nil, authErr(400, tg.ErrTTLPeriodInvalid)
+		}
+		group, members, err := resolveBasicGroup(ctx, st, viewerID, req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		if group != nil {
+			if !basicGroupMemberCan(group, members, viewerID, database.BasicGroupBanChangeInfo) {
+				return nil, authErr(403, tg.ErrChatAdminRequired)
+			}
+			now := int(time.Now().Unix())
+			changed, svc, pts, err := st.SetBasicGroupHistoryTTLWithService(ctx, viewerID, group.ID,
+				req.Period, int(layerx.SymMessageActionSetMessagesTTL), now)
+			if err != nil {
+				return nil, basicGroupError(err)
+			}
+			if !changed {
+				return nil, authErr(400, tg.ErrChatNotModified)
+			}
+			if updated, uerr := st.GetBasicGroupViewer(ctx, viewerID, group.ID); uerr == nil && updated != nil {
+				group = updated
+			} else {
+				group.Version++
+				group.TTLPeriod = req.Period
+			}
+			for uid := range pts {
+				d.history.invalidate(uid, group.ID)
+				d.dialogs.invalidate(uid)
+			}
+			actorPts := pts[viewerID]
+			out := d.basicGroupTTLUpdates(ctx, st, viewerID, group, members, req.Period, now, svc, actorPts)
+			d.pushUpdatesExceptCurrent(ctx, viewerID, out)
+			for uid, memberPts := range pts {
+				if uid == viewerID {
+					continue
+				}
+				uid, memberPts := uid, memberPts
+				d.asyncPush(uid, func() {
+					pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+					defer cancel()
+					d.pushToUser(uid, d.basicGroupTTLUpdates(pctx, st, uid, group, members, req.Period, now, svc, memberPts))
+				})
+			}
+			return out, nil
 		}
 		peer, err := resolveUserPeer(ctx, st, req.Peer, viewerID)
 		if err != nil {
@@ -134,7 +203,7 @@ func registerHistoryTTLHandlers(d *Dispatcher) {
 		out := d.ttlUpdatesFor(ctx, st, viewerID, peer.ID, req.Period, now, svc, svcFromPts)
 		d.pushUpdatesExceptCurrent(ctx, viewerID, out)
 		if peer.ID != viewerID {
-			d.pushToUser(peer.ID, d.ttlUpdatesFor(ctx, st, peer.ID, viewerID, req.Period, now, svc, svcToPts))
+			d.pushToUserAsync(peer.ID, d.ttlUpdatesFor(ctx, st, peer.ID, viewerID, req.Period, now, svc, svcToPts))
 		}
 		return out, nil
 	}); err != nil {
@@ -184,7 +253,7 @@ func registerHistoryTTLHandlers(d *Dispatcher) {
 	}
 }
 
-//ente
+// ente
 func (d *Dispatcher) SweepExpiredMessages(ctx context.Context) (int, error) {
 	st, err := authStore(d)
 	if err != nil {

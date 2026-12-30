@@ -11,7 +11,7 @@ import (
 // ipsafe
 var blockedPublicPrefixes = [...]netip.Prefix{
 	//ipv4
-	netip.MustParsePrefix("0.0.0.0/8"), 
+	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.0.2.0/24"),
@@ -48,7 +48,6 @@ func isPublicPreviewIP(ip net.IP) bool {
 	}
 	return true
 }
-
 
 func safePreviewDialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	return safePreviewDial(ctx, network, address, net.DefaultResolver.LookupIPAddr, (&net.Dialer{

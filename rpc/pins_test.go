@@ -616,7 +616,7 @@ func testStoreConfig() database.Config {
 		MySQLPort:     testEnvInt("MYSQL_PORT", 3306),
 		MySQLUser:     testEnv("MYSQL_USER", "root"),
 		MySQLPassword: os.Getenv("MYSQL_PASSWORD"),
-		MySQLDatabase: testEnv("MYSQL_TEST_DATABASE", testEnv("MYSQL_DATABASE", "baigram_test")),
+		MySQLDatabase: testEnv("MYSQL_TEST_DATABASE", "baigram_test"),
 		RedisHost:     testEnv("REDIS_HOST", "127.0.0.1"),
 		RedisPort:     testEnvInt("REDIS_PORT", 6380),
 		RedisPassword: os.Getenv("REDIS_PASSWORD"),

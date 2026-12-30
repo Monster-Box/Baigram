@@ -2,11 +2,13 @@ package media
 
 import (
 	"bytes"
+	"container/list"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 type Storage interface {
@@ -17,27 +19,142 @@ type Storage interface {
 	Delete(key string) error
 }
 
+const defaultMaxOpenBlobFiles = 256
+
+type localOpenFile struct {
+	path  string
+	f     *os.File
+	refs  int
+	stale bool
+	elem  *list.Element
+}
+
+// Local reads blobs from disk, keeping a bounded LRU of open file handles so
+// per-chunk downloads do not open/close the file on every request. Handles are
+// reference counted: eviction closes only files no reader is using.
 type Local struct {
 	dir string
+
+	mu      sync.Mutex
+	open    map[string]*localOpenFile
+	order   *list.List
+	maxOpen int
 }
 
 func NewLocal(dir string) (*Local, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return &Local{dir: dir}, nil
+	return &Local{
+		dir:     dir,
+		open:    make(map[string]*localOpenFile),
+		order:   list.New(),
+		maxOpen: defaultMaxOpenBlobFiles,
+	}, nil
 }
 
 func (l *Local) path(key string) string {
 	return filepath.Join(l.dir, escapeKey(key))
 }
 
+func (l *Local) acquire(path string) (*os.File, *localOpenFile, error) {
+	l.mu.Lock()
+	if lf, ok := l.open[path]; ok {
+		lf.refs++
+		l.order.MoveToFront(lf.elem)
+		l.mu.Unlock()
+		return lf.f, lf, nil
+	}
+	l.mu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	l.mu.Lock()
+	if lf, ok := l.open[path]; ok {
+		lf.refs++
+		l.order.MoveToFront(lf.elem)
+		l.mu.Unlock()
+		_ = f.Close()
+		return lf.f, lf, nil
+	}
+	lf := &localOpenFile{path: path, f: f, refs: 1}
+	lf.elem = l.order.PushFront(lf)
+	l.open[path] = lf
+	l.evictLocked()
+	l.mu.Unlock()
+	return f, lf, nil
+}
+
+func (l *Local) release(lf *localOpenFile) {
+	if lf == nil {
+		return
+	}
+	l.mu.Lock()
+	lf.refs--
+	if lf.refs <= 0 && lf.stale {
+		lf.refs = 0
+		if lf.f != nil {
+			_ = lf.f.Close()
+			lf.f = nil
+		}
+	}
+	l.mu.Unlock()
+}
+
+func (l *Local) evictLocked() {
+	for len(l.open) > l.maxOpen {
+		evicted := false
+		for el := l.order.Back(); el != nil; el = el.Prev() {
+			lf := el.Value.(*localOpenFile)
+			if lf.refs > 0 {
+				continue
+			}
+			l.order.Remove(el)
+			delete(l.open, lf.path)
+			lf.stale = true
+			if lf.f != nil {
+				_ = lf.f.Close()
+				lf.f = nil
+			}
+			evicted = true
+			break
+		}
+		if !evicted {
+			return
+		}
+	}
+}
+
+// dropLocked invalidates an entry after the file was replaced or deleted.
+func (l *Local) drop(path string) {
+	l.mu.Lock()
+	lf, ok := l.open[path]
+	if !ok {
+		l.mu.Unlock()
+		return
+	}
+	delete(l.open, path)
+	if lf.elem != nil {
+		l.order.Remove(lf.elem)
+		lf.elem = nil
+	}
+	lf.stale = true
+	if lf.refs <= 0 && lf.f != nil {
+		_ = lf.f.Close()
+		lf.f = nil
+	}
+	l.mu.Unlock()
+}
+
 func (l *Local) Read(key string, offset int64, limit int) ([]byte, bool) {
-	f, err := os.Open(l.path(key))
+	path := l.path(key)
+	f, lf, err := l.acquire(path)
 	if err != nil {
 		return nil, false
 	}
-	defer f.Close()
+	defer l.release(lf)
 	if offset < 0 || limit <= 0 {
 		return []byte{}, true
 	}
@@ -76,17 +193,21 @@ func (l *Local) WriteReader(key string, r io.Reader, size int64) error {
 		_ = os.Remove(name)
 		return err
 	}
-	if err := os.Rename(name, l.path(key)); err != nil {
+	dst := l.path(key)
+	if err := os.Rename(name, dst); err != nil {
 		_ = os.Remove(name)
 		return err
 	}
+	l.drop(dst)
 	return nil
 }
 
 func (l *Local) Delete(key string) error {
-	if err := os.Remove(l.path(key)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	dst := l.path(key)
+	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	l.drop(dst)
 	return nil
 }
 

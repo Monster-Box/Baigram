@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 	"unicode/utf8"
@@ -75,9 +76,35 @@ func registerMessageHandlers(d *Dispatcher) {
 		if utf8.RuneCountInString(req.Message) > maxMessageChars {
 			return nil, authErr(400, "MESSAGE_TOO_LONG")
 		}
-		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
-		if err != nil {
-			return nil, err
+		var peer *database.User
+		var groupID int64
+		var group *database.BasicGroup
+		var groupMembers []database.BasicGroupMember
+		if inputGroup, isGroup := req.Peer.(*tg.InputPeerChat); isGroup {
+			var valid bool
+			groupID, valid = basicGroupLocalID(inputGroup.ChatID)
+			if !valid {
+				return nil, authErr(400, "PEER_ID_INVALID")
+			}
+			group, groupMembers, err = st.GetBasicGroup(ctx, viewerID, groupID)
+			if err != nil {
+				return nil, basicGroupError(err)
+			}
+			if !basicGroupMemberCan(group, groupMembers, viewerID, database.BasicGroupBanViewMessages) {
+				return nil, authErr(400, "CHAT_RESTRICTED")
+			}
+			if !basicGroupMemberCan(group, groupMembers, viewerID, database.BasicGroupBanSendMessages|database.BasicGroupBanSendPlain) {
+				return nil, authErr(403, "CHAT_WRITE_FORBIDDEN")
+			}
+		} else {
+			peer, err = resolvePeerUser(ctx, st, req.Peer, viewerID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		convPeerID := groupID
+		if peer != nil {
+			convPeerID = peer.ID
 		}
 		now := int(time.Now().Unix())
 		entitiesList := req.Entities
@@ -103,10 +130,16 @@ func registerMessageHandlers(d *Dispatcher) {
 		}
 		scheduled := req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow)
 		fingerprint := withMediaFingerprint(sendFingerprint{
-			viewerID: viewerID, convPeerID: peer.ID, reply: req.ReplyTo,
-			peerID: peer.ID, text: req.Message, silent: req.Silent, entities: entities,
+			viewerID: viewerID, convPeerID: convPeerID, reply: req.ReplyTo,
+			peerID: convPeerID, text: req.Message, silent: req.Silent, entities: entities,
 			groupedIDKnown: true,
 		}, nil, false, req.Noforwards)
+		if groupID != 0 && req.ReplyTo != nil {
+			return nil, authErr(400, "PEER_ID_INVALID")
+		}
+		if groupID != 0 && req.ScheduleDate == scheduleUntilOnline {
+			return nil, authErr(400, tg.ErrScheduleDateInvalid)
+		}
 		if req.ScheduleDate != 0 {
 			if upd, replayed, err := d.replayScheduled(ctx, st, viewerID, req.RandomID, req.ScheduleDate, fingerprint); err != nil {
 				return nil, err
@@ -121,12 +154,24 @@ func registerMessageHandlers(d *Dispatcher) {
 				return upd, nil
 			}
 		}
-		reply, err := d.parseReplyTo(ctx, st, viewerID, peer.ID, req.ReplyTo)
+		if group != nil {
+			if scheduled {
+				return d.scheduleOutgoing(ctx, st, viewerID, group.ID, scheduledSend{
+					randomID: req.RandomID, text: req.Message, silent: req.Silent,
+					scheduleDate: req.ScheduleDate, mediaFlags: flags, entities: entities,
+				}, now)
+			}
+			return d.sendBasicGroupMessage(ctx, st, viewerID, group, groupMembers, privateSend{
+				text: req.Message, silent: req.Silent, randomID: req.RandomID, date: now,
+				mediaFlags: flags, entities: entities,
+			})
+		}
+		reply, err := d.parseReplyTo(ctx, st, viewerID, convPeerID, req.ReplyTo)
 		if err != nil {
 			return nil, err
 		}
 		if scheduled {
-			return d.scheduleOutgoing(ctx, st, viewerID, peer, scheduledSend{
+			return d.scheduleOutgoing(ctx, st, viewerID, peer.ID, scheduledSend{
 				randomID: req.RandomID, text: req.Message, silent: req.Silent,
 				reply: reply, scheduleDate: req.ScheduleDate,
 				mediaFlags: flags, entities: entities,
@@ -194,6 +239,20 @@ func registerMessageHandlers(d *Dispatcher) {
 		}
 		var archiveDlg *tg.DialogFolder
 		firstPage := req.OffsetID == 0 && req.OffsetDate == 0
+		authKey := database.MessageAuthKey(ctx)
+		if firstPage {
+			if snap, ok := d.dialogs.getSnapshot(viewerID, folderID, limit, req.ExcludePinned, authKey); ok {
+				if req.Hash != 0 && snap.hash == req.Hash {
+					return &tg.MessagesDialogsNotModified{Count: snap.total}, nil
+				}
+				return &tg.MessagesDialogs{
+					Dialogs:  snap.dialogs,
+					Messages: snap.messages,
+					Chats:    snap.chats,
+					Users:    snap.users,
+				}, nil
+			}
+		}
 		var pinnedIDs []int64
 		if !req.ExcludePinned && firstPage {
 			pinnedIDs, err = st.PinnedDialogIDs(ctx, viewerID, folderID)
@@ -222,21 +281,27 @@ func registerMessageHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if folderID == database.FolderMain {
+			groupCount, err := st.CountVisibleBasicGroupsForUser(ctx, viewerID, database.BasicGroupBanViewMessages)
+			if err != nil {
+				return nil, err
+			}
+			total += groupCount
+		}
 		warmIDs := make([]int64, 0, len(pinnedIDs)+len(tops)+1)
 		warmIDs = append(warmIDs, viewerID)
 		warmIDs = append(warmIDs, pinnedIDs...)
 		for i := range tops {
 			msg := &tops[i]
-			peerID := msg.FromID
-			if viewerID == msg.FromID {
-				peerID = msg.ToID
+			if peerID := dialogTopPeerID(viewerID, msg); peerID > 0 {
+				warmIDs = append(warmIDs, peerID)
 			}
-			warmIDs = append(warmIDs, peerID)
 		}
 		d.privacyWarm(ctx, st, warmIDs...)
 		aliases := d.contactAliasMapFor(ctx, st, viewerID, warmIDs...)
 		dialogs := make([]tg.DialogClass, 0, len(pinnedIDs)+len(tops))
 		messages := make([]tg.MessageClass, 0, len(pinnedIDs)+len(tops))
+		chats := make([]tg.ChatClass, 0)
 		users := make([]tg.UserClass, 0, len(pinnedIDs)+len(tops)+1)
 		seen := make(map[int64]bool, len(pinnedIDs)+len(tops)+1)
 		hashEntries := make([]dialogHashEntry, 0, len(pinnedIDs)+len(tops))
@@ -298,12 +363,7 @@ func registerMessageHandlers(d *Dispatcher) {
 		}
 		pagePeerIDs := make([]int64, 0, len(tops))
 		for i := range tops {
-			msg := &tops[i]
-			peerID := msg.FromID
-			if viewerID == msg.FromID {
-				peerID = msg.ToID
-			}
-			pagePeerIDs = append(pagePeerIDs, peerID)
+			pagePeerIDs = append(pagePeerIDs, dialogTopPeerID(viewerID, &tops[i]))
 		}
 		metas, err := st.DialogMetas(ctx, viewerID, pagePeerIDs)
 		if err != nil {
@@ -325,6 +385,50 @@ func registerMessageHandlers(d *Dispatcher) {
 				return nil, err
 			}
 			meta := metas[peerID]
+			if isBasicGroupPeerID(peerID) {
+				group, err := st.GetBasicGroupViewer(ctx, viewerID, peerID)
+				if err != nil {
+					continue
+				}
+				if !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+					continue
+				}
+				chat := basicGroupChatTL(group, viewerID, group.MemberCount, group.ViewerRole)
+				dlg := &tg.Dialog{
+					Peer:            &tg.PeerChat{ChatID: -peerID},
+					TopMessage:      int(msg.ID),
+					ReadInboxMaxID:  int(inbox),
+					ReadOutboxMaxID: int(outbox),
+					UnreadCount:     unread,
+					NotifySettings:  tg.PeerNotifySettings{},
+				}
+				pinned := meta.Pinned
+				if pinned {
+					dlg.SetPinned(true)
+				}
+				if meta.FolderID != 0 {
+					dlg.SetFolderID(meta.FolderID)
+				}
+				ttl := group.TTLPeriod
+				if ttl > 0 {
+					dlg.SetTTLPeriod(ttl)
+				}
+				dialogs = append(dialogs, dlg)
+				messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
+				chats = append(chats, chat)
+				hashEntries = append(hashEntries, dialogHashEntry{
+					peerID: peerID, topID: msg.ID, unread: unread,
+					readInbox: inbox, readOutbox: outbox, pinned: pinned, folderID: meta.FolderID,
+					ttlPeriod: ttl, chatVersion: group.Version,
+				})
+				if msg.FromID > 0 && !seen[msg.FromID] {
+					seen[msg.FromID] = true
+					if u, err := st.GetUserByID(ctx, msg.FromID); err == nil {
+						users = append(users, d.userTLFor(ctx, st, u, viewerID))
+					}
+				}
+				continue
+			}
 			dlg := &tg.Dialog{
 				Peer:            &tg.PeerUser{UserID: peerID},
 				TopMessage:      int(msg.ID),
@@ -357,17 +461,24 @@ func registerMessageHandlers(d *Dispatcher) {
 				}
 			}
 		}
-		if req.Hash != 0 && dialogHash(hashEntries, archiveDlg) == req.Hash {
+		hash := dialogHash(hashEntries, archiveDlg)
+		if req.Hash != 0 && hash == req.Hash {
 			return &tg.MessagesDialogsNotModified{Count: total}, nil
 		}
 		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(tops)...)
 		users = d.appendForwardUsers(ctx, st, users, viewerID, tops...)
 		users = d.appendContactUsers(ctx, st, users, viewerID, tops...)
+		users = dedupeUsers(users)
+		if firstPage {
+			d.dialogs.putSnapshot(viewerID, folderID, limit, req.ExcludePinned, authKey, dialogSnapshot{
+				dialogs: dialogs, messages: messages, chats: chats, users: users, hash: hash, total: total,
+			})
+		}
 		return &tg.MessagesDialogs{
 			Dialogs:  dialogs,
 			Messages: messages,
-			Chats:    []tg.ChatClass{},
-			Users:    dedupeUsers(users),
+			Chats:    chats,
+			Users:    users,
 		}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getDialogs", "err", err)
@@ -386,11 +497,16 @@ func registerMessageHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if len(req.Peers) > maxPageSize {
+			return nil, authErr(400, "LIMIT_INVALID")
+		}
 		aliases := d.contactAliasMap(ctx, st, viewerID)
 		dialogs := make([]tg.DialogClass, 0, len(req.Peers))
 		messages := make([]tg.MessageClass, 0, len(req.Peers))
+		chats := make([]tg.ChatClass, 0, len(req.Peers))
 		topMessages := make([]database.Message, 0, len(req.Peers))
 		replies := make([]database.ReplyInfo, 0, len(req.Peers))
+		groupUserIDs := make([]int64, 0, len(req.Peers))
 		users := make([]tg.UserClass, 0, len(req.Peers)+1)
 		seen := make(map[int64]bool, len(req.Peers)+1)
 		if me, err := st.GetUserByID(ctx, viewerID); err == nil && me != nil {
@@ -400,6 +516,63 @@ func registerMessageHandlers(d *Dispatcher) {
 		for _, p := range req.Peers {
 			dp, ok := p.(*tg.InputDialogPeer)
 			if !ok {
+				continue
+			}
+			if inputGroup, isGroup := dp.Peer.(*tg.InputPeerChat); isGroup {
+				groupID, valid := basicGroupLocalID(inputGroup.ChatID)
+				if !valid {
+					continue
+				}
+				group, err := st.GetBasicGroupViewer(ctx, viewerID, groupID)
+				if err != nil {
+					continue
+				}
+				if !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+					continue
+				}
+				chat := basicGroupChatTL(group, viewerID, group.MemberCount, group.ViewerRole)
+				last, err := st.LastVisibleBasicGroupMessage(ctx, viewerID, groupID)
+				if err != nil {
+					return nil, err
+				}
+				inbox, outbox, err := st.ReadState(ctx, viewerID, groupID)
+				if err != nil {
+					return nil, err
+				}
+				unread, err := st.UnreadCount(ctx, viewerID, groupID, inbox)
+				if err != nil {
+					return nil, err
+				}
+				meta, err := st.GetDialogMeta(ctx, viewerID, groupID)
+				if err != nil {
+					return nil, err
+				}
+				dlg := &tg.Dialog{
+					Peer:           &tg.PeerChat{ChatID: -groupID},
+					ReadInboxMaxID: int(inbox), ReadOutboxMaxID: int(outbox),
+					UnreadCount:    unread,
+					NotifySettings: tg.PeerNotifySettings{},
+				}
+				if last != nil {
+					dlg.TopMessage = int(last.ID)
+					messages = append(messages, d.messageTL(ctx, st, last, viewerID))
+					topMessages = append(topMessages, *last)
+					groupUserIDs = append(groupUserIDs, last.FromID)
+					if !last.Reply.Empty() {
+						replies = append(replies, last.Reply)
+					}
+				}
+				if meta.Pinned {
+					dlg.SetPinned(true)
+				}
+				if meta.FolderID != 0 {
+					dlg.SetFolderID(meta.FolderID)
+				}
+				if group.TTLPeriod > 0 {
+					dlg.SetTTLPeriod(group.TTLPeriod)
+				}
+				dialogs = append(dialogs, dlg)
+				chats = append(chats, chat)
 				continue
 			}
 			peer, err := resolvePeerUser(ctx, st, dp.Peer, viewerID)
@@ -458,6 +631,7 @@ func registerMessageHandlers(d *Dispatcher) {
 				users = append(users, d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID))
 			}
 		}
+		users = d.appendUserIDs(ctx, st, users, viewerID, groupUserIDs)
 		users = d.appendReplyUsers(ctx, st, users, viewerID, replies...)
 		users = d.appendForwardUsers(ctx, st, users, viewerID, topMessages...)
 		users = d.appendContactUsers(ctx, st, users, viewerID, topMessages...)
@@ -471,7 +645,7 @@ func registerMessageHandlers(d *Dispatcher) {
 		return &tg.MessagesPeerDialogs{
 			Dialogs:  dialogs,
 			Messages: messages,
-			Chats:    []tg.ChatClass{},
+			Chats:    chats,
 			Users:    users,
 			State:    tg.UpdatesState{Pts: pts, Seq: 0, Date: date},
 		}, nil
@@ -491,6 +665,42 @@ func registerMessageHandlers(d *Dispatcher) {
 		st, err := authStore(d)
 		if err != nil {
 			return nil, err
+		}
+		if inputGroup, isGroup := req.Peer.(*tg.InputPeerChat); isGroup {
+			groupID, valid := basicGroupLocalID(inputGroup.ChatID)
+			if !valid {
+				return nil, authErr(400, "PEER_ID_INVALID")
+			}
+			group, err := st.GetBasicGroupViewer(ctx, viewerID, groupID)
+			if err != nil {
+				return nil, basicGroupError(err)
+			}
+			if !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+				return nil, authErr(400, "PEER_ID_INVALID")
+			}
+			limit := req.Limit
+			if limit <= 0 || limit > maxPageSize {
+				limit = defaultPageSize
+			}
+			msgs, count, err := st.BasicGroupHistory(ctx, viewerID, groupID, req.OffsetID, req.OffsetDate, req.MaxID, req.MinID, limit)
+			if err != nil {
+				return nil, err
+			}
+			msgPtrs := make([]*database.Message, len(msgs))
+			for i := range msgs {
+				msgPtrs[i] = &msgs[i]
+			}
+			ids := append([]int64{viewerID}, d.basicGroupMessageUserIDs(ctx, st, viewerID, msgPtrs...)...)
+			users := d.usersTLByIDs(ctx, st, viewerID, ids)
+			users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(msgs)...)
+			users = d.appendForwardUsers(ctx, st, users, viewerID, msgs...)
+			users = d.appendContactUsers(ctx, st, users, viewerID, msgs...)
+			messages := make([]tg.MessageClass, 0, len(msgs))
+			for i := range msgs {
+				messages = append(messages, d.messageTL(ctx, st, &msgs[i], viewerID))
+			}
+			chat := basicGroupChatTL(group, viewerID, group.MemberCount, group.ViewerRole)
+			return &tg.MessagesMessagesSlice{Count: count, Messages: messages, Chats: []tg.ChatClass{chat}, Users: users}, nil
 		}
 		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
 		if err != nil {
@@ -547,12 +757,85 @@ func registerMessageHandlers(d *Dispatcher) {
 	}
 }
 
+type groupCallActionPayload struct {
+	CallID       int64   `json:"call_id"`
+	AccessHash   int64   `json:"access_hash"`
+	Duration     int     `json:"duration"`
+	ScheduleDate int     `json:"schedule_date"`
+	Users        []int64 `json:"users"`
+}
+
 func (d *Dispatcher) serviceActionTL(ctx context.Context, st *database.Store, m *database.Message, viewerID int64) tg.MessageActionClass {
 	switch layerx.Sym(m.ServiceAction) {
-	case layerx.SymMessageActionSuggestProfilePhoto:
+	case layerx.SymMessageActionGroupCall:
+		var p groupCallActionPayload
+		if err := json.Unmarshal([]byte(m.Text), &p); err != nil || p.CallID == 0 {
+			return &tg.MessageActionEmpty{}
+		}
+		action := &tg.MessageActionGroupCall{Call: &tg.InputGroupCall{ID: p.CallID, AccessHash: p.AccessHash}}
+		if p.Duration > 0 {
+			action.SetDuration(p.Duration)
+		}
+		return action
+	case layerx.SymMessageActionGroupCallScheduled:
+		var p groupCallActionPayload
+		if err := json.Unmarshal([]byte(m.Text), &p); err != nil || p.CallID == 0 {
+			return &tg.MessageActionEmpty{}
+		}
+		return &tg.MessageActionGroupCallScheduled{
+			Call:         &tg.InputGroupCall{ID: p.CallID, AccessHash: p.AccessHash},
+			ScheduleDate: p.ScheduleDate,
+		}
+	case layerx.SymMessageActionInviteToGroupCall:
+		var p groupCallActionPayload
+		if err := json.Unmarshal([]byte(m.Text), &p); err != nil || p.CallID == 0 {
+			return &tg.MessageActionEmpty{}
+		}
+		users := p.Users
+		if users == nil {
+			users = []int64{}
+		}
+		return &tg.MessageActionInviteToGroupCall{
+			Call:  &tg.InputGroupCall{ID: p.CallID, AccessHash: p.AccessHash},
+			Users: users,
+		}
+	case layerx.SymMessageActionConferenceCall:
+		var p conferenceCallActionPayload
+		if err := json.Unmarshal([]byte(m.Text), &p); err != nil {
+			return &tg.MessageActionEmpty{}
+		}
+		callID := m.ActionLong
+		if callID == 0 {
+			callID = p.CallID
+		}
+		if callID == 0 {
+			return &tg.MessageActionEmpty{}
+		}
+		action := &tg.MessageActionConferenceCall{
+			Video:  p.Video || m.ActionInt&1 != 0,
+			CallID: callID,
+		}
+		if len(p.OtherParticipants) > 0 {
+			peers := make([]tg.PeerClass, 0, len(p.OtherParticipants))
+			for _, id := range p.OtherParticipants {
+				if id > 0 {
+					peers = append(peers, &tg.PeerUser{UserID: id})
+				}
+			}
+			if len(peers) > 0 {
+				action.SetOtherParticipants(peers)
+			}
+		}
+		return action
+	case layerx.SymMessageActionChatDeletePhoto:
+		return &tg.MessageActionChatDeletePhoto{}
+	case layerx.SymMessageActionSuggestProfilePhoto, layerx.SymMessageActionChatEditPhoto:
 		var photo tg.PhotoClass = &tg.PhotoEmpty{}
 		if p, err := d.photos.get(ctx, st, m.MediaID); err == nil && p != nil {
 			photo = photoTL(p)
+		}
+		if m.ServiceAction == database.ServiceActionChatEditPhoto {
+			return &tg.MessageActionChatEditPhoto{Photo: photo}
 		}
 		return &tg.MessageActionSuggestProfilePhoto{Photo: photo}
 	case layerx.SymMessageActionSuggestBirthday:
@@ -591,6 +874,31 @@ func (d *Dispatcher) serviceActionTL(ctx context.Context, st *database.Store, m 
 			action.SetAutoSettingFrom(m.ActionLong)
 		}
 		return action
+	case layerx.SymMessageActionChatCreate:
+		var payload struct {
+			Title string  `json:"title"`
+			Users []int64 `json:"users"`
+		}
+		if err := json.Unmarshal([]byte(m.Text), &payload); err != nil {
+			return &tg.MessageActionEmpty{}
+		}
+		return &tg.MessageActionChatCreate{Title: payload.Title, Users: payload.Users}
+	case layerx.SymMessageActionChatAddUser:
+		var payload struct {
+			Users []int64 `json:"users"`
+		}
+		if err := json.Unmarshal([]byte(m.Text), &payload); err != nil {
+			return &tg.MessageActionEmpty{}
+		}
+		return &tg.MessageActionChatAddUser{Users: payload.Users}
+	case layerx.SymMessageActionChatJoinedByLink:
+		return &tg.MessageActionChatJoinedByLink{InviterID: m.ActionLong}
+	case layerx.SymMessageActionChatJoinedByRequest:
+		return &tg.MessageActionChatJoinedByRequest{}
+	case layerx.SymMessageActionChatDeleteUser:
+		return &tg.MessageActionChatDeleteUser{UserID: m.ActionLong}
+	case layerx.SymMessageActionChatEditTitle:
+		return &tg.MessageActionChatEditTitle{Title: m.Text}
 	default:
 		return &tg.MessageActionEmpty{}
 	}
@@ -601,10 +909,15 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 	if viewerID == m.FromID {
 		peerID = m.ToID
 	}
+	var peer tg.PeerClass = &tg.PeerUser{UserID: peerID}
+	if m.ToID <= -1000000000 && m.ToID > -1000000000000 {
+		peer = &tg.PeerChat{ChatID: -m.ToID}
+		peerID = m.ToID
+	}
 	if m.ServiceAction != 0 {
 		svc := &tg.MessageService{
 			ID:     int(m.ID),
-			PeerID: &tg.PeerUser{UserID: peerID},
+			PeerID: peer,
 			Date:   m.Date,
 			Action: d.serviceActionTL(ctx, st, m, viewerID),
 		}
@@ -622,12 +935,17 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 	}
 	msg := &tg.Message{
 		ID:      int(m.ID),
-		PeerID:  &tg.PeerUser{UserID: peerID},
+		PeerID:  peer,
 		Date:    m.Date,
 		Message: m.Text,
 	}
 	msg.SetOut(viewerID == m.FromID)
 	msg.SetFromID(&tg.PeerUser{UserID: m.FromID})
+	if m.ToID <= -1000000000 && m.ToID > -1000000000000 && m.FromID != 0 {
+		if rank, err := st.BasicGroupMemberRank(ctx, m.ToID, m.FromID); err == nil && rank != "" {
+			msg.SetFromRank(rank)
+		}
+	}
 	if m.Silent {
 		msg.SetSilent(true)
 	}
@@ -680,10 +998,24 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 	if m.TTLPeriod > 0 {
 		msg.SetTTLPeriod(m.TTLPeriod)
 	}
-	if d.isPinned(ctx, st, viewerID, peerID, m.ID) {
+	pinOwner, pinPeer := viewerID, peerID
+	if isBasicGroupPeerID(peerID) {
+		// Basic group pins are stored once per group, not per member.
+		pinOwner, pinPeer = peerID, peerID
+	}
+	if d.isPinned(ctx, st, pinOwner, pinPeer, m.ID) {
 		msg.SetPinned(true)
 	}
 	return msg
+}
+
+// dialogTopPeerID returns the conversation peer of a top message. Basic group
+// messages are keyed by their negative to_id regardless of the sender.
+func dialogTopPeerID(viewerID int64, msg *database.Message) int64 {
+	if isBasicGroupPeerID(msg.ToID) || viewerID == msg.FromID {
+		return msg.ToID
+	}
+	return msg.FromID
 }
 
 type privateSend struct {
@@ -735,7 +1067,7 @@ func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store,
 	if err != nil {
 		return nil, false, nil, err
 	}
-	aliases := d.contactAliasMap(ctx, st, viewerID)
+	aliases := d.contactAliasMapFor(ctx, st, viewerID, peer.ID, viewerID)
 	pts := senderPts
 	if dup {
 		pts, _, _, _ = st.GetUserState(ctx, viewerID)
@@ -782,17 +1114,109 @@ func (d *Dispatcher) sendPrivateMessage(ctx context.Context, st *database.Store,
 	return msg, dup, upd, nil
 }
 
+func (d *Dispatcher) sendBasicGroupMessage(ctx context.Context, st *database.Store, viewerID int64, group *database.BasicGroup, members []database.BasicGroupMember, p privateSend) (*tg.Updates, error) {
+	groupID := group.ID
+	mediaFlags := p.mediaFlags
+	if group.NoForwards {
+		mediaFlags |= database.MediaFlagNoForwards
+	}
+	sent, err := st.SendMessageExPts(ctx, database.SendMessageRequest{
+		FromID: viewerID, ToID: groupID, Text: p.text, Date: p.date,
+		Silent: p.silent, Reply: p.reply, Forward: p.forward, ForwardSourceID: p.forwardSourceID,
+		ForwardSourcePeerID: p.forwardSourcePeerID, ForwardDropCaptions: p.forwardDropCaptions,
+		ForwardDropAuthor: p.forwardDropAuthor, ForwardSourceGroupID: p.forwardSourceGroupID,
+		RandomID:  p.randomID,
+		MediaKind: p.mediaKind, MediaID: p.mediaID, MediaFlags: mediaFlags,
+		GroupedID: p.groupedID, Entities: p.entities,
+	})
+	if err != nil {
+		if errors.Is(err, database.ErrRandomIDDuplicate) {
+			return nil, authErr(500, "RANDOM_ID_DUPLICATE")
+		}
+		return nil, err
+	}
+	msg := sent.Message
+	d.history.invalidate(viewerID, groupID)
+	d.dialogs.invalidate(viewerID)
+	msgUserIDs := d.basicGroupMessageUserIDs(ctx, st, viewerID, msg)
+	memberIDs := basicGroupMemberIDs(members)
+	rowIDs := make([]int64, 0, len(memberIDs)+len(msgUserIDs)+1)
+	rowIDs = append(rowIDs, viewerID)
+	rowIDs = append(rowIDs, memberIDs...)
+	rowIDs = append(rowIDs, msgUserIDs...)
+	rows := d.userRowsByIDs(ctx, st, rowIDs)
+	chatUsers := d.usersTLForRows(ctx, st, viewerID, rows, append([]int64{viewerID}, msgUserIDs...))
+	pts := sent.SenderPts
+	if sent.Dup {
+		pts, _, _, _ = st.GetUserState(ctx, viewerID)
+	}
+	updates := make([]tg.UpdateClass, 0, 2)
+	if p.randomID != 0 {
+		updates = append(updates, &tg.UpdateMessageID{ID: int(msg.ID), RandomID: p.randomID})
+	}
+	updates = append(updates, &tg.UpdateNewMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: pts, PtsCount: 1})
+	result := &tg.Updates{Updates: updates, Users: chatUsers, Chats: []tg.ChatClass{basicGroupChatTL(group, viewerID, len(members), basicGroupMemberRole(members, viewerID))}, Date: p.date, Seq: 0}
+	if !sent.Dup {
+		recipientIDs := make([]int64, 0, len(members))
+		for _, member := range members {
+			if member.UserID != viewerID {
+				recipientIDs = append(recipientIDs, member.UserID)
+			}
+		}
+		memberPts, err := st.RecordBasicGroupMessageForUsers(ctx, recipientIDs, msg.ID, groupID, p.date)
+		if err != nil {
+			d.log.Warn("rpc: record basic group updates", "chat_id", groupID, "err", err)
+			memberPts = make(map[int64]int, len(recipientIDs))
+			for _, uid := range recipientIDs {
+				if userPts, rerr := st.RecordBasicGroupMessageForUser(ctx, uid, msg.ID, groupID, p.date); rerr == nil {
+					memberPts[uid] = userPts
+				}
+			}
+		}
+		for _, member := range members {
+			if member.UserID == viewerID {
+				continue
+			}
+			memberPtsValue, ok := memberPts[member.UserID]
+			if !ok {
+				continue
+			}
+			d.dialogs.invalidate(member.UserID)
+			if !basicGroupMemberCan(group, members, member.UserID, database.BasicGroupBanViewMessages) {
+				continue
+			}
+			memberID := member.UserID
+			memberRole := member.Role
+			ptsValue := memberPtsValue
+			d.asyncPush(memberID, func() {
+				pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				recipientUsers := d.usersTLForRows(pctx, st, memberID, rows, append([]int64{memberID}, msgUserIDs...))
+				d.pushToUser(memberID, &tg.Updates{
+					Updates: []tg.UpdateClass{&tg.UpdateNewMessage{Message: d.messageTL(pctx, st, msg, memberID), Pts: ptsValue, PtsCount: 1}},
+					Users:   recipientUsers, Chats: []tg.ChatClass{basicGroupChatTL(group, memberID, len(members), memberRole)}, Date: p.date, Seq: 0,
+				})
+			})
+		}
+	}
+	return result, nil
+}
+
 func (d *Dispatcher) pushMessageTo(ctx context.Context, st *database.Store, msg *database.Message, targetID int64, pts int) {
 	d.asyncPush(targetID, func() {
-		d.pushMessageNow(ctx, st, msg, targetID, pts)
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		d.pushMessageNow(pctx, st, msg, targetID, pts)
 	})
 }
 
-//which gets updates via the rpc response
+// which gets updates via the rpc response
 func (d *Dispatcher) pushMessageToExceptCurrent(ctx context.Context, st *database.Store, msg *database.Message, targetID int64, pts int) {
 	if meta, ok := presenceMetaFromContext(ctx); ok && meta.authKeyHex != "" && meta.sessionID != 0 && d.sessionPushExcept != nil {
 		d.asyncPush(targetID, func() {
-			upd, ok := d.messagePushUpdates(ctx, st, msg, targetID, pts)
+			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			upd, ok := d.messagePushUpdates(pctx, st, msg, targetID, pts)
 			if !ok {
 				return
 			}

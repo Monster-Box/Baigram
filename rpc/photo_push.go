@@ -10,8 +10,8 @@ import (
 	"github.com/Monster-Box/Baigram/database"
 )
 
-
 const defaultSelfPhotoEchoPushDelay = 500 * time.Millisecond
+
 func (d *Dispatcher) pushSelfPhotoUpdate(ctx context.Context, st *database.Store, userID int64) {
 	if d == nil || st == nil || userID == 0 {
 		return

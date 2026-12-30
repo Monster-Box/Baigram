@@ -30,7 +30,18 @@ func (d *Dispatcher) canViewDocument(ctx context.Context, st *database.Store, ca
 	return false, nil
 }
 
+func (d *Dispatcher) canViewBasicGroupPhotoOrInvite(ctx context.Context, st *database.Store, caller, photoID int64) (bool, error) {
+	visible, err := st.CanViewBasicGroupPhoto(ctx, caller, photoID)
+	if err != nil || visible {
+		return visible, err
+	}
+	return st.CanViewBasicGroupInvitePhoto(ctx, caller, photoID)
+}
+
 func (d *Dispatcher) canViewPhoto(ctx context.Context, st *database.Store, caller int64, p *database.Photo) (bool, error) {
+	if p.OwnerID < 0 {
+		return d.canViewBasicGroupPhotoOrInvite(ctx, st, caller, p.ID)
+	}
 	if isPreview, err := st.IsWebPreviewPhoto(ctx, p.ID); err != nil {
 		return false, err
 	} else if isPreview {
@@ -51,7 +62,7 @@ func (d *Dispatcher) canViewPhoto(ctx context.Context, st *database.Store, calle
 	// message reference above. Any live profile photo in the owner's history is viewable,
 	// not only the current one.
 	if p.FileID == 0 {
-		return false, nil
+		return d.canViewBasicGroupPhotoOrInvite(ctx, st, caller, p.ID)
 	}
 	owner, err := st.GetUserByID(ctx, p.OwnerID)
 	if err != nil {
@@ -71,6 +82,9 @@ func (d *Dispatcher) canReuseDocument(ctx context.Context, st *database.Store, c
 }
 
 func (d *Dispatcher) canReusePhoto(ctx context.Context, st *database.Store, caller int64, p *database.Photo) (bool, error) {
+	if p.OwnerID < 0 {
+		return false, nil
+	}
 	if p.OwnerID == caller {
 		return true, nil
 	}

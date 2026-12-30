@@ -924,9 +924,11 @@ func registerWallPaperUserHandlers(d *Dispatcher) {
 			}
 			updates = append(updates, senderUpdate)
 			d.asyncPush(viewerID, func() {
+				pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
 				d.pushToUser(viewerID, &tg.Updates{
 					Updates: []tg.UpdateClass{senderUpdate},
-					Users:   d.dialogUsers(ctx, st, viewerID, peer.ID),
+					Users:   d.dialogUsers(pctx, st, viewerID, peer.ID),
 					Chats:   []tg.ChatClass{},
 					Date:    now,
 					Seq:     0,
@@ -938,9 +940,11 @@ func registerWallPaperUserHandlers(d *Dispatcher) {
 			peerUpdate.SetWallpaper(peerWP)
 			peerUpdate.SetWallpaperOverridden(true)
 			d.asyncPush(peer.ID, func() {
+				pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
 				d.pushToUser(peer.ID, &tg.Updates{
 					Updates: []tg.UpdateClass{peerUpdate},
-					Users:   d.dialogUsers(ctx, st, peer.ID, viewerID),
+					Users:   d.dialogUsers(pctx, st, peer.ID, viewerID),
 					Chats:   []tg.ChatClass{},
 					Date:    now,
 					Seq:     0,

@@ -132,6 +132,9 @@ func (s *Store) SendMessageExPts(ctx context.Context, req SendMessageRequest) (*
 }
 
 func (s *Store) sendMessageExPtsOnce(ctx context.Context, req SendMessageRequest) (*SendMessageResult, error) {
+	if s.sendCh != nil {
+		return s.sendMessageExPtsBatched(ctx, req)
+	}
 	if req.RandomID != 0 {
 		existing, ok, err := s.messageByRandomID(ctx, req.FromID, req.RandomID)
 		if err != nil {
@@ -150,9 +153,41 @@ func (s *Store) sendMessageExPtsOnce(ctx context.Context, req SendMessageRequest
 	}
 	defer tx.Rollback()
 
+	resolved, err := s.sendMessageExPtsTx(ctx, tx, req)
+	if err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1062 && req.RandomID != 0 {
+			existing, ok, qerr := s.messageByRandomID(ctx, req.FromID, req.RandomID)
+			if qerr != nil {
+				return nil, qerr
+			}
+			if ok {
+				if !sameSendRequest(existing, req) {
+					return nil, ErrRandomIDDuplicate
+				}
+				return &SendMessageResult{Message: existing, Dup: true}, nil
+			}
+		}
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
+
+// sendMessageExPtsTx performs one send inside an existing transaction. It does
+// not commit; callers either commit alone or group-commit several sends.
+func (s *Store) sendMessageExPtsTx(ctx context.Context, tx *sql.Tx, req SendMessageRequest) (*SendMessageResult, error) {
 	resolved := &SendMessageResult{}
 	ttlPeriod := req.TTLPeriod
-	if ttlPeriod <= 0 {
+	if isBasicGroupPeerID(req.ToID) {
+		if ttlPeriod <= 0 {
+			if err := tx.QueryRowContext(ctx, `SELECT ttl_period FROM basic_groups WHERE id=?`, req.ToID).Scan(&ttlPeriod); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+		}
+	} else if ttlPeriod <= 0 {
 		period, found, err := chatHistoryTTLTx(ctx, tx, req.FromID, req.ToID)
 		if err != nil {
 			return nil, err
@@ -247,20 +282,6 @@ func (s *Store) sendMessageExPtsOnce(ctx context.Context, req SendMessageRequest
 		req.Forward.SavedFromUserID, req.Forward.SavedFromUserName, req.Forward.SavedDate,
 		req.ForwardSourcePeerID, req.ForwardDropCaptions, req.ForwardDropAuthor, req.ForwardSourceGroupID, ttlPeriod, expiresAt)
 	if err != nil {
-		_ = tx.Rollback()
-		var me *mysql.MySQLError
-		if errors.As(err, &me) && me.Number == 1062 && req.RandomID != 0 {
-			existing, ok, qerr := s.messageByRandomID(ctx, req.FromID, req.RandomID)
-			if qerr != nil {
-				return nil, qerr
-			}
-			if ok {
-				if !sameSendRequest(existing, req) {
-					return nil, ErrRandomIDDuplicate
-				}
-				return &SendMessageResult{Message: existing, Dup: true}, nil
-			}
-		}
 		return nil, err
 	}
 	id, err := res.LastInsertId()
@@ -277,34 +298,8 @@ func (s *Store) sendMessageExPtsOnce(ctx context.Context, req SendMessageRequest
 			return nil, err
 		}
 	}
-	firstID, secondID := req.FromID, req.ToID
-	if secondID != firstID && secondID < firstID {
-		firstID, secondID = secondID, firstID
-	}
-	firstPts, err := nextPtsTx(ctx, tx, firstID, req.Date)
+	senderPts, peerPts, err := allocateMessagePtsTx(ctx, tx, req.FromID, req.ToID, id, req.Date)
 	if err != nil {
-		return nil, err
-	}
-	secondPts := 0
-	if secondID != firstID {
-		secondPts, err = nextPtsTx(ctx, tx, secondID, req.Date)
-		if err != nil {
-			return nil, err
-		}
-	}
-	senderPts, peerPts := firstPts, secondPts
-	if req.FromID != firstID {
-		senderPts, peerPts = secondPts, firstPts
-	}
-	if err := appendUpdateTx(ctx, tx, req.FromID, senderPts, req.Date, UpdateKindNewMessage, id, req.ToID); err != nil {
-		return nil, err
-	}
-	if req.ToID != req.FromID {
-		if err := appendUpdateTx(ctx, tx, req.ToID, peerPts, req.Date, UpdateKindNewMessage, id, req.FromID); err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	resolved.Message = &Message{
@@ -321,6 +316,58 @@ func (s *Store) sendMessageExPtsOnce(ctx context.Context, req SendMessageRequest
 	resolved.SenderPts = senderPts
 	resolved.PeerPts = peerPts
 	return resolved, nil
+}
+
+// allocateMessagePtsTx allocates pts and appends the NewMessage update for the
+// sender and the peer. A basic group peer is a chat, not a user: its members
+// receive their own pts rows separately, so no row is written for the negative
+// chat id. It returns the sender pts and the peer pts (0 for group peers).
+func allocateMessagePtsTx(ctx context.Context, tx *sql.Tx, fromID, toID, messageID int64, date int) (int, int, error) {
+	groupPeer := isBasicGroupPeerID(toID)
+	firstID, secondID := fromID, toID
+	if groupPeer {
+		secondID = 0
+	}
+	if secondID != 0 && secondID != firstID && secondID < firstID {
+		firstID, secondID = secondID, firstID
+	}
+	firstPts, err := nextPtsTx(ctx, tx, firstID, date)
+	if err != nil {
+		return 0, 0, err
+	}
+	secondPts := 0
+	if secondID != 0 && secondID != firstID {
+		secondPts, err = nextPtsTx(ctx, tx, secondID, date)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	senderPts, peerPts := firstPts, secondPts
+	if fromID != firstID {
+		senderPts, peerPts = secondPts, firstPts
+	}
+	if err := appendUpdateTx(ctx, tx, fromID, senderPts, date, UpdateKindNewMessage, messageID, toID); err != nil {
+		return 0, 0, err
+	}
+	if toID != fromID && !groupPeer {
+		if err := appendUpdateTx(ctx, tx, toID, peerPts, date, UpdateKindNewMessage, messageID, fromID); err != nil {
+			return 0, 0, err
+		}
+	}
+	return senderPts, peerPts, nil
+}
+
+func messageByRandomIDTx(ctx context.Context, tx *sql.Tx, fromID, randomID int64) (*Message, bool, error) {
+	row := tx.QueryRowContext(ctx,
+		`SELECT `+messageCols+` FROM messages WHERE from_id=? AND random_id=? LIMIT 1`, fromID, randomID)
+	m, err := scanMessage(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return m, true, nil
 }
 
 func sameSendRequest(m *Message, req SendMessageRequest) bool {
@@ -579,6 +626,7 @@ type ServiceMessageRequest struct {
 	MediaKind  string
 	MediaID    int64
 	ReplyTo    int64
+	RandomID   int64
 	Date       int
 	// NoTTL keeps the service message outside the conversation's auto-delete
 	// timer (used by the messageActionSetMessagesTTL announcements).
@@ -629,10 +677,14 @@ func addServiceMessageTx(ctx context.Context, tx *sql.Tx, req ServiceMessageRequ
 		expiresAt = req.Date + ttlPeriod
 	}
 
+	var randomArg any
+	if req.RandomID != 0 {
+		randomArg = req.RandomID
+	}
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO messages (from_id, to_id, text, date, service_action, action_int, action_long, media_kind, media_id, reply_to_id, ttl_period, expires_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		req.FromID, req.ToID, req.Text, req.Date, req.Action, req.ActionInt, req.ActionLong, req.MediaKind, req.MediaID, req.ReplyTo, ttlPeriod, expiresAt)
+		`INSERT INTO messages (from_id, to_id, text, date, service_action, action_int, action_long, media_kind, media_id, reply_to_id, ttl_period, expires_at, random_id)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		req.FromID, req.ToID, req.Text, req.Date, req.Action, req.ActionInt, req.ActionLong, req.MediaKind, req.MediaID, req.ReplyTo, ttlPeriod, expiresAt, randomArg)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -650,42 +702,124 @@ func addServiceMessageTx(ctx context.Context, tx *sql.Tx, req ServiceMessageRequ
 			return nil, 0, 0, err
 		}
 	}
-	firstID, secondID := req.FromID, req.ToID
-	if secondID != firstID && secondID < firstID {
-		firstID, secondID = secondID, firstID
-	}
-	firstPts, err := nextPtsTx(ctx, tx, firstID, req.Date)
+	fromPts, toPts, err := allocateMessagePtsTx(ctx, tx, req.FromID, req.ToID, id, req.Date)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	secondPts := 0
-	if secondID != firstID {
-		secondPts, err = nextPtsTx(ctx, tx, secondID, req.Date)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-	}
-	fromPts, toPts := firstPts, secondPts
-	if req.FromID != firstID {
-		fromPts, toPts = secondPts, firstPts
-	}
-	if err := appendUpdateTx(ctx, tx, req.FromID, fromPts, req.Date, UpdateKindNewMessage, id, req.ToID); err != nil {
-		return nil, 0, 0, err
-	}
-	if req.ToID != req.FromID {
-		if err := appendUpdateTx(ctx, tx, req.ToID, toPts, req.Date, UpdateKindNewMessage, id, req.FromID); err != nil {
-			return nil, 0, 0, err
-		}
-	}
 	return &Message{
 		ID: id, FromID: req.FromID, ToID: req.ToID, Text: req.Text, Date: req.Date,
+		RandomID:      req.RandomID,
 		ServiceAction: req.Action, ActionInt: req.ActionInt, ActionLong: req.ActionLong,
 		MediaKind: req.MediaKind, MediaID: req.MediaID, Reply: ReplyInfo{MsgID: req.ReplyTo},
 		TTLPeriod: ttlPeriod,
 	}, fromPts, toPts, nil
 }
 
+// ServiceMessageResult is the outcome of AddServiceMessageRandom. Dup reports
+// that an identical service message with the same random_id already existed;
+// SenderPts/PeerPts then carry the original update pts for replay responses.
+type ServiceMessageResult struct {
+	Message   *Message
+	Dup       bool
+	SenderPts int
+	PeerPts   int
+}
+
+func sameServiceMessageRequest(m *Message, req ServiceMessageRequest) bool {
+	return m.ToID == req.ToID && m.Text == req.Text &&
+		m.ServiceAction == req.Action && m.ActionInt == req.ActionInt && m.ActionLong == req.ActionLong &&
+		m.MediaKind == req.MediaKind && m.MediaID == req.MediaID
+}
+
+func (s *Store) messageUpdatePts(ctx context.Context, userID, msgID int64) (int, error) {
+	var pts int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT pts FROM user_updates WHERE user_id=? AND kind=? AND message_id=? ORDER BY pts LIMIT 1`,
+		userID, UpdateKindNewMessage, msgID).Scan(&pts)
+	if errors.Is(err, sql.ErrNoRows) {
+		cur, _, _, uerr := s.GetUserState(ctx, userID)
+		if uerr != nil {
+			return 0, uerr
+		}
+		return cur, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return pts, nil
+}
+
+// AddServiceMessageRandom inserts a private service message with optional
+// random_id idempotency. An exact replay returns the original message and pts
+// without creating another message or update event.
+func (s *Store) AddServiceMessageRandom(ctx context.Context, req ServiceMessageRequest) (*ServiceMessageResult, error) {
+	if req.RandomID != 0 {
+		existing, ok, err := s.messageByRandomID(ctx, req.FromID, req.RandomID)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			if !sameServiceMessageRequest(existing, req) {
+				return nil, ErrRandomIDDuplicate
+			}
+			senderPts, err := s.messageUpdatePts(ctx, req.FromID, existing.ID)
+			if err != nil {
+				return nil, err
+			}
+			peerPts, err := s.messageUpdatePts(ctx, req.ToID, existing.ID)
+			if err != nil {
+				return nil, err
+			}
+			return &ServiceMessageResult{Message: existing, Dup: true, SenderPts: senderPts, PeerPts: peerPts}, nil
+		}
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	msg, fromPts, toPts, err := addServiceMessageTx(ctx, tx, req)
+	if err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1062 && req.RandomID != 0 {
+			existing, ok, qerr := s.messageByRandomID(ctx, req.FromID, req.RandomID)
+			if qerr != nil {
+				return nil, qerr
+			}
+			if ok {
+				if !sameServiceMessageRequest(existing, req) {
+					return nil, ErrRandomIDDuplicate
+				}
+				senderPts, perr := s.messageUpdatePts(ctx, req.FromID, existing.ID)
+				if perr != nil {
+					return nil, perr
+				}
+				peerPts, perr := s.messageUpdatePts(ctx, req.ToID, existing.ID)
+				if perr != nil {
+					return nil, perr
+				}
+				return &ServiceMessageResult{Message: existing, Dup: true, SenderPts: senderPts, PeerPts: peerPts}, nil
+			}
+		}
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &ServiceMessageResult{Message: msg, SenderPts: fromPts, PeerPts: toPts}, nil
+}
+
 func (s *Store) GetMessageInConv(ctx context.Context, userID, peerID, msgID int64) (*Message, error) {
+	if peerID <= BasicGroupIDStart && peerID > -1000000000000 {
+		msg, err := s.GetVisibleMessage(ctx, userID, msgID)
+		if err != nil {
+			return nil, err
+		}
+		if msg.ToID != peerID {
+			return nil, sql.ErrNoRows
+		}
+		return msg, nil
+	}
 	af, afArgs := messageAuthKeyFilter(ctx, "m")
 	args := []any{msgID, userID, peerID, peerID, userID, userID}
 	args = append(args, afArgs...)
@@ -706,11 +840,11 @@ func (s *Store) GetMessagesInConv(ctx context.Context, userID int64, ids []int64
 		ph[i] = "?"
 		args = append(args, id)
 	}
-	args = append(args, userID, userID, userID)
+	args = append(args, userID, userID, userID, userID)
 	af, afArgs := messageAuthKeyFilter(ctx, "m")
 	args = append(args, afArgs...)
 	q := `SELECT ` + messageCols + ` FROM messages m
-		WHERE m.id IN (` + strings.Join(ph, ",") + `) AND (m.from_id=? OR m.to_id=?)` + hiddenFilter + af + ` ORDER BY m.id`
+		WHERE m.id IN (` + strings.Join(ph, ",") + `) AND (` + privateMessageBranch + ` OR (` + basicGroupVisibleFilter("m") + `))` + hiddenFilter + af + ` ORDER BY m.id`
 	rows, err := s.DB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

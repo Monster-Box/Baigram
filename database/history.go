@@ -91,9 +91,11 @@ func (s *Store) MaxVisibleMessageIDAt(ctx context.Context, userID, peerID, maxID
 func (s *Store) MaxVisibleMessageIDForKey(ctx context.Context, userID, peerID, maxID int64, key string) (int64, error) {
 	var id int64
 	af, afArgs := messageAuthKeyFilterForKey(key, "m")
-	args := []any{userID, peerID, peerID, userID, userID}
+	args := []any{userID, peerID, peerID, userID, peerID, userID, userID}
 	q := `SELECT COALESCE(MAX(m.id),0) FROM messages m
-		 WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))` + hiddenFilter
+		 WHERE (((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))
+		   AND m.to_id>-1000000000
+		   OR (m.to_id=? AND ` + basicGroupVisibleFilter("m") + `))` + hiddenFilter
 	if maxID > 0 {
 		q += ` AND m.id <= ?`
 		args = append(args, maxID)
@@ -136,6 +138,9 @@ func (s *Store) ReadState(ctx context.Context, ownerID, peerID int64) (inbox, ou
 }
 
 func (s *Store) UnreadCountForKey(ctx context.Context, viewerID, peerID, readInboxMaxID int64, key string) (int, error) {
+	if isBasicGroupPeerID(peerID) {
+		return s.basicGroupUnreadCount(ctx, viewerID, peerID, readInboxMaxID, key, false)
+	}
 	var n int
 	af, afArgs := messageAuthKeyFilterForKey(key, "m")
 	args := []any{viewerID, peerID, peerID, viewerID, readInboxMaxID, viewerID, viewerID}
@@ -150,6 +155,9 @@ func (s *Store) UnreadCountForKey(ctx context.Context, viewerID, peerID, readInb
 }
 
 func (s *Store) UnreadCountForAnyAuthorization(ctx context.Context, viewerID, peerID, readInboxMaxID int64) (int, error) {
+	if isBasicGroupPeerID(peerID) {
+		return s.basicGroupUnreadCount(ctx, viewerID, peerID, readInboxMaxID, "", true)
+	}
 	var n int
 	err := s.DB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM messages m
@@ -157,6 +165,29 @@ func (s *Store) UnreadCountForAnyAuthorization(ctx context.Context, viewerID, pe
 		   AND m.id > ?
 		   AND m.from_id <> ?`+hiddenFilter+` AND `+visibleForAnyAuthorizationCond("m"),
 		viewerID, peerID, peerID, viewerID, readInboxMaxID, viewerID, viewerID, viewerID).Scan(&n)
+	return n, err
+}
+
+// basicGroupUnreadCount counts unread messages in a basic group for a viewer,
+// honoring group visibility, the per-member history boundary and message
+// visibility for the session auth key (or any of the viewer's auth keys).
+func (s *Store) basicGroupUnreadCount(ctx context.Context, viewerID, groupID, readInboxMaxID int64, key string, anyAuth bool) (int, error) {
+	var n int
+	var af string
+	var afArgs []any
+	if anyAuth {
+		af = " AND " + visibleForAnyAuthorizationCond("m")
+		afArgs = []any{viewerID}
+	} else {
+		af, afArgs = messageAuthKeyFilterForKey(key, "m")
+	}
+	args := []any{groupID, readInboxMaxID, viewerID, viewerID, viewerID}
+	args = append(args, afArgs...)
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM messages m
+		 WHERE m.to_id=? AND m.id > ? AND m.from_id <> ?
+		   AND `+basicGroupVisibleFilter("m")+hiddenFilter+af,
+		args...).Scan(&n)
 	return n, err
 }
 
@@ -288,11 +319,11 @@ func (s *Store) GetDialogsPage(ctx context.Context, userID, offsetID, offsetDate
 
 func (s *Store) GetVisibleMessage(ctx context.Context, userID, id int64) (*Message, error) {
 	af, afArgs := messageAuthKeyFilter(ctx, "m")
-	args := []any{id, userID, userID, userID}
+	args := []any{id, userID, userID, userID, userID}
 	args = append(args, afArgs...)
 	row := s.DB.QueryRowContext(ctx,
 		`SELECT `+messageCols+` FROM messages m
-		 WHERE m.id=? AND (m.from_id=? OR m.to_id=?)`+hiddenFilter+af,
+		 WHERE m.id=? AND (`+privateMessageBranch+` OR (`+basicGroupVisibleFilter("m")+`))`+hiddenFilter+af,
 		args...)
 	return scanMessage(row)
 }

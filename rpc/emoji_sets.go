@@ -14,7 +14,6 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-
 type emojiJSONBytes struct {
 	Base64 string `json:"__bytes__"`
 }
@@ -143,8 +142,8 @@ func (e *emojiDoc) toTL() *tg.Document {
 		Date:          e.date,
 		MimeType:      e.mimeType,
 		Size:          e.size,
-		DCID:       serverDC,//follow server dc(单node)
-		Attributes: attrs,
+		DCID:          serverDC, //follow server dc(单node)
+		Attributes:    attrs,
 	}
 }
 

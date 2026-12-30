@@ -41,7 +41,7 @@ func (s *Session) BeginRPC(sessionID, msgID int64) (cached []byte, inflight bool
 	return nil, false, true
 }
 
-//完成rpc
+// 完成rpc
 func (s *Session) FinishRPC(sessionID, msgID int64, result []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -51,6 +51,13 @@ func (s *Session) FinishRPC(sessionID, msgID int64, result []byte) {
 	if len(result) > 0 {
 		s.storeRPCResultLocked(key, result)
 	}
+}
+
+// FinishRPCNoCache clears the inflight marker without retaining the result.
+func (s *Session) FinishRPCNoCache(sessionID, msgID int64) {
+	s.mu.Lock()
+	delete(s.rpcInflight, rpcResultKey{SessionID: sessionID, MsgID: msgID})
+	s.mu.Unlock()
 }
 
 func (s *Session) AbortRPC(sessionID, msgID int64) {

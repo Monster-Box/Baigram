@@ -195,12 +195,18 @@ func (d *Dispatcher) appendUserIDs(ctx context.Context, st *database.Store, user
 		return users
 	}
 	aliases := d.contactAliasMapFor(ctx, st, viewerID, pending...)
+	rows, err := st.GetUsersByIDs(ctx, pending)
+	if err != nil {
+		return users
+	}
+	byID := make(map[int64]*database.User, len(rows))
+	for i := range rows {
+		byID[rows[i].ID] = &rows[i]
+	}
 	for _, id := range pending {
-		u, err := st.GetUserByID(ctx, id)
-		if err != nil || u == nil {
-			continue
+		if u := byID[id]; u != nil {
+			users = append(users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
 		}
-		users = append(users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
 	}
 	return users
 }

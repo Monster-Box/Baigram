@@ -106,7 +106,7 @@ func SetMapboxTokens(tokens map[string]string) {
 	}
 }
 
-//back map token
+// back map token
 func SetMapboxToken(token string) {
 	appConfigMu.Lock()
 	defer appConfigMu.Unlock()

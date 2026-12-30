@@ -157,10 +157,17 @@ func (d *Dispatcher) viewerContactsFor(ctx context.Context, st *database.Store, 
 }
 
 func (d *Dispatcher) invalidateContacts(ids ...int64) {
-	if d.contacts == nil || len(ids) == 0 {
+	if len(ids) == 0 {
 		return
 	}
-	d.contacts.invalidate(ids...)
+	if d.contacts != nil {
+		d.contacts.invalidate(ids...)
+	}
+	if d.dialogs != nil {
+		for _, id := range ids {
+			d.dialogs.invalidate(id)
+		}
+	}
 }
 
 type savedPhoneContactVector []tg.SavedPhoneContact

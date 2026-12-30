@@ -13,6 +13,7 @@ import (
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 
 	"github.com/Monster-Box/Baigram/database"
 )
@@ -45,10 +46,11 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if req.ScheduleRepeatPeriod != 0 {
 			return nil, authErr(400, "SCHEDULE_DATE_INVALID")
 		}
-		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		target, err := d.resolveSendTarget(ctx, st, viewerID, req.Peer, database.BasicGroupBanSendMedia)
 		if err != nil {
 			return nil, err
 		}
+		peerID := target.id()
 		now := int(time.Now().Unix())
 		entitiesList := req.Entities
 		if len(entitiesList) == 0 {
@@ -66,9 +68,12 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			flags |= database.MediaFlagInvert
 		}
 		scheduled := req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow)
+		if target.group != nil && req.ScheduleDate == scheduleUntilOnline {
+			return nil, authErr(400, tg.ErrScheduleDateInvalid)
+		}
 		fingerprint := withMediaFingerprint(sendFingerprint{
-			viewerID: viewerID, convPeerID: peer.ID, reply: req.ReplyTo,
-			peerID: peer.ID, text: req.Message, silent: req.Silent, entities: entities,
+			viewerID: viewerID, convPeerID: peerID, reply: req.ReplyTo,
+			peerID: peerID, text: req.Message, silent: req.Silent, entities: entities,
 			groupedIDKnown: true,
 		}, req.Media, req.InvertMedia, req.Noforwards)
 		if req.ScheduleDate != 0 {
@@ -85,7 +90,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 				return upd, nil
 			}
 		}
-		reply, err := d.parseReplyTo(ctx, st, viewerID, peer.ID, req.ReplyTo)
+		reply, err := d.parseReplyTo(ctx, st, viewerID, peerID, req.ReplyTo)
 		if err != nil {
 			return nil, err
 		}
@@ -101,8 +106,10 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			if req.InvertMedia {
 				media.flags |= database.MediaFlagInvert
 			}
-			if err := d.checkVoicePrivacy(ctx, st, viewerID, peer.ID, media.flags); err != nil {
-				return nil, err
+			if target.group == nil {
+				if err := d.checkVoicePrivacy(ctx, st, viewerID, peerID, media.flags); err != nil {
+					return nil, err
+				}
 			}
 		}
 		if scheduled {
@@ -114,7 +121,10 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			if media != nil {
 				p.mediaKind, p.mediaID, p.mediaFlags = media.kind, media.mediaID(), media.flags
 			}
-			return d.scheduleOutgoing(ctx, st, viewerID, peer, p, now)
+			if target.group != nil && target.group.NoForwards {
+				p.mediaFlags |= database.MediaFlagNoForwards
+			}
+			return d.scheduleOutgoing(ctx, st, viewerID, peerID, p, now)
 		}
 		p := privateSend{
 			text: req.Message, silent: req.Silent, reply: reply,
@@ -125,11 +135,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		} else {
 			p.mediaFlags = flags
 		}
-		_, _, upd, err := d.sendPrivateMessage(ctx, st, viewerID, peer, p)
-		if err != nil {
-			return nil, err
-		}
-		return upd, nil
+		return d.sendToTarget(ctx, st, viewerID, target, p)
 	}); err != nil {
 		d.log.Warn("rpc: register sendMedia", "err", err)
 	}
@@ -157,10 +163,11 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if err := d.checkGeoWriteRate(ctx, st, viewerID, albumMedias...); err != nil {
 			return nil, err
 		}
-		peer, err := resolvePeerUser(ctx, st, req.Peer, viewerID)
+		target, err := d.resolveSendTarget(ctx, st, viewerID, req.Peer, database.BasicGroupBanSendMedia)
 		if err != nil {
 			return nil, err
 		}
+		peerID := target.id()
 		now := int(time.Now().Unix())
 		seen := make(map[int64]struct{}, len(req.MultiMedia))
 		randomIDs := make([]int64, len(req.MultiMedia))
@@ -187,11 +194,14 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			randomIDs[i] = item.RandomID
 			entities[i] = encoded
 			items[i] = withMediaFingerprint(sendFingerprint{
-				viewerID: viewerID, convPeerID: peer.ID, reply: req.ReplyTo,
-				peerID: peer.ID, text: item.Message, silent: req.Silent, entities: encoded,
+				viewerID: viewerID, convPeerID: peerID, reply: req.ReplyTo,
+				peerID: peerID, text: item.Message, silent: req.Silent, entities: encoded,
 			}, item.Media, req.InvertMedia, req.Noforwards)
 		}
 		scheduled := req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow)
+		if target.group != nil && req.ScheduleDate == scheduleUntilOnline {
+			return nil, authErr(400, tg.ErrScheduleDateInvalid)
+		}
 		if req.ScheduleDate != 0 {
 			if upd, replayed, err := d.replayAlbumScheduled(ctx, st, viewerID, randomIDs, items, req.ScheduleDate, now); err != nil {
 				return nil, err
@@ -206,7 +216,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 				return upd, nil
 			}
 		}
-		reply, err := d.parseReplyTo(ctx, st, viewerID, peer.ID, req.ReplyTo)
+		reply, err := d.parseReplyTo(ctx, st, viewerID, peerID, req.ReplyTo)
 		if err != nil {
 			return nil, err
 		}
@@ -227,7 +237,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 				RandomID: item.RandomID, IntentHash: albumItemIntentHash(item),
 			})
 		}
-		groupedID, err := st.ReserveAlbumGroup(ctx, viewerID, peer.ID, reservationItems, randomGroupedID())
+		groupedID, err := st.ReserveAlbumGroup(ctx, viewerID, peerID, reservationItems, randomGroupedID())
 		if err != nil {
 			if errors.Is(err, database.ErrAlbumIntentConflict) {
 				return nil, authErr(500, "RANDOM_ID_DUPLICATE")
@@ -251,14 +261,20 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			if req.InvertMedia {
 				media.flags |= database.MediaFlagInvert
 			}
-			if err := d.checkVoicePrivacy(ctx, st, viewerID, peer.ID, media.flags); err != nil {
-				return nil, err
+			if target.group == nil {
+				if err := d.checkVoicePrivacy(ctx, st, viewerID, peerID, media.flags); err != nil {
+					return nil, err
+				}
 			}
 			if scheduled {
-				upd, err := d.scheduleOutgoing(ctx, st, viewerID, peer, scheduledSend{
+				mediaFlags := media.flags
+				if target.group != nil && target.group.NoForwards {
+					mediaFlags |= database.MediaFlagNoForwards
+				}
+				upd, err := d.scheduleOutgoing(ctx, st, viewerID, peerID, scheduledSend{
 					randomID: item.RandomID, text: item.Message, silent: req.Silent,
 					reply: reply, scheduleDate: req.ScheduleDate, groupedID: groupedID,
-					mediaKind: media.kind, mediaID: media.mediaID(), mediaFlags: media.flags,
+					mediaKind: media.kind, mediaID: media.mediaID(), mediaFlags: mediaFlags,
 					entities: itemEntities,
 				}, now)
 				if err != nil {
@@ -269,7 +285,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 				combined.Chats = mergeChats(combined.Chats, upd.Chats)
 				continue
 			}
-			_, _, upd, err := d.sendPrivateMessage(ctx, st, viewerID, peer, privateSend{
+			upd, err := d.sendToTarget(ctx, st, viewerID, target, privateSend{
 				text: item.Message, silent: req.Silent, reply: reply,
 				randomID: item.RandomID, date: now, groupedID: groupedID,
 				mediaKind: media.kind, mediaID: media.mediaID(), mediaFlags: media.flags,
@@ -305,8 +321,14 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		if _, empty := req.Peer.(*tg.InputPeerEmpty); !empty {
-			if _, err := resolvePeerUser(ctx, st, req.Peer, viewerID); err != nil {
+			if _, err := resolveBasicGroupViewer(ctx, st, viewerID, req.Peer); err != nil {
 				return nil, err
+			}
+			if _, err := resolvePeerUser(ctx, st, req.Peer, viewerID); err != nil {
+				var rpcErr *tgerr.Error
+				if !errors.As(err, &rpcErr) || rpcErr.Message != "PEER_ID_INVALID" {
+					return nil, err
+				}
 			}
 		}
 		media, err := d.resolveInputMedia(ctx, st, viewerID, req.Media)

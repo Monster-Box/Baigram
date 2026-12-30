@@ -155,6 +155,8 @@ func registerUploadHandlers(d *Dispatcher) {
 		var photo *database.Photo
 		var sizeType string
 		switch loc := req.Location.(type) {
+		case *tg.InputGroupCallStream:
+			return d.onUploadGetGroupCallStream(ctx, loc, req.Offset, int64(limit))
 		case *tg.InputDocumentFileLocation:
 			return d.serveDocumentFile(ctx, st, caller, loc, req.Offset, limit)
 		case *tg.InputPhotoFileLocation:
@@ -185,6 +187,20 @@ func registerUploadHandlers(d *Dispatcher) {
 				return nil, authErr(400, "FILE_ID_INVALID")
 			}
 		case *tg.InputPeerPhotoFileLocation:
+			if chatID, ok := basicGroupPeerID(loc.Peer); ok {
+				p, err := st.CurrentBasicGroupPhoto(ctx, caller, chatID, loc.PhotoID)
+				if errors.Is(err, sql.ErrNoRows) {
+					p, err = st.CurrentBasicGroupPhotoForInvite(ctx, caller, chatID, loc.PhotoID)
+				}
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil, authErr(400, "FILE_ID_INVALID")
+				}
+				if err != nil {
+					return nil, err
+				}
+				photo, sizeType = p, groupAvatarSize(p, loc.Big).Type
+				break
+			}
 			peer, err := resolvePeerUser(ctx, st, loc.Peer, caller)
 			if err != nil {
 				return nil, err

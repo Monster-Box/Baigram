@@ -21,6 +21,7 @@ import (
 	"github.com/Monster-Box/Baigram/media"
 	"github.com/Monster-Box/Baigram/mtp"
 	"github.com/Monster-Box/Baigram/phone"
+	"github.com/Monster-Box/Baigram/sfu"
 )
 
 // default layer when client did not declare one
@@ -48,6 +49,8 @@ type Dispatcher struct {
 	store          *database.Store
 	photos         *photoCache
 	userPhotos     *userPhotoCache
+	documents      *documentCache
+	blobs          *blobCache
 	webPreviews    *webPreviewResolver
 	webPreviewRate webPreviewRateLimiter
 	geoRate        geoRateLimiter
@@ -77,6 +80,8 @@ type Dispatcher struct {
 	selfPhotoEchoPushDelay time.Duration
 	userBinder             func(userID int64, authKeyIDHex string, sessionID int64) int
 	pushLanes              []chan func()
+	pushAsync              atomic.Bool
+	pushLaneOnce           sync.Once
 	liveConn               func(userID int64) bool
 	onlineUsers            func(candidateIDs []int64, limit int) []int64
 	presence               *presenceTracker
@@ -125,6 +130,13 @@ type Dispatcher struct {
 	callRateLastSweep     time.Time
 	callRequestLimit      int
 	callRequestWindow     time.Duration
+
+	sfu                      sfu.Service
+	liveStreams              liveStreamsService
+	groupCallMaxParticipants int
+	rtmpIngestAddr           string
+	groupCallStreamDCID      int
+	groupCallNow             func() time.Time
 }
 
 // afterFunc 受 Dispatcher 生命周期约束的延时任务
@@ -190,6 +202,8 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		rpcSlots:               make(chan struct{}, maxConcurrentRPCs),
 		photos:                 newPhotoCache(),
 		userPhotos:             newUserPhotoCache(),
+		documents:              newDocumentCache(),
+		blobs:                  newBlobCache(),
 		webPreviews:            newWebPreviewResolver(false),
 		history:                newHistoryCache(),
 		dialogs:                newDialogsCache(),
@@ -214,6 +228,8 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 		callRequestLimit:       defaultCallRequestLimit,
 		callRequestWindow:      defaultCallRequestWindow,
 		selfPhotoEchoPushDelay: defaultSelfPhotoEchoPushDelay,
+		sfu:                    sfu.Disabled(),
+		groupCallStreamDCID:    serverDC,
 	}
 	d.timerCtx, d.timerCancel = context.WithCancel(context.Background())
 	registerAuthHandlers(d)
@@ -228,6 +244,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerContactsHandlers(d)
 	registerContactSuggestHandlers(d)
 	registerMessageHandlers(d)
+	registerBasicGroupHandlers(d)
 	registerForwardHandler(d)
 	registerReadDateHandlers(d)
 	registerSendMediaHandlers(d)
@@ -255,6 +272,8 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerPeerColorsHandlers(d) //help.getPeerColors/getPeerProfileColors
 	registerTranslateHandler(d)
 	registerPhoneHandlers(d)
+	registerPhoneCallHistoryHandlers(d)
+	registerGroupCallHandlers(d)
 	d.initPushLanes()
 	return d
 }
@@ -314,8 +333,14 @@ func (d *Dispatcher) SetCallSignalingMaxBytes(n int) {
 }
 
 func (d *Dispatcher) pushToUser(userID int64, obj bin.Object) int {
-	if d.push == nil {
+	if d.push == nil || obj == nil {
 		return 0
+	}
+	if d.asyncPushEnabled() {
+		// All pushes share the per-user lane so seq_no ordering per session is
+		// preserved and encryption/fanout stays off the RPC handler goroutine.
+		d.asyncPush(userID, func() { d.push(userID, obj) })
+		return 1
 	}
 	return d.push(userID, obj)
 }

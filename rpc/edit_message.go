@@ -11,7 +11,6 @@ import (
 	"github.com/Monster-Box/Baigram/database"
 )
 
-
 func webPageEditFlags(req *tg.MessagesEditMessageRequest, setText bool) database.MessageEditFlags {
 	var flags database.MessageEditFlags
 	wp, webPageMedia := req.Media.(*tg.InputMediaWebPage)
@@ -33,6 +32,41 @@ func webPageEditFlags(req *tg.MessagesEditMessageRequest, setText bool) database
 	return flags
 }
 
+func (d *Dispatcher) editMediaFlags(ctx context.Context, st *database.Store, viewerID int64, req *tg.MessagesEditMessageRequest, setText, noForwards bool, existingFlags int) (database.MessageEditFlags, error) {
+	flags := webPageEditFlags(req, setText)
+	switch req.Media.(type) {
+	case nil, *tg.InputMediaWebPage:
+		return flags, nil
+	case *tg.InputMediaEmpty:
+		flags.SetMedia = true
+		// Removing media must not strip noforwards from a protected message.
+		if existingFlags&database.MediaFlagNoForwards != 0 {
+			flags.MediaFlags |= database.MediaFlagNoForwards
+		}
+		return flags, nil
+	case *tg.InputMediaUploadedPhoto, *tg.InputMediaUploadedDocument, *tg.InputMediaPhoto, *tg.InputMediaDocument:
+		media, err := d.resolveInputMedia(ctx, st, viewerID, req.Media)
+		if err != nil {
+			return flags, err
+		}
+		if media == nil || (media.kind != database.MediaKindPhoto && media.kind != database.MediaKindDocument) {
+			return flags, authErr(400, "MEDIA_INVALID")
+		}
+		flags.SetMedia = true
+		flags.MediaKind = media.kind
+		flags.MediaID = media.mediaID()
+		flags.MediaFlags = (media.flags &^ flags.Clear) | flags.Set
+		// Editing media must not strip noforwards from a message that was
+		// already protected (sender set it, or the chat forbids forwards).
+		if noForwards || existingFlags&database.MediaFlagNoForwards != 0 {
+			flags.MediaFlags |= database.MediaFlagNoForwards
+		}
+		return flags, nil
+	default:
+		return flags, authErr(400, "MEDIA_INVALID")
+	}
+}
+
 func (d *Dispatcher) editRegularMessage(ctx context.Context, st *database.Store, viewerID int64, peer *database.User, req *tg.MessagesEditMessageRequest, text string, setText bool, now int) (layerx.Out, error) {
 	existing, err := st.GetMessageInConv(ctx, viewerID, peer.ID, int64(req.ID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -51,7 +85,10 @@ func (d *Dispatcher) editRegularMessage(ctx context.Context, st *database.Store,
 	if err != nil {
 		return nil, authErr(400, "BAD_REQUEST")
 	}
-	flags := webPageEditFlags(req, setText)
+	flags, err := d.editMediaFlags(ctx, st, viewerID, req, setText, false, existing.MediaFlags)
+	if err != nil {
+		return nil, err
+	}
 	msg, editorPts, peerPts, err := st.EditMessage(ctx, int64(req.ID), viewerID, text, setText, entities, now, flags)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, authErr(400, "MESSAGE_ID_INVALID")

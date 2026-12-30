@@ -44,7 +44,7 @@ func registerBirthdayHandler(d *Dispatcher) {
 			return nil, err
 		}
 		if u, err := st.GetUserByID(ctx, userID); err == nil && u != nil {
-			d.pushToUser(userID, &tg.Updates{
+			d.pushToUserAsync(userID, &tg.Updates{
 				Updates: []tg.UpdateClass{&tg.UpdateUser{UserID: userID}},
 				Users:   []tg.UserClass{d.userTLFor(ctx, st, u, userID)},
 				Chats:   []tg.ChatClass{},

@@ -89,6 +89,19 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 		date = int(time.Now().Unix())
 	}
 	if reqPts >= pts {
+		pendingUpdates, pendingChats, pendingUsers, perr := d.buildPendingJoinRequestsDiff(ctx, st, viewerID)
+		if perr != nil {
+			return nil, perr
+		}
+		if len(pendingUpdates) > 0 {
+			return &tg.UpdatesDifference{
+				NewMessages:  []tg.MessageClass{},
+				OtherUpdates: pendingUpdates,
+				Chats:        pendingChats,
+				Users:        pendingUsers,
+				State:        tg.UpdatesState{Pts: pts, Seq: 0, Date: date},
+			}, nil
+		}
 		return &tg.UpdatesDifferenceEmpty{Date: date, Seq: 0}, nil
 	}
 	if int64(pts)-int64(reqPts) > 10000 {
@@ -100,6 +113,7 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 	}
 	newMessages := make([]tg.MessageClass, 0, len(rows))
 	otherUpdates := make([]tg.UpdateClass, 0, len(rows))
+	groupIDs := make(map[int64]struct{})
 	seen := map[int64]bool{viewerID: true}
 	lastPts := pts
 	for i := range rows {
@@ -128,9 +142,19 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 				otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
 				continue
 			}
+			if msg.ToID <= -1000000000 && msg.ToID > -1000000000000 {
+				group, groupErr := st.GetBasicGroupViewer(ctx, viewerID, msg.ToID)
+				if groupErr != nil || !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+					continue
+				}
+			}
 			newMessages = append(newMessages, d.messageTL(ctx, st, msg, viewerID))
 			seen[msg.FromID] = true
-			seen[msg.ToID] = true
+			if msg.ToID <= -1000000000 && msg.ToID > -1000000000000 {
+				groupIDs[msg.ToID] = struct{}{}
+			} else {
+				seen[msg.ToID] = true
+			}
 			for _, id := range replyUserIDs(msg.Reply) {
 				seen[id] = true
 			}
@@ -149,10 +173,22 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 			if hidden {
 				continue
 			}
+			if r.PeerID <= -1000000000 && r.PeerID > -1000000000000 {
+				group, groupErr := st.GetBasicGroupViewer(ctx, viewerID, r.PeerID)
+				if groupErr != nil || !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+					continue
+				}
+			}
 			msg, gerr := st.GetVisibleMessage(ctx, viewerID, r.MessageID)
 			if gerr != nil {
 				otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
 				continue
+			}
+			if msg.ToID <= -1000000000 && msg.ToID > -1000000000000 {
+				group, groupErr := st.GetBasicGroupViewer(ctx, viewerID, msg.ToID)
+				if groupErr != nil || !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+					continue
+				}
 			}
 			otherUpdates = append(otherUpdates, &tg.UpdateEditMessage{Message: d.messageTL(ctx, st, msg, viewerID), Pts: int(r.Pts), PtsCount: 1})
 			seen[msg.FromID] = true
@@ -176,6 +212,33 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 			}
 			seen[r.PeerID] = true
 			otherUpdates = append(otherUpdates, &tg.UpdateDeleteMessages{Messages: []int{int(r.MessageID)}, Pts: int(r.Pts), PtsCount: 1})
+		case database.UpdateKindPinnedMessages:
+			if !isBasicGroupPeerID(r.PeerID) {
+				continue
+			}
+			hidden, herr := st.MessageHiddenForAuthKey(ctx, r.MessageID)
+			if herr != nil {
+				return nil, herr
+			}
+			if hidden {
+				continue
+			}
+			group, gerr := st.GetBasicGroupViewer(ctx, viewerID, r.PeerID)
+			if gerr != nil || !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+				continue
+			}
+			if r.MessageID < group.ViewerAvailableMinID {
+				continue
+			}
+			groupIDs[r.PeerID] = struct{}{}
+			pinUpd := &tg.UpdatePinnedMessages{
+				Peer:     &tg.PeerChat{ChatID: -r.PeerID},
+				Messages: []int{int(r.MessageID)},
+				Pts:      int(r.Pts),
+				PtsCount: 1,
+			}
+			pinUpd.SetPinned(len(r.Payload) > 0 && r.Payload[0] == 1)
+			otherUpdates = append(otherUpdates, pinUpd)
 		case database.UpdateKindReadInbox:
 			// Read state is shared per user; clamp the boundary to what this
 			// device can actually see so hidden ids never appear in MaxID.
@@ -206,7 +269,7 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 			} else if n, uerr := st.UnreadCount(ctx, viewerID, r.PeerID, maxID); uerr == nil {
 				stillUnread = n
 			}
-			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(maxID), StillUnreadCount: stillUnread, Pts: int(r.Pts), PtsCount: 1})
+			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryInbox{Peer: readPeerTL(r.PeerID), MaxID: int(maxID), StillUnreadCount: stillUnread, Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindReadOutbox:
 			// Like ReadInbox, the outbox boundary is shared per user; clamp it
 			// to the largest message visible to this key at or below the
@@ -227,7 +290,7 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 				maxID = visibleMax
 			}
 			seen[r.PeerID] = true
-			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: &tg.PeerUser{UserID: r.PeerID}, MaxID: int(maxID), Pts: int(r.Pts), PtsCount: 1})
+			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: readPeerTL(r.PeerID), MaxID: int(maxID), Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindDialogPin:
 			folderID := int(r.MessageID >> 1)
 			pinUpd := &tg.UpdateDialogPinned{Peer: &tg.DialogPeer{Peer: &tg.PeerUser{UserID: r.PeerID}}}
@@ -306,23 +369,82 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 	}
 	seenIDs := make([]int64, 0, len(seen))
 	for id := range seen {
-		seenIDs = append(seenIDs, id)
+		if id > 0 {
+			seenIDs = append(seenIDs, id)
+		}
 	}
 	d.privacyWarm(ctx, st, seenIDs...)
 	users := make([]tg.UserClass, 0, len(seenIDs))
 	aliases := d.contactAliasMapFor(ctx, st, viewerID, seenIDs...)
+	userRows, err := st.GetUsersByIDs(ctx, seenIDs)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int64]*database.User, len(userRows))
+	for i := range userRows {
+		byID[userRows[i].ID] = &userRows[i]
+	}
 	for _, id := range seenIDs {
-		if u, err := st.GetUserByID(ctx, id); err == nil {
+		if u := byID[id]; u != nil {
 			users = append(users, d.userTLFor(ctx, st, contactDisplay(u, aliases), viewerID))
 		}
 	}
+	chats := make([]tg.ChatClass, 0, len(groupIDs))
+	for groupID := range groupIDs {
+		group, err := st.GetBasicGroupViewer(ctx, viewerID, groupID)
+		if err != nil {
+			continue
+		}
+		if !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+			continue
+		}
+		chats = append(chats, basicGroupChatTL(group, viewerID, group.MemberCount, group.ViewerRole))
+	}
+	pendingUpdates, pendingChats, pendingUsers, err := d.buildPendingJoinRequestsDiff(ctx, st, viewerID)
+	if err != nil {
+		return nil, err
+	}
 	return &tg.UpdatesDifference{
 		NewMessages:  newMessages,
-		OtherUpdates: otherUpdates,
-		Chats:        []tg.ChatClass{},
-		Users:        users,
+		OtherUpdates: append(otherUpdates, pendingUpdates...),
+		Chats:        append(chats, pendingChats...),
+		Users:        append(users, pendingUsers...),
 		State:        tg.UpdatesState{Pts: lastPts, Seq: 0, Date: date},
 	}, nil
+}
+
+func (d *Dispatcher) buildPendingJoinRequestsDiff(ctx context.Context, st *database.Store, viewerID int64) ([]tg.UpdateClass, []tg.ChatClass, []tg.UserClass, error) {
+	groups, err := st.BasicGroupsWithPendingJoinRequests(ctx, viewerID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	updates := make([]tg.UpdateClass, 0, len(groups))
+	chats := make([]tg.ChatClass, 0, len(groups))
+	users := make([]tg.UserClass, 0)
+	seen := make(map[int64]bool)
+	for _, groupID := range groups {
+		count, recent, err := st.PendingBasicGroupJoinRequests(ctx, groupID)
+		if err != nil || count == 0 {
+			continue
+		}
+		updates = append(updates, &tg.UpdatePendingJoinRequests{
+			Peer: &tg.PeerChat{ChatID: -groupID}, RequestsPending: count, RecentRequesters: recent,
+		})
+		group, err := st.GetBasicGroupViewer(ctx, viewerID, groupID)
+		if err == nil {
+			chats = append(chats, basicGroupChatTL(group, viewerID, group.MemberCount, group.ViewerRole))
+		}
+		requesters := make([]int64, 0, len(recent))
+		for _, id := range recent {
+			if seen[id] || id <= 0 {
+				continue
+			}
+			seen[id] = true
+			requesters = append(requesters, id)
+		}
+		users = d.appendUserIDs(ctx, st, users, viewerID, requesters)
+	}
+	return updates, chats, users, nil
 }
 
 func registerStartupStubs(d *Dispatcher) {
@@ -371,4 +493,11 @@ func registerStartupStubs(d *Dispatcher) {
 			d.log.Warn("rpc: register startup stub", "sym", layerx.SymName(s.sym), "err", err)
 		}
 	}
+}
+
+func readPeerTL(peerID int64) tg.PeerClass {
+	if _, ok := basicGroupLocalID(-peerID); ok && peerID < 0 {
+		return &tg.PeerChat{ChatID: -peerID}
+	}
+	return &tg.PeerUser{UserID: peerID}
 }

@@ -207,7 +207,7 @@ func (d *Dispatcher) sendOfficialMessage(ctx context.Context, st *database.Store
 		}
 		return msg, res.PeerPts, nil
 	}
-	d.pushToUser(toID, upd)
+	d.pushToUserAsync(toID, upd)
 	return msg, res.PeerPts, nil
 }
 

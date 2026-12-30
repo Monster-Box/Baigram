@@ -8,7 +8,7 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-//inline q har
+// inline q har
 func registerInlineVenueHandlers(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymMessagesGetInlineBotResults, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.MessagesGetInlineBotResultsRequest)

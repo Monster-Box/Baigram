@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -30,6 +31,11 @@ type Config struct {
 	SendCodeCooldown  time.Duration
 	MaxSendCodePerIP  int
 	MaxSendCodeGlobal int
+
+	// MaxOpenConns / MaxIdleConns size the MySQL pool (defaults 50/16,
+	// matching the reference pool ceiling). MinConns are prewarmed at Open.
+	MaxOpenConns int
+	MaxIdleConns int
 }
 
 // store
@@ -40,6 +46,10 @@ type Store struct {
 	sendCodeCooldown  time.Duration
 	maxSendCodePerIP  int
 	maxSendCodeGlobal int
+
+	sendCh        chan *sendBatchTask
+	sendDone      chan struct{}
+	closeSendOnce sync.Once
 }
 
 // open connects
@@ -50,9 +60,19 @@ func Open(cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open mysql: %w", err)
 	}
-	//以下按照实际需求修改
-	db.SetMaxOpenConns(32) //32可能更符合生产
-	db.SetMaxIdleConns(12) //给12条，符合并发需求
+	maxOpen := cfg.MaxOpenConns
+	if maxOpen <= 0 {
+		maxOpen = 50
+	}
+	maxIdle := cfg.MaxIdleConns
+	if maxIdle <= 0 {
+		maxIdle = 16
+	}
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(30 * time.Minute)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -60,6 +80,28 @@ func Open(cfg Config) (*Store, error) {
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping mysql: %w", err)
+	}
+	// Prewarm idle connections so a startup storm does not pay cold-connect
+	// tail latency on every first query (reference prewarms MinConns).
+	prewarm := 16
+	if maxOpen < prewarm {
+		prewarm = maxOpen
+	}
+	if maxIdle < prewarm {
+		prewarm = maxIdle
+	}
+	if prewarm > 0 {
+		warm := make([]*sql.Conn, 0, prewarm)
+		for i := 0; i < prewarm; i++ {
+			c, err := db.Conn(ctx)
+			if err != nil {
+				break
+			}
+			warm = append(warm, c)
+		}
+		for _, c := range warm {
+			_ = c.Close()
+		}
 	}
 
 	rdb := redis.NewClient(&redis.Options{
@@ -91,11 +133,13 @@ func Open(cfg Config) (*Store, error) {
 		_ = rdb.Close()
 		return nil, fmt.Errorf("schema: %w", err)
 	}
+	s.startSendBatcher()
 	return s, nil
 }
 
 // close pool
 func (s *Store) Close() error {
+	s.stopSendBatcher()
 	if s.Redis != nil {
 		_ = s.Redis.Close()
 	}
@@ -129,6 +173,69 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			last_seen_at BIGINT NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS basic_groups (
+			id BIGINT PRIMARY KEY,
+			title VARCHAR(128) NOT NULL,
+			about VARCHAR(255) NOT NULL DEFAULT '',
+			photo_id BIGINT NOT NULL DEFAULT 0,
+			default_banned_rights BIGINT UNSIGNED NOT NULL DEFAULT 0,
+			default_rights_until INT NOT NULL DEFAULT 0,
+			creator_id BIGINT NOT NULL,
+			version INT NOT NULL DEFAULT 1,
+			created_at INT NOT NULL,
+			no_forwards TINYINT NOT NULL DEFAULT 0,
+			ttl_period INT NOT NULL DEFAULT 0,
+			pre_history_hidden TINYINT NOT NULL DEFAULT 1,
+			active_call_id BIGINT NOT NULL DEFAULT 0,
+			active_call_access_hash BIGINT NOT NULL DEFAULT 0,
+			call_not_empty TINYINT NOT NULL DEFAULT 0,
+			KEY idx_creator (creator_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS basic_group_members (
+			chat_id BIGINT NOT NULL,
+			user_id BIGINT NOT NULL,
+			inviter_id BIGINT NOT NULL,
+			role VARCHAR(16) NOT NULL DEFAULT 'member',
+			joined_at INT NOT NULL,
+			available_min_id BIGINT NOT NULL DEFAULT 0,
+			invite_key VARCHAR(96) NOT NULL DEFAULT '',
+			rank_title VARCHAR(64) NOT NULL DEFAULT '',
+			PRIMARY KEY (chat_id, user_id),
+			KEY idx_user (user_id, chat_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS basic_group_id_sequence (
+			id TINYINT PRIMARY KEY,
+			next_id BIGINT NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS basic_group_invites (
+			invite_key VARCHAR(96) PRIMARY KEY,
+			chat_id BIGINT NOT NULL,
+			creator_id BIGINT NOT NULL,
+			created_at INT NOT NULL,
+			expire_date INT NOT NULL DEFAULT 0,
+			usage_limit INT NOT NULL DEFAULT 0,
+			usage_count INT NOT NULL DEFAULT 0,
+			title VARCHAR(128) NOT NULL DEFAULT '',
+			request_needed TINYINT NOT NULL DEFAULT 0,
+			revoked TINYINT NOT NULL DEFAULT 0,
+			KEY idx_chat_created (chat_id, created_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS basic_group_join_requests (
+			chat_id BIGINT NOT NULL,
+			user_id BIGINT NOT NULL,
+			invite_key VARCHAR(96) NOT NULL,
+			date INT NOT NULL,
+			about VARCHAR(140) NOT NULL DEFAULT '',
+			PRIMARY KEY (chat_id, user_id),
+			KEY idx_invite (chat_id, invite_key)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS basic_group_photo_previews (
+			user_id BIGINT NOT NULL,
+			chat_id BIGINT NOT NULL,
+			photo_id BIGINT NOT NULL,
+			granted_at INT NOT NULL,
+			PRIMARY KEY (user_id, chat_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS auth_keys (
 			auth_key_id VARCHAR(32) PRIMARY KEY,
@@ -330,6 +437,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, err := s.DB.ExecContext(ctx, `INSERT IGNORE INTO basic_group_id_sequence (id, next_id) VALUES (1, -1000000000)`); err != nil {
+		return fmt.Errorf("initialize basic group id sequence: %w", err)
+	}
 	columns := []string{
 		`ALTER TABLE auth_keys ADD COLUMN expires_at BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN last_seen_at BIGINT NOT NULL DEFAULT 0`,
@@ -340,6 +450,21 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE users ADD COLUMN profile_photo_id BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN profile_photo_dc INT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN premium TINYINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_groups ADD COLUMN about VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE basic_groups ADD COLUMN photo_id BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_groups ADD KEY idx_photo (photo_id)`,
+		`ALTER TABLE basic_groups ADD COLUMN default_banned_rights BIGINT UNSIGNED NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_groups ADD COLUMN default_rights_until INT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_groups ADD COLUMN no_forwards TINYINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_groups ADD COLUMN pre_history_hidden TINYINT NOT NULL DEFAULT 1`,
+		`ALTER TABLE basic_groups ADD COLUMN active_call_id BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_groups ADD COLUMN active_call_access_hash BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_groups ADD COLUMN call_not_empty TINYINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_group_members ADD COLUMN available_min_id BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_group_members ADD COLUMN invite_key VARCHAR(96) NOT NULL DEFAULT ''`,
+		`ALTER TABLE basic_group_members ADD KEY idx_invite_key (chat_id, invite_key, joined_at)`,
+		`ALTER TABLE basic_group_members ADD COLUMN rank_title VARCHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE basic_group_invites ADD COLUMN request_needed TINYINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE photos ADD COLUMN sizes JSON DEFAULT NULL`,
 		`ALTER TABLE photos ADD COLUMN thumb MEDIUMBLOB DEFAULT NULL`,
 		`ALTER TABLE photos ADD KEY idx_owner_date (owner_id, deleted_at, date, id)`,
@@ -409,6 +534,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	if err := s.ensureCallsSchema(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureGroupCallsSchema(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureAuthDeliveryReportsSchema(ctx); err != nil {
 		return err
 	}
@@ -420,6 +548,12 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	}
 	if err := s.SeedDeveloperApps(ctx); err != nil {
 		return err
+	}
+	if err := s.BackfillEmptyBasicGroupMessages(ctx); err != nil {
+		return fmt.Errorf("backfill basic group create messages: %w", err)
+	}
+	if err := s.BackfillBasicGroupInvites(ctx); err != nil {
+		return fmt.Errorf("backfill basic group invite links: %w", err)
 	}
 	return nil
 }

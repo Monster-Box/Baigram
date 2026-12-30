@@ -22,6 +22,7 @@ const (
 // kind 10 message_id filter payload filter bytes
 // kind 11 payload json filter order
 // kind 12 folder list reload
+// kind 13 message_id msg id, peer_id group id, payload pinned byte
 const (
 	UpdateKindDialogPin           = 6
 	UpdateKindFolderPeer          = 7
@@ -30,6 +31,7 @@ const (
 	UpdateKindDialogFilter        = 10
 	UpdateKindDialogFilterOrder   = 11
 	UpdateKindDialogFiltersReload = 12
+	UpdateKindPinnedMessages      = 13
 )
 
 // no dialog with peer
@@ -446,16 +448,22 @@ type DialogListFilter struct {
 // dialog tops in folder newest first
 func (s *Store) GetDialogsPageFiltered(ctx context.Context, userID int64, f DialogListFilter) ([]Message, error) {
 	af, afArgs := messageAuthKeyFilter(ctx, "m2")
+	groupCond := basicGroupPeerCond("m2")
 	q := `SELECT ` + messageCols + ` FROM messages m
 		JOIN (
-			SELECT CASE WHEN m2.from_id=? THEN m2.to_id ELSE m2.from_id END AS peer, MAX(m2.id) AS mid
+			SELECT CASE WHEN ` + groupCond + ` THEN m2.to_id WHEN m2.from_id=? THEN m2.to_id ELSE m2.from_id END AS peer, MAX(m2.id) AS mid
 			FROM messages m2
-			WHERE (m2.from_id=? OR m2.to_id=?)` + hiddenFilterM2 + af + `
+			WHERE (
+				((m2.from_id=? OR m2.to_id=?) AND NOT (` + groupCond + `))
+				OR (` + groupCond + ` AND EXISTS (
+					SELECT 1 FROM basic_group_members bgm JOIN basic_groups bg ON bg.id=bgm.chat_id
+					WHERE bgm.chat_id=m2.to_id AND bgm.user_id=? AND m2.id>=bgm.available_min_id AND ` + basicGroupViewAllowed + `))
+			)` + hiddenFilterM2 + af + `
 			GROUP BY peer
 		) t ON m.id=t.mid
 		LEFT JOIN dialog_meta dm ON dm.owner_id=? AND dm.peer_id=t.peer
 		WHERE 1=1`
-	args := []any{userID, userID, userID, userID}
+	args := []any{userID, userID, userID, userID, userID}
 	args = append(args, afArgs...)
 	args = append(args, userID)
 	if f.FolderID == FolderMain {
@@ -493,6 +501,7 @@ func (s *Store) CountDialogsFiltered(ctx context.Context, userID int64, folderID
 			FROM messages m
 			LEFT JOIN dialog_meta dm ON dm.owner_id=? AND dm.peer_id=(CASE WHEN m.from_id=? THEN m.to_id ELSE m.from_id END)
 			WHERE (m.from_id=? OR m.to_id=?)` + hiddenFilter + af + `
+			AND NOT (m.to_id <= -1000000000 AND m.to_id > -1000000000000)
 			AND ` + folderCondition(folderID) + (func() string {
 		if excludePinned {
 			return ` AND (dm.pinned IS NULL OR dm.pinned=0)`

@@ -1,6 +1,7 @@
 package mtp
 
 import (
+	"bufio"
 	"container/list"
 	"crypto/rand"
 	"encoding/binary"
@@ -11,10 +12,10 @@ import (
 	"time"
 )
 
-//salt 不匹配 客户端要收到 bad_server_salt
+// salt 不匹配 客户端要收到 bad_server_salt
 var ErrBadServerSalt = errors.New("mtp: bad server salt")
 
-//带上期望值.上层直接 BadSalt(env.MsgID, env.SeqNo, 48, e.Want)
+// 带上期望值.上层直接 BadSalt(env.MsgID, env.SeqNo, 48, e.Want)
 type BadSaltError struct {
 	Got  int64
 	Want int64
@@ -89,10 +90,10 @@ type Session struct {
 	userID int64
 
 	//initConnection上报的客户端信息
-	deviceModel   string
-	systemVersion string
-	appVersion    string
-	apiID         int32
+	deviceModel    string
+	systemVersion  string
+	appVersion     string
+	apiID          int32
 	systemLangCode string
 
 	//授权行所属的 perm auth_key hex，temp session 指向绑定的 perm key
@@ -107,6 +108,11 @@ type Session struct {
 	rpcInflight map[rpcResultKey]struct{}
 
 	httpSessionCreated atomic.Bool
+
+	// randMu guards randReader, a buffered CSPRNG used to fill MTProto
+	// padding: one getrandom syscall per ~1KiB instead of one per frame.
+	randMu     sync.Mutex
+	randReader *bufio.Reader
 }
 
 // 新建 session 随机 id 和 salt
@@ -140,28 +146,28 @@ func (s *Session) AuthKeyIDBytes() []byte { return s.AuthKey.AuthKeyIDBytes() }
 // auth_key_id
 func (s *Session) AuthKeyID() int64 { return s.AuthKey.AuthKeyID }
 
-//SetLastIP remembers where the latest encrypted frame came from.
+// SetLastIP remembers where the latest encrypted frame came from.
 func (s *Session) SetLastIP(ip string) {
 	s.mu.Lock()
 	s.lastIP = ip
 	s.mu.Unlock()
 }
 
-//LastIP returns the client ip of the latest encrypted frame.
+// LastIP returns the client ip of the latest encrypted frame.
 func (s *Session) LastIP() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastIP
 }
 
-//SetUserID binds a logged-in user to this session.
+// SetUserID binds a logged-in user to this session.
 func (s *Session) SetUserID(id int64) {
 	s.mu.Lock()
 	s.userID = id
 	s.mu.Unlock()
 }
 
-//UserID returns the logged-in user id, zero when anonymous.
+// UserID returns the logged-in user id, zero when anonymous.
 func (s *Session) UserID() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -342,26 +348,34 @@ func (s *Session) DecryptIncoming(encryptedData []byte) (*Envelope, error) {
 	return env, err
 }
 
-//同 DecryptIncoming 多返回解密后的完整明文 padded
+// 同 DecryptIncoming 多返回解密后的完整明文 padded
 // quick ack 用 QuickAckToken(authKey, padded)
 func (s *Session) DecryptIncomingFrame(encryptedData []byte) (*Envelope, []byte, error) {
+	env, padded, _, err := s.DecryptIncomingFrameInto(encryptedData, nil)
+	return env, padded, err
+}
+
+// DecryptIncomingFrameInto decrypts into scratch, reusing its capacity across
+// frames on one connection. The returned plaintext is only valid until the
+// next call on the same scratch; callers that queue a body must copy it.
+func (s *Session) DecryptIncomingFrameInto(encryptedData, scratch []byte) (*Envelope, []byte, []byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.LastUsed = time.Now()
 
-	padded, err := DecryptData(s.AuthKey.AuthKey, encryptedData, SideClient)
+	padded, err := decryptDataInto(s.AuthKey.AuthKey, encryptedData, SideClient, scratch)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, scratch, err
 	}
 	env, err := ReadEnvelope(padded)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, padded, err
 	}
 
 	//salt must match hd server salt
 	//caller answers BadSalt
 	if env.Salt != s.serverSalt {
-		return env, padded, &BadSaltError{Got: env.Salt, Want: s.serverSalt}
+		return env, padded, padded, &BadSaltError{Got: env.Salt, Want: s.serverSalt}
 	}
 
 	//记 salt 和 session_id push 要用
@@ -372,7 +386,7 @@ func (s *Session) DecryptIncomingFrame(encryptedData []byte) (*Envelope, []byte,
 	//desktop 的 main media download 各自一套 msg_id
 	if env.MsgID%4 != 0 {
 		//keep env so caller can answer bad_msg_notification
-		return env, padded, fmt.Errorf("%w: client msg_id %d", ErrMsgIDParity, env.MsgID)
+		return env, padded, padded, fmt.Errorf("%w: client msg_id %d", ErrMsgIDParity, env.MsgID)
 	}
 	if s.lastMsgIDBySession == nil {
 		s.lastMsgIDBySession = make(map[int64]int64)
@@ -397,11 +411,11 @@ func (s *Session) DecryptIncomingFrame(encryptedData []byte) (*Envelope, []byte,
 	}
 	if _, dup := seen[env.MsgID]; dup {
 		//重传 再 ack 一次 不重复执行
-		return env, padded, ErrDuplicateMsgID
+		return env, padded, padded, ErrDuplicateMsgID
 	}
 	last := s.lastMsgIDBySession[env.SessionID]
 	if env.MsgID <= last {
-		return env, padded, fmt.Errorf("%w: session=%d %d <= %d", ErrMsgIDMonotonic, env.SessionID, env.MsgID, last)
+		return env, padded, padded, fmt.Errorf("%w: session=%d %d <= %d", ErrMsgIDMonotonic, env.SessionID, env.MsgID, last)
 	}
 	s.lastMsgIDBySession[env.SessionID] = env.MsgID
 
@@ -420,7 +434,7 @@ func (s *Session) DecryptIncomingFrame(encryptedData []byte) (*Envelope, []byte,
 	s.seenHeadBySession[env.SessionID] = head
 	seen[env.MsgID] = struct{}{}
 
-	return env, padded, nil
+	return env, padded, padded, nil
 }
 
 func (s *Session) evictOldestSessionIDLocked() {
@@ -449,6 +463,18 @@ func (s *Session) evictOldestSessionIDLocked() {
 	delete(s.seenHeadBySession, oldest)
 }
 
+// encryptData encrypts one server-side message using the session's buffered
+// CSPRNG for padding.
+func (s *Session) encryptData(plaintext []byte) ([]byte, error) {
+	s.randMu.Lock()
+	if s.randReader == nil {
+		s.randReader = bufio.NewReaderSize(rand.Reader, 1024)
+	}
+	enc, err := encryptDataWithRand(s.AuthKey.AuthKey, s.AuthKey.AuthKeyIDBytes(), plaintext, SideServer, s.randReader)
+	s.randMu.Unlock()
+	return enc, err
+}
+
 func (s *Session) EncryptOutgoing(env *Envelope, body []byte) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -463,7 +489,7 @@ func (s *Session) EncryptOutgoing(env *Envelope, body []byte) ([]byte, error) {
 
 	//server always uses its own salt
 	plain := WriteEnvelope(s.serverSalt, env.SessionID, msgID, seqNo, body)
-	return EncryptData(s.AuthKey.AuthKey, s.AuthKey.AuthKeyIDBytes(), plain, SideServer)
+	return s.encryptData(plain)
 }
 
 // 没有客户端信封 用 server salt 新建
@@ -480,7 +506,7 @@ func (s *Session) EncryptOutgoingFromScratch(body []byte) ([]byte, error) {
 	s.seqNoBySession[s.ID] = seqNo + 2
 
 	plain := WriteEnvelope(s.serverSalt, s.ID, msgID, seqNo, body)
-	return EncryptData(s.AuthKey.AuthKey, s.AuthKey.AuthKeyIDBytes(), plain, SideServer)
+	return s.encryptData(plain)
 }
 
 // 回客户端请求 用 server salt 和请求的 session_id
@@ -503,14 +529,14 @@ func (s *Session) EncryptResponseWithID(env *Envelope, body []byte) ([]byte, int
 	s.seqNoBySession[env.SessionID] = seqNo + 2
 
 	plain := WriteEnvelope(s.serverSalt, env.SessionID, msgID, seqNo, body)
-	enc, err := EncryptData(s.AuthKey.AuthKey, s.AuthKey.AuthKeyIDBytes(), plain, SideServer)
+	enc, err := s.encryptData(plain)
 	return enc, msgID, err
 }
 
 // 按指定 salt 发 push
 func (s *Session) EncryptPush(salt, sessionID, msgID int64, seqNo int32, body []byte) ([]byte, error) {
 	plain := WriteEnvelope(salt, sessionID, msgID, seqNo, body)
-	return EncryptData(s.AuthKey.AuthKey, s.AuthKey.AuthKeyIDBytes(), plain, SideServer)
+	return s.encryptData(plain)
 }
 
 // 所有连接里最大的客户端 msg_id

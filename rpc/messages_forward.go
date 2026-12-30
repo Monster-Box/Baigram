@@ -111,9 +111,13 @@ func registerForwardHandler(d *Dispatcher) {
 			seenRandomIDs[randomIDs[i]] = struct{}{}
 		}
 
-		toPeer, err := resolvePeerUser(ctx, st, req.ToPeer, viewerID)
+		target, err := d.resolveSendTarget(ctx, st, viewerID, req.ToPeer, 0)
 		if err != nil {
 			return nil, err
+		}
+		toPeerID := target.id()
+		if target.group != nil && req.ScheduleDate == scheduleUntilOnline {
+			return nil, authErr(400, tg.ErrScheduleDateInvalid)
 		}
 
 		now := int(time.Now().Unix())
@@ -138,7 +142,7 @@ func registerForwardHandler(d *Dispatcher) {
 					return nil, err
 				}
 				if ok {
-					if !forwardScheduledReplayMatches(existing, toPeer.ID, int64(ids[i]), rawSourcePeerID, sourcePeerKnown, req, viewerID, req.ScheduleDate, sendWhenOnline) {
+					if !forwardScheduledReplayMatches(existing, toPeerID, int64(ids[i]), rawSourcePeerID, sourcePeerKnown, req, viewerID, req.ScheduleDate, sendWhenOnline) {
 						return nil, authErr(500, "RANDOM_ID_DUPLICATE")
 					}
 					if err := verifyForwardReplayGroup(ctx, st, viewerID, rawSourcePeerID, sourcePeerKnown, int64(ids[i]), existing.ForwardSourceGroupID); err != nil {
@@ -154,7 +158,7 @@ func registerForwardHandler(d *Dispatcher) {
 					return nil, err
 				}
 				if ok && existingMsg != nil {
-					if !forwardReplayMatches(existingMsg, toPeer.ID, int64(ids[i]), rawSourcePeerID, sourcePeerKnown, req, viewerID) {
+					if !forwardReplayMatches(existingMsg, toPeerID, int64(ids[i]), rawSourcePeerID, sourcePeerKnown, req, viewerID) {
 						return nil, authErr(500, "RANDOM_ID_DUPLICATE")
 					}
 					if err := verifyForwardReplayGroup(ctx, st, viewerID, rawSourcePeerID, sourcePeerKnown, int64(ids[i]), existingMsg.ForwardSourceGroupID); err != nil {
@@ -179,7 +183,7 @@ func registerForwardHandler(d *Dispatcher) {
 				return nil, err
 			}
 			if ok && existing != nil {
-				if !forwardReplayMatches(existing, toPeer.ID, int64(ids[i]), rawSourcePeerID, sourcePeerKnown, req, viewerID) {
+				if !forwardReplayMatches(existing, toPeerID, int64(ids[i]), rawSourcePeerID, sourcePeerKnown, req, viewerID) {
 					return nil, authErr(500, "RANDOM_ID_DUPLICATE")
 				}
 				if err := verifyForwardReplayGroup(ctx, st, viewerID, rawSourcePeerID, sourcePeerKnown, int64(ids[i]), existing.ForwardSourceGroupID); err != nil {
@@ -208,7 +212,7 @@ func registerForwardHandler(d *Dispatcher) {
 
 		var reply database.ReplyInfo
 		if len(absent) > 0 {
-			reply, err = d.parseForwardReply(ctx, st, viewerID, toPeer.ID, req.ReplyTo)
+			reply, err = d.parseForwardReply(ctx, st, viewerID, toPeerID, req.ReplyTo)
 			if err != nil {
 				return nil, err
 			}
@@ -228,6 +232,13 @@ func registerForwardHandler(d *Dispatcher) {
 				if src.MediaFlags&database.MediaFlagNoForwards != 0 {
 					return nil, authErr(406, "CHAT_FORWARDS_RESTRICTED")
 				}
+				protected, err := d.forwardSourceProtected(ctx, st, src)
+				if err != nil {
+					return nil, err
+				}
+				if protected {
+					return nil, authErr(406, "CHAT_FORWARDS_RESTRICTED")
+				}
 				idx := absent[j]
 				plan := &plans[idx]
 				plan.source = *src
@@ -237,7 +248,7 @@ func registerForwardHandler(d *Dispatcher) {
 				plan.forwardSourceGroupID = src.GroupedID
 				plan.forwardDropAuthor = req.DropAuthor
 				if req.DropAuthor {
-					if toPeer.ID == viewerID {
+					if toPeerID == viewerID {
 						fwd := database.MessageForward{
 							Date:           src.Date,
 							SavedFromID:    fromPeerID,
@@ -277,7 +288,7 @@ func registerForwardHandler(d *Dispatcher) {
 							fwd.FromName = name
 						}
 					}
-					if toPeer.ID == viewerID {
+					if toPeerID == viewerID {
 						fwd.SavedFromID = fromPeerID
 						fwd.SavedFromMsgID = src.ID
 						fwd.SavedOut = src.FromID == viewerID
@@ -314,14 +325,22 @@ func registerForwardHandler(d *Dispatcher) {
 
 			for _, idx := range absent {
 				plan := &plans[idx]
-				if plan.source.MediaKind != "" {
-					if err := d.checkVoicePrivacy(ctx, st, viewerID, toPeer.ID, plan.mediaFlags); err != nil {
+				if target.group != nil {
+					required := uint64(database.BasicGroupBanSendPlain)
+					if plan.source.MediaKind != "" {
+						required = database.BasicGroupBanSendMedia
+					}
+					if !basicGroupMemberCan(target.group, target.members, viewerID, required) {
+						return nil, authErr(403, "CHAT_WRITE_FORBIDDEN")
+					}
+				} else if plan.source.MediaKind != "" {
+					if err := d.checkVoicePrivacy(ctx, st, viewerID, toPeerID, plan.mediaFlags); err != nil {
 						return nil, err
 					}
 				}
 			}
 			if scheduled {
-				active, err := st.CountActiveScheduled(ctx, viewerID, toPeer.ID)
+				active, err := st.CountActiveScheduled(ctx, viewerID, toPeerID)
 				if err != nil {
 					return nil, err
 				}
@@ -356,7 +375,7 @@ func registerForwardHandler(d *Dispatcher) {
 				}
 				target := groupTargets[gid]
 				if target == 0 && groupCounts[gid] > 1 {
-					target = forwardGroupedID(gid, toPeer.ID, groupSeeds[gid])
+					target = forwardGroupedID(gid, toPeerID, groupSeeds[gid])
 					groupTargets[gid] = target
 				}
 				plans[idx].groupedID = target
@@ -390,7 +409,7 @@ func registerForwardHandler(d *Dispatcher) {
 				continue
 			}
 			if scheduled {
-				upd, err := d.scheduleOutgoing(ctx, st, viewerID, toPeer, scheduledSend{
+				upd, err := d.scheduleOutgoing(ctx, st, viewerID, toPeerID, scheduledSend{
 					randomID: plan.randomID, text: plan.text, silent: req.Silent, reply: reply,
 					forward: plan.forward, forwardSourceID: plan.forwardSourceID,
 					forwardSourcePeerID: plan.forwardSourcePeerID, forwardDropCaptions: plan.forwardDropCaptions,
@@ -401,7 +420,7 @@ func registerForwardHandler(d *Dispatcher) {
 				}, now)
 				if err != nil {
 					if len(createdScheduled) > 0 {
-						_, _ = st.DeleteScheduledMessages(ctx, viewerID, toPeer.ID, createdScheduled, now)
+						_, _ = st.DeleteScheduledMessages(ctx, viewerID, toPeerID, createdScheduled, now)
 					}
 					return nil, err
 				}
@@ -411,7 +430,7 @@ func registerForwardHandler(d *Dispatcher) {
 				mergeForwardUpdates(combined, upd)
 				continue
 			}
-			_, _, upd, err := d.sendPrivateMessage(ctx, st, viewerID, toPeer, privateSend{
+			upd, err := d.sendToTarget(ctx, st, viewerID, target, privateSend{
 				text: plan.text, silent: req.Silent, reply: reply,
 				forward: plan.forward, forwardSourceID: plan.forwardSourceID,
 				forwardSourcePeerID: plan.forwardSourcePeerID, forwardDropCaptions: plan.forwardDropCaptions,
@@ -443,6 +462,13 @@ func (d *Dispatcher) parseForwardReply(ctx context.Context, st *database.Store, 
 	return database.ReplyInfo{}, err
 }
 
+func chatPeerID(peer tg.InputPeerClass) int64 {
+	if v, ok := peer.(*tg.InputPeerChat); ok {
+		return v.ChatID
+	}
+	return 0
+}
+
 func forwardSourcePeerID(viewerID int64, fromPeer tg.InputPeerClass) (int64, bool, error) {
 	if fromPeer == nil {
 		return 0, false, authErr(400, "PEER_ID_INVALID")
@@ -455,6 +481,12 @@ func forwardSourcePeerID(viewerID int64, fromPeer tg.InputPeerClass) (int64, boo
 			return 0, false, authErr(400, "PEER_ID_INVALID")
 		}
 		return v.UserID, true, nil
+	case *tg.InputPeerChat:
+		chatID, ok := basicGroupLocalID(v.ChatID)
+		if !ok {
+			return 0, false, authErr(400, "PEER_ID_INVALID")
+		}
+		return chatID, true, nil
 	case *tg.InputPeerEmpty:
 		return 0, false, nil
 	default:
@@ -609,12 +641,43 @@ func normalizeForwardMessageVectors(ids []int, randomIDs []int64) ([]int, []int6
 	return compact, randomIDs, true
 }
 
+func (d *Dispatcher) forwardSourceProtected(ctx context.Context, st *database.Store, src *database.Message) (bool, error) {
+	if src.ToID <= database.BasicGroupIDStart && src.ToID > -1000000000000 {
+		return st.IsBasicGroupNoForwards(ctx, src.ToID)
+	}
+	return false, nil
+}
+
 func (d *Dispatcher) resolveForwardSources(ctx context.Context, st *database.Store, viewerID int64, fromPeer tg.InputPeerClass, ids []int) (int64, []database.Message, error) {
 	if fromPeer == nil {
 		return 0, nil, authErr(400, "PEER_ID_INVALID")
 	}
 	if _, ok := fromPeer.(*tg.InputPeerEmpty); ok {
 		return d.forwardSourcesFromEmptyPeer(ctx, st, viewerID, ids)
+	}
+	if chatID, ok := basicGroupLocalID(chatPeerID(fromPeer)); ok {
+		group, err := st.GetBasicGroupViewer(ctx, viewerID, chatID)
+		if err != nil {
+			return 0, nil, basicGroupError(err)
+		}
+		if !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+			return 0, nil, authErr(400, "CHAT_RESTRICTED")
+		}
+		out := make([]database.Message, len(ids))
+		for i, id := range ids {
+			msg, err := st.GetVisibleMessage(ctx, viewerID, int64(id))
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, nil, authErr(400, "MESSAGE_ID_INVALID")
+			}
+			if err != nil {
+				return 0, nil, err
+			}
+			if msg.ToID != chatID {
+				return 0, nil, authErr(400, "MESSAGE_ID_INVALID")
+			}
+			out[i] = *msg
+		}
+		return chatID, out, nil
 	}
 	fromUser, err := resolvePeerUser(ctx, st, fromPeer, viewerID)
 	if err != nil {
@@ -655,7 +718,9 @@ func (d *Dispatcher) forwardSourcesFromEmptyPeer(ctx context.Context, st *databa
 			return 0, nil, authErr(400, "MESSAGE_ID_INVALID")
 		}
 		peerID := msg.FromID
-		if msg.FromID == viewerID {
+		if msg.ToID <= database.BasicGroupIDStart && msg.ToID > -1000000000000 {
+			peerID = msg.ToID
+		} else if msg.FromID == viewerID {
 			peerID = msg.ToID
 		}
 		if peerID == 0 {
@@ -740,7 +805,11 @@ func forwardHeaderTL(f database.MessageForward, includeSaved bool) *tg.MessageFw
 			header.SetSavedOut(true)
 		}
 		if f.SavedFromID != 0 {
-			header.SetSavedFromPeer(&tg.PeerUser{UserID: f.SavedFromID})
+			if f.SavedFromID <= database.BasicGroupIDStart && f.SavedFromID > -1000000000000 {
+				header.SetSavedFromPeer(&tg.PeerChat{ChatID: -f.SavedFromID})
+			} else {
+				header.SetSavedFromPeer(&tg.PeerUser{UserID: f.SavedFromID})
+			}
 		}
 		if f.SavedFromMsgID != 0 {
 			header.SetSavedFromMsgID(int(f.SavedFromMsgID))

@@ -125,7 +125,7 @@ func tgPhoneCallDiscarded(call phone.Call) *tg.PhoneCallDiscarded {
 		Video:      call.Video,
 		ID:         call.ID,
 	}
-	if reason := tgPhoneCallDiscardReason(call.DiscardReason); reason != nil {
+	if reason := tgPhoneCallDiscardReasonWithSlug(call.DiscardReason, call.DiscardSlug); reason != nil {
 		out.SetReason(reason)
 	}
 	if call.Duration > 0 {
@@ -142,6 +142,10 @@ func tgPhoneCallStopRinging(call phone.Call) *tg.PhoneCallDiscarded {
 }
 
 func tgPhoneCallDiscardReason(r phone.DiscardReason) tg.PhoneCallDiscardReasonClass {
+	return tgPhoneCallDiscardReasonWithSlug(r, "")
+}
+
+func tgPhoneCallDiscardReasonWithSlug(r phone.DiscardReason, slug string) tg.PhoneCallDiscardReasonClass {
 	switch r {
 	case phone.DiscardReasonMissed:
 		return &tg.PhoneCallDiscardReasonMissed{}
@@ -152,10 +156,17 @@ func tgPhoneCallDiscardReason(r phone.DiscardReason) tg.PhoneCallDiscardReasonCl
 	case phone.DiscardReasonBusy:
 		return &tg.PhoneCallDiscardReasonBusy{}
 	case phone.DiscardReasonMigrateConference:
-		return &tg.PhoneCallDiscardReasonMigrateConferenceCall{}
+		return &tg.PhoneCallDiscardReasonMigrateConferenceCall{Slug: slug}
 	default:
 		return nil
 	}
+}
+
+func phoneCallDiscardReasonSlugFromTL(r tg.PhoneCallDiscardReasonClass) string {
+	if migrate, ok := r.(*tg.PhoneCallDiscardReasonMigrateConferenceCall); ok {
+		return migrate.Slug
+	}
+	return ""
 }
 
 func phoneCallDiscardReasonFromTL(r tg.PhoneCallDiscardReasonClass) phone.DiscardReason {

@@ -56,7 +56,7 @@ type CodecReader interface {
 	Discard(n int) (discarded int, err error)
 }
 
-//把 *bufio.Reader适配成CodecReader
+// 把 *bufio.Reader适配成CodecReader
 type bufioReader struct{ r *bufio.Reader }
 
 func NewBufioReader(r *bufio.Reader) CodecReader { return bufioReader{r: r} }
@@ -88,7 +88,7 @@ type TransportCodec interface {
 	Protocol() string
 }
 
-//reserves inbound bytes
+// reserves inbound bytes
 type BudgetedCodec interface {
 	SetInboundBudget(*Budget)
 	TakeReservedBytes() int64
@@ -194,17 +194,29 @@ func (c *AbridgedCodec) Protocol() string {
 }
 
 func (c *AbridgedCodec) Encode(payload []byte) ([]byte, error) {
+	return c.EncodeInto(payload, nil)
+}
+
+// EncodeInto encodes into dst's capacity when it is large enough.
+func (c *AbridgedCodec) EncodeInto(payload, dst []byte) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, nil
 	}
 	size := len(payload) / 4
+	need := 1 + len(payload)
+	if size >= 127 {
+		need = 4 + len(payload)
+	}
 	var buf []byte
+	if cap(dst) >= need {
+		buf = dst[:need]
+	} else {
+		buf = make([]byte, need)
+	}
 	if size < 127 {
-		buf = make([]byte, 1+len(payload))
 		buf[0] = byte(size)
 		copy(buf[1:], payload)
 	} else {
-		buf = make([]byte, 4+len(payload))
 		binary.LittleEndian.PutUint32(buf, uint32(size<<8|127))
 		copy(buf[4:], payload)
 	}
@@ -371,10 +383,20 @@ func (c *intermediateDecoder) decode(conn CodecReader) (bool, []byte, error) {
 }
 
 func (c *intermediateDecoder) encode(payload []byte) ([]byte, error) {
+	return c.encodeInto(payload, nil)
+}
+
+func (c *intermediateDecoder) encodeInto(payload, dst []byte) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, nil
 	}
-	buf := make([]byte, 4+len(payload))
+	need := 4 + len(payload)
+	var buf []byte
+	if cap(dst) >= need {
+		buf = dst[:need]
+	} else {
+		buf = make([]byte, need)
+	}
 	binary.LittleEndian.PutUint32(buf, uint32(len(payload)))
 	copy(buf[4:], payload)
 	return c.crypto.encryptBlock(buf), nil
@@ -400,6 +422,10 @@ func (c *IntermediateCodec) Protocol() string {
 
 func (c *IntermediateCodec) Encode(payload []byte) ([]byte, error) {
 	return c.dec.encode(payload)
+}
+
+func (c *IntermediateCodec) EncodeInto(payload, dst []byte) ([]byte, error) {
+	return c.dec.encodeInto(payload, dst)
 }
 
 func (c *IntermediateCodec) Decode(conn CodecReader) (bool, []byte, error) {
@@ -428,6 +454,10 @@ func (c *PaddedIntermediateCodec) Protocol() string {
 }
 
 func (c *PaddedIntermediateCodec) Encode(payload []byte) ([]byte, error) {
+	return c.EncodeInto(payload, nil)
+}
+
+func (c *PaddedIntermediateCodec) EncodeInto(payload, dst []byte) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, nil
 	}
@@ -440,7 +470,13 @@ func (c *PaddedIntermediateCodec) Encode(payload []byte) ([]byte, error) {
 	if _, err := cr.Read(rb[:]); err == nil {
 		pad = int(rb[0] % 4)
 	}
-	buf := make([]byte, 4+len(payload)+pad)
+	need := 4 + len(payload) + pad
+	var buf []byte
+	if cap(dst) >= need {
+		buf = dst[:need]
+	} else {
+		buf = make([]byte, need)
+	}
 	binary.LittleEndian.PutUint32(buf, uint32(len(payload)+pad))
 	copy(buf[4:], payload)
 	if pad > 0 {
@@ -469,8 +505,17 @@ func newFullCodec() *FullCodec { return new(FullCodec) }
 func (c *FullCodec) Protocol() string { return "full" }
 
 func (c *FullCodec) Encode(payload []byte) ([]byte, error) {
+	return c.EncodeInto(payload, nil)
+}
+
+func (c *FullCodec) EncodeInto(payload, dst []byte) ([]byte, error) {
 	totalLen := 4 + 4 + len(payload) + 4 //长度+seqno+payload+crc32
-	buf := make([]byte, totalLen)
+	var buf []byte
+	if cap(dst) >= totalLen {
+		buf = dst[:totalLen]
+	} else {
+		buf = make([]byte, totalLen)
+	}
 	binary.LittleEndian.PutUint32(buf, uint32(totalLen))
 	//seqno 0,1,2...
 	binary.LittleEndian.PutUint32(buf[4:], uint32(c.sendSeqNo.Add(1)-1))
@@ -548,6 +593,16 @@ func (c *ObfuscatedCodec) SetInboundBudget(b *Budget) {
 	if bc, ok := c.TransportCodec.(BudgetedCodec); ok {
 		bc.SetInboundBudget(b)
 	}
+}
+
+// EncodeInto delegates to the inner codec's scratch-aware encoder.
+func (c *ObfuscatedCodec) EncodeInto(payload, dst []byte) ([]byte, error) {
+	if ei, ok := c.TransportCodec.(interface {
+		EncodeInto([]byte, []byte) ([]byte, error)
+	}); ok {
+		return ei.EncodeInto(payload, dst)
+	}
+	return c.TransportCodec.Encode(payload)
 }
 
 func (c *ObfuscatedCodec) TakeReservedBytes() int64 {
@@ -704,9 +759,9 @@ func validPayloadLen(n int) bool {
 	return n > 0 && n%4 == 0
 }
 
-//quick ack token
-//sha256(auth_key[88:120] + 解密后的完整明文)[0:4]
-//明文用 Session.DecryptIncomingFrame 返回的 padded，不是加密 payload
+// quick ack token
+// sha256(auth_key[88:120] + 解密后的完整明文)[0:4]
+// 明文用 Session.DecryptIncomingFrame 返回的 padded，不是加密 payload
 func QuickAckToken(authKey, plaintext []byte) uint32 {
 	if len(authKey) < 120 {
 		return 0

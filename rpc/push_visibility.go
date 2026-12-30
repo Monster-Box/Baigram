@@ -217,7 +217,6 @@ func (d *Dispatcher) pushReadBoundaryToUser(ctx context.Context, st *database.St
 	return sent
 }
 
-
 func (d *Dispatcher) pushReadInboxUpdateToUser(ctx context.Context, st *database.Store, userID, peerID, msgID int64, pts, now int) int {
 	if st == nil || msgID <= 0 {
 		return 0

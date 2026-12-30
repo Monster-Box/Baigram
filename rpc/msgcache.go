@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gotd/td/tg"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/Monster-Box/Baigram/database"
@@ -100,22 +101,91 @@ func (c *historyCache) pruneLocked() {
 	}
 }
 
-type dialogsEntry struct {
-	tops    []database.Message
-	expires time.Time
+const (
+	dialogSnapshotTTL     = 30 * time.Second
+	dialogSnapshotMaxSize = 20000
+)
+
+type dialogSnapshotKey struct {
+	userID        int64
+	folderID      int
+	limit         int
+	excludePinned bool
+	authKey       string
+}
+
+type dialogSnapshot struct {
+	dialogs  []tg.DialogClass
+	messages []tg.MessageClass
+	chats    []tg.ChatClass
+	users    []tg.UserClass
+	hash     int64
+	total    int
+	expires  time.Time
 }
 
 type dialogsCache struct {
-	mu    sync.Mutex
-	items map[int64]dialogsEntry
+	mu        sync.Mutex
+	snapshots map[dialogSnapshotKey]dialogSnapshot
 }
 
 func newDialogsCache() *dialogsCache {
-	return &dialogsCache{items: make(map[int64]dialogsEntry)}
+	return &dialogsCache{snapshots: make(map[dialogSnapshotKey]dialogSnapshot)}
 }
 
 func (c *dialogsCache) invalidate(userID int64) {
 	c.mu.Lock()
-	delete(c.items, userID)
+	for k := range c.snapshots {
+		if k.userID == userID {
+			delete(c.snapshots, k)
+		}
+	}
+	c.mu.Unlock()
+}
+
+// invalidateAll drops every snapshot; used when a change can affect other
+// users' view of this peer (privacy rules, profile data).
+func (c *dialogsCache) invalidateAll() {
+	c.mu.Lock()
+	clear(c.snapshots)
+	c.mu.Unlock()
+}
+
+// getSnapshot returns a cached first-page dialog list for the user. The cache
+// is invalidated on every local dialog-affecting mutation and expires after a
+// short TTL to bound cross-user profile changes.
+func (c *dialogsCache) getSnapshot(userID int64, folderID, limit int, excludePinned bool, authKey string) (dialogSnapshot, bool) {
+	key := dialogSnapshotKey{userID: userID, folderID: folderID, limit: limit, excludePinned: excludePinned, authKey: authKey}
+	c.mu.Lock()
+	snap, ok := c.snapshots[key]
+	if ok && time.Now().Before(snap.expires) {
+		c.mu.Unlock()
+		return snap, true
+	}
+	if ok {
+		delete(c.snapshots, key)
+	}
+	c.mu.Unlock()
+	return dialogSnapshot{}, false
+}
+
+func (c *dialogsCache) putSnapshot(userID int64, folderID, limit int, excludePinned bool, authKey string, snap dialogSnapshot) {
+	snap.expires = time.Now().Add(dialogSnapshotTTL)
+	c.mu.Lock()
+	if len(c.snapshots) >= dialogSnapshotMaxSize {
+		now := time.Now()
+		for k, v := range c.snapshots {
+			if now.After(v.expires) {
+				delete(c.snapshots, k)
+			}
+		}
+		for k := range c.snapshots {
+			if len(c.snapshots) < dialogSnapshotMaxSize {
+				break
+			}
+			delete(c.snapshots, k)
+		}
+	}
+	c.snapshots[dialogSnapshotKey{userID: userID, folderID: folderID, limit: limit, excludePinned: excludePinned, authKey: authKey}] = snap
 	c.mu.Unlock()
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -118,14 +119,35 @@ func (d *Dispatcher) createPhotoFromUpload(ctx context.Context, st *database.Sto
 	return p, nil
 }
 
-const contactPhotoKind = "contact_photo"
+const (
+	contactPhotoKind = "contact_photo"
+	groupPhotoKind   = "group_photo"
+)
 
 func (d *Dispatcher) createContactPhotoFromUpload(ctx context.Context, st *database.Store, userID, fileID int64, parts int) (*database.Photo, error) {
+	return d.createAvatarPhotoFromUpload(ctx, st, userID, userID, fileID, parts, contactPhotoKind)
+}
+
+// groupPhotoReceiptKind scopes the upload receipt to one group so the same
+// uploaded file can be used as the avatar of several groups without the
+// per-owner intent hashes colliding on a shared receipt key.
+func groupPhotoReceiptKind(ownerID int64) string {
+	if ownerID < 0 {
+		ownerID = -ownerID
+	}
+	return "gp_" + strconv.FormatInt(ownerID, 16)
+}
+
+func (d *Dispatcher) createAvatarPhotoFromUpload(ctx context.Context, st *database.Store, uploaderID, ownerID, fileID int64, parts int, kind string) (*database.Photo, error) {
 	if parts <= 0 || parts > maxFileParts {
 		return nil, authErr(400, "FILE_PARTS_INVALID")
 	}
-	intent := contactPhotoIntentHash(userID, fileID, parts)
-	if p, ok, err := d.replayPhotoReceiptKind(ctx, st, userID, fileID, contactPhotoKind, intent); err != nil {
+	receiptKind := kind
+	if kind == groupPhotoKind {
+		receiptKind = groupPhotoReceiptKind(ownerID)
+	}
+	intent := avatarPhotoIntentHash(kind, ownerID, fileID, parts)
+	if p, ok, err := d.replayPhotoReceiptKind(ctx, st, uploaderID, fileID, receiptKind, intent); err != nil {
 		return nil, err
 	} else if ok {
 		return p, nil
@@ -134,7 +156,7 @@ func (d *Dispatcher) createContactPhotoFromUpload(ctx context.Context, st *datab
 	if err != nil {
 		return nil, err
 	}
-	data, err := readUploadBytes(ctx, ms, userID, fileID, parts, maxPhotoBytes)
+	data, err := readUploadBytes(ctx, ms, uploaderID, fileID, parts, maxPhotoBytes)
 	if errors.Is(err, media.ErrParts) {
 		return nil, authErr(400, "FILE_PARTS_INVALID")
 	}
@@ -147,6 +169,40 @@ func (d *Dispatcher) createContactPhotoFromUpload(ctx context.Context, st *datab
 	if len(data) == 0 {
 		return nil, authErr(400, "PHOTO_INVALID")
 	}
+	p, err := d.storeAvatarPhoto(ctx, st, ms, ownerID, data)
+	if err != nil {
+		return nil, err
+	}
+	winner, created, err := st.PutUploadReceipt(ctx, database.UploadReceipt{
+		OwnerID: uploaderID, FileID: fileID, Kind: receiptKind, IntentHash: intent, MediaID: p.ID,
+	})
+	if err != nil {
+		d.discardPhoto(ctx, st, ms, p.ID, p.Sizes)
+		return nil, err
+	}
+	if !created {
+		d.discardPhoto(ctx, st, ms, p.ID, p.Sizes)
+		if !bytes.Equal(winner.IntentHash, intent) {
+			return nil, authErr(400, "FILE_PARTS_INVALID")
+		}
+		existing, err := st.GetLivePhoto(ctx, winner.MediaID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, authErr(500, "INTERNAL")
+		}
+		if err != nil {
+			return nil, err
+		}
+		p = existing
+	}
+	// Group avatars keep the upload parts until the periodic upload expiry so
+	// the same uploaded file can be reused as another group's avatar.
+	if kind != groupPhotoKind {
+		d.cleanupUpload(ctx, st, ms, uploaderID, fileID)
+	}
+	return p, nil
+}
+
+func (d *Dispatcher) storeAvatarPhoto(ctx context.Context, st *database.Store, ms *media.Store, ownerID int64, data []byte) (*database.Photo, error) {
 	w, h, ok := media.Dimensions(data)
 	if !ok || int64(w)*int64(h) > maxPhotoPixels {
 		return nil, authErr(400, "PHOTO_INVALID")
@@ -170,7 +226,7 @@ func (d *Dispatcher) createContactPhotoFromUpload(ctx context.Context, st *datab
 	}
 	original := sizes[len(sizes)-1]
 	p := &database.Photo{
-		ID: photoID, OwnerID: userID, AccessHash: accessHash, FileReference: fileRef,
+		ID: photoID, OwnerID: ownerID, AccessHash: accessHash, FileReference: fileRef,
 		Date: int(time.Now().Unix()), DCID: photoDC, Width: original.W, Height: original.H,
 		Size: int64(len(data)), Sizes: sizesJSON, Thumb: thumb,
 	}
@@ -179,28 +235,6 @@ func (d *Dispatcher) createContactPhotoFromUpload(ctx context.Context, st *datab
 		return nil, err
 	}
 	mediaStats.photosCreated.Add(1)
-	winner, created, err := st.PutUploadReceipt(ctx, database.UploadReceipt{
-		OwnerID: userID, FileID: fileID, Kind: contactPhotoKind, IntentHash: intent, MediaID: photoID,
-	})
-	if err != nil {
-		d.discardPhoto(ctx, st, ms, photoID, sizesJSON)
-		return nil, err
-	}
-	if !created {
-		d.discardPhoto(ctx, st, ms, photoID, sizesJSON)
-		if !bytes.Equal(winner.IntentHash, intent) {
-			return nil, authErr(400, "FILE_PARTS_INVALID")
-		}
-		existing, err := st.GetLivePhoto(ctx, winner.MediaID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, authErr(500, "INTERNAL")
-		}
-		if err != nil {
-			return nil, err
-		}
-		p = existing
-	}
-	d.cleanupUpload(ctx, st, ms, userID, fileID)
 	return p, nil
 }
 
@@ -295,6 +329,7 @@ func (d *Dispatcher) createDocumentFromUpload(ctx context.Context, st *database.
 		cleanupBlobs()
 		return nil, err
 	}
+	d.blobs.invalidate(locationKey)
 	if objectKey != locationKey {
 		_ = ms.DeleteBlob(ctx, locationKey)
 	}
@@ -310,6 +345,7 @@ func (d *Dispatcher) createDocumentFromUpload(ctx context.Context, st *database.
 					LocationKey: thumbKey, Backend: ms.BackendName(), ObjectKey: thumbKey,
 					Size: int64(len(frame)), MimeType: "image/jpeg",
 				})
+				d.blobs.invalidate(thumbKey)
 				w, h, _ := media.Dimensions(frame)
 				thumbs = append(thumbs, database.PhotoSize{Kind: database.PhotoSizeKindDefault, Type: "m", W: w, H: h, Size: len(frame)})
 			}
@@ -376,6 +412,7 @@ func (d *Dispatcher) materializeThumb(ctx context.Context, st *database.Store, m
 		LocationKey: key, Backend: ms.BackendName(), ObjectKey: key,
 		Size: int64(len(data)), MimeType: "image/jpeg",
 	})
+	d.blobs.invalidate(key)
 	return []database.PhotoSize{{Kind: database.PhotoSizeKindDefault, Type: "m", W: w, H: h, Size: len(data)}}
 }
 
@@ -397,13 +434,13 @@ func (d *Dispatcher) replayPhotoReceiptKind(ctx context.Context, st *database.St
 	return p, true, nil
 }
 
-func contactPhotoIntentHash(userID, fileID int64, parts int) []byte {
+func avatarPhotoIntentHash(kind string, ownerID, fileID int64, parts int) []byte {
 	payload, _ := json.Marshal(struct {
 		Kind   string `json:"kind"`
 		Owner  int64  `json:"owner"`
 		FileID int64  `json:"file_id"`
 		Parts  int    `json:"parts"`
-	}{contactPhotoKind, userID, fileID, parts})
+	}{kind, ownerID, fileID, parts})
 	sum := sha256.Sum256(payload)
 	return sum[:]
 }
@@ -450,6 +487,11 @@ func (d *Dispatcher) discardPhoto(ctx context.Context, st *database.Store, ms *m
 }
 
 func (d *Dispatcher) discardDocument(ctx context.Context, st *database.Store, ms *media.Store, doc *database.Document, objectKey string) {
+	d.documents.invalidate(doc.ID)
+	d.blobs.invalidate(fmt.Sprintf("doc:%d", doc.ID))
+	for _, thumb := range doc.Thumbs {
+		d.blobs.invalidate(fmt.Sprintf("doc:%d:%s", doc.ID, thumb.Type))
+	}
 	_ = st.DeleteDocument(ctx, doc.ID)
 	_ = ms.DeleteBlob(ctx, objectKey)
 	_ = st.DeleteFileBlob(ctx, fmt.Sprintf("doc:%d", doc.ID))

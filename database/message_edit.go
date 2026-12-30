@@ -50,7 +50,17 @@ func (s *Store) editMessageOnce(ctx context.Context, messageID, editorID int64, 
 	// if invert {
 	// 	invertValue = MediaFlagInvert
 	// }
-	if setText {
+	if flags.SetMedia {
+		if setText {
+			_, err = tx.ExecContext(ctx,
+				`UPDATE messages SET text=?, entities=?, media_kind=?, media_id=?, media_flags=?, grouped_id=0, edit_date=? WHERE id=?`,
+				text, entities, flags.MediaKind, flags.MediaID, flags.MediaFlags, date, messageID)
+		} else {
+			_, err = tx.ExecContext(ctx,
+				`UPDATE messages SET media_kind=?, media_id=?, media_flags=?, grouped_id=0, edit_date=? WHERE id=?`,
+				flags.MediaKind, flags.MediaID, flags.MediaFlags, date, messageID)
+		}
+	} else if setText {
 		_, err = tx.ExecContext(ctx,
 			`UPDATE messages SET text=?, entities=?, edit_date=?, media_flags=(media_flags & ~?) | ? WHERE id=?`,
 			text, entities, date, flags.Clear, flags.Set, messageID)

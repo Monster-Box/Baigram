@@ -433,10 +433,19 @@ func (d *Dispatcher) replayMessageUpdates(ctx context.Context, st *database.Stor
 	return &tg.Updates{
 		Updates: updates,
 		Users:   d.appendReplyUsers(ctx, st, users, viewerID, msg.Reply),
-		Chats:   []tg.ChatClass{},
+		Chats:   d.replayChatsFor(ctx, st, viewerID, msg),
 		Date:    msg.Date,
 		Seq:     0,
 	}, nil
+}
+
+func (d *Dispatcher) replayChatsFor(ctx context.Context, st *database.Store, viewerID int64, msg *database.Message) []tg.ChatClass {
+	if msg.ToID <= database.BasicGroupIDStart && msg.ToID > -1000000000000 {
+		if group, err := st.GetBasicGroupViewer(ctx, viewerID, msg.ToID); err == nil {
+			return []tg.ChatClass{basicGroupChatTL(group, viewerID, group.MemberCount, group.ViewerRole)}
+		}
+	}
+	return []tg.ChatClass{}
 }
 
 func (d *Dispatcher) replayAlbumMessages(ctx context.Context, st *database.Store, viewerID int64, randomIDs []int64, items []sendFingerprint) (*tg.Updates, bool, error) {
@@ -576,7 +585,12 @@ func (d *Dispatcher) scheduledMessageUpdates(ctx context.Context, st *database.S
 	if me, err := st.GetUserByID(ctx, viewerID); err == nil && me != nil {
 		users = append(users, d.userTLFor(ctx, st, me, viewerID))
 	}
-	if peer, err := st.GetUserByID(ctx, msg.PeerID); err == nil && peer != nil {
+	chats := []tg.ChatClass{}
+	if isBasicGroupPeerID(msg.PeerID) {
+		if chat := d.scheduledGroupChatTL(ctx, st, viewerID, msg.PeerID); chat != nil {
+			chats = append(chats, chat)
+		}
+	} else if peer, err := st.GetUserByID(ctx, msg.PeerID); err == nil && peer != nil {
 		aliases := d.contactAliasMap(ctx, st, viewerID)
 		users = append(users, d.userTLFor(ctx, st, contactDisplay(peer, aliases), viewerID))
 	}
@@ -588,7 +602,7 @@ func (d *Dispatcher) scheduledMessageUpdates(ctx context.Context, st *database.S
 			&tg.UpdateNewScheduledMessage{Message: d.scheduledMessageTL(ctx, st, msg, viewerID)},
 		},
 		Users: d.appendReplyUsers(ctx, st, users, viewerID, msg.Reply),
-		Chats: []tg.ChatClass{},
+		Chats: chats,
 		Date:  date,
 		Seq:   0,
 	}, nil

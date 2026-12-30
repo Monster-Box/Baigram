@@ -47,7 +47,7 @@ func (d *Dispatcher) serveDocumentFile(ctx context.Context, st *database.Store, 
 		}
 		return nil, authErr(400, "FILE_ID_INVALID")
 	}
-	doc, err := st.GetDocument(ctx, loc.ID)
+	doc, err := d.documents.get(ctx, st, loc.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, authErr(400, "FILE_ID_INVALID")
 	}
@@ -83,7 +83,7 @@ func (d *Dispatcher) serveDocumentFile(ctx context.Context, st *database.Store, 
 		locationKey = fmt.Sprintf("doc:%d:%s", doc.ID, loc.ThumbSize)
 	}
 	objectKey := locationKey
-	blob, err := st.GetFileBlob(ctx, locationKey)
+	blob, err := d.blobs.get(ctx, st, locationKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		if loc.ThumbSize == "" {
 			return nil, authErr(400, "LOCATION_INVALID")

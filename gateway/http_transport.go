@@ -22,7 +22,7 @@ const (
 	maxHTTPBody       = 16 << 20
 	maxHTTPHandshakes = 4096
 	httpHandshakeTTL  = 5 * time.Minute
-	httpWaitTypeID    = 0x9299359f
+	httpWaitTypeID    = mt.HTTPWaitRequestTypeID
 )
 
 var httpPaths = []string{"/api", "/apiw1", "/apiw1_test", "/apiw1_premium"}

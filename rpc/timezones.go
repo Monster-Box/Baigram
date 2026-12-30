@@ -82,7 +82,7 @@ func LoadTimezones(path string) error {
 	return nil
 }
 
-//returns the loaded timezone catalog and its cache hash
+// returns the loaded timezone catalog and its cache hash
 func TimezonesSnapshot() ([]Timezone, int, bool) {
 	timezonesMu.RLock()
 	defer timezonesMu.RUnlock()

@@ -21,10 +21,12 @@ import (
 	"github.com/Monster-Box/Baigram/database" //数据库
 	"github.com/Monster-Box/Baigram/gateway"
 	"github.com/Monster-Box/Baigram/geoip" //查询ip地理位置
+	"github.com/Monster-Box/Baigram/livestream"
 	"github.com/Monster-Box/Baigram/media"
 	"github.com/Monster-Box/Baigram/mtp"
 	"github.com/Monster-Box/Baigram/phone"
 	"github.com/Monster-Box/Baigram/rpc"
+	"github.com/Monster-Box/Baigram/sfu"
 )
 
 // 读.env配置文件
@@ -116,6 +118,7 @@ func main() {
 	wssPort := get("WSS_PORT", "8080")
 	testMode := get("TEST_MODE", "false") //默认不开启测试
 	mePrefix := get("ME_PREFIX", "https://mepage.tv11.us/")
+	invitePrefix := get("LINK", "https://mepage.tv11.us/")
 	defaultCountryCode := get("DEFAULT_COUNTRY_CODE", "US") //兜底
 	mapboxToken := get("MAPBOX_TOKEN", "")
 
@@ -169,6 +172,8 @@ func main() {
 		SendCodeCooldown:  time.Duration(getInt("SENDCODE_COOLDOWN_SEC", 60)) * time.Second,
 		MaxSendCodePerIP:  getInt("MAX_SENDCODE_PER_IP", 7),
 		MaxSendCodeGlobal: getInt("MAX_SENDCODE_GLOBAL", 0),
+		MaxOpenConns:      getInt("MYSQL_MAX_OPEN_CONNS", 50),
+		MaxIdleConns:      getInt("MYSQL_MAX_IDLE_CONNS", 16),
 	})
 	if err != nil {
 		slog.Error("database connect", "err", err)
@@ -319,6 +324,43 @@ func main() {
 	} else {
 		slog.Info("media: gif transcode disabled", "err", err)
 	}
+	dispatcher.SetGroupCallConfig(
+		getInt("GROUPCALL_MAX_PARTICIPANTS", 200),
+		get("RTMP_INGEST_URL", ""),
+		getInt("GROUP_CALL_STREAM_DCID", 0),
+	)
+	if sfuPort := getInt("SFU_UDP_PORT", 0); sfuPort > 0 {
+		sfuSvc, err := sfu.NewPion(sfu.PionConfig{
+			UDPPort:     sfuPort,
+			AdvertiseIP: get("SFU_ADVERTISE_IP", host),
+			Logger:      slog.Default().With("component", "sfu"),
+			Touch: func(callID, userID int64) {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, _, _ = store.TouchParticipant(ctx, callID, userID, int(time.Now().Unix()))
+			},
+		})
+		if err != nil {
+			slog.Error("sfu init", "err", err)
+		} else {
+			dispatcher.SetSFU(sfuSvc)
+			slog.Info("sfu enabled", "udp_port", sfuPort)
+		}
+	}
+	if rtmpAddr := get("RTMP_LISTEN_ADDR", ""); rtmpAddr != "" {
+		liveSrv := livestream.NewService(livestream.Config{
+			ListenAddr:  rtmpAddr,
+			FFmpegPath:  ffmpegPath,
+			WorkDir:     get("RTMP_WORK_DIR", ""),
+			SegmentKeep: getInt("RTMP_SEGMENT_KEEP", 32),
+		}, dispatcher, slog.Default().With("component", "livestream"))
+		if err := liveSrv.Start(); err != nil {
+			slog.Error("livestream init", "err", err)
+		} else {
+			dispatcher.SetLiveStreams(liveSrv)
+			defer liveSrv.Close()
+		}
+	}
 	dispatcher.SetAPIAppStore(store)
 	slog.Info("auth api validation: database app list")
 	//load countries
@@ -365,6 +407,7 @@ func main() {
 	tcpNum, _ := strconv.Atoi(tcpPort)
 	rpc.SetConfigOverride(host, tcpNum, testMode == "true" || testMode == "1")
 	rpc.SetMePrefix(mePrefix)
+	rpc.SetInvitePrefix(invitePrefix)
 	if !rpc.SetDefaultCountryCode(defaultCountryCode) {
 		slog.Warn("invalid DEFAULT_COUNTRY_CODE, using US", "value", defaultCountryCode)
 		rpc.SetDefaultCountryCode("US")
@@ -382,15 +425,16 @@ func main() {
 		Compat:                  compat,
 		Redis:                   store.Redis,
 		RedisLimitPrefix:        get("LIMIT_KEY_PREFIX", "baigram:limit"),
-		MaxConnsPerIP:           getInt("MAX_CONNS_PER_IP", 16),
-		MaxTotalConns:           getInt("MAX_TOTAL_CONNS", 16384),
-		MaxConcurrentHandshakes: getInt("MAX_CONCURRENT_HANDSHAKES", 64), //max concu 限流
+		MaxConnsPerIP:           getInt("MAX_CONNS_PER_IP", 4096),
+		MaxTotalConns:           getInt("MAX_TOTAL_CONNS", 200000),
+		MaxConcurrentHandshakes: getInt("MAX_CONCURRENT_HANDSHAKES", 256), //max concu 限流
 	}
 
 	s := gateway.New(cfg, kr)
 	s.Metrics().Extra = dispatcher.WriteMediaMetrics
 	dispatcher.SetSessions(s.SessionManager())
 	dispatcher.SetPusher(s.PushToUser)
+	dispatcher.SetAsyncPush(get("ASYNC_PUSH", "true") != "false")
 	dispatcher.SetKeyPusher(s.PushToUserKeys)
 	dispatcher.SetSessionPusher(s.PushToSession)
 	dispatcher.SetSessionExcluder(s.PushToUserExceptSession)
@@ -533,6 +577,7 @@ func main() {
 	defer janitorCancel()
 	dispatcher.StartPresenceWorkers(janitorCtx)
 	go dispatcher.RunPhoneExpiry(janitorCtx)
+	go dispatcher.RunGroupCallSweeper(janitorCtx, 10*time.Second, 45*time.Second)
 	go dispatcher.RunExpiredMessageSweeper(janitorCtx)
 	go func() {
 		t := time.NewTicker(5 * time.Minute)

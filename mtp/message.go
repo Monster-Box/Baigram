@@ -3,16 +3,21 @@ package mtp
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/aes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"sync"
 
 	"github.com/gotd/td/layerx"
 	"github.com/gotd/td/tg"
 )
+
+var msgKeyHashPool = sync.Pool{New: func() any { return sha256.New() }}
 
 // 一次请求里所有 gzip 层解压后总量上限
 // 单层已经有 maxFrameSize 但嵌套 gzip 能把 16mb 撑到 100mb+
@@ -46,46 +51,52 @@ func getX(side MessageSide) int {
 // 算 16 字节 msg_key
 func MsgKey(authKey, plaintext []byte, side MessageSide) [16]byte {
 	x := getX(side)
-	h := sha256.New()
-	h.Write(authKey[88+x : 120+x])
-	h.Write(plaintext)
-	sum := h.Sum(nil)
+	h := msgKeyHashPool.Get().(hash.Hash)
+	h.Reset()
+	_, _ = h.Write(authKey[88+x : 120+x])
+	_, _ = h.Write(plaintext)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	msgKeyHashPool.Put(h)
 	var out [16]byte
 	copy(out[:], sum[8:24])
 	return out
 }
 
-//从 msg_key 派生 aes key or iv
-//sha256_a = sha256(msg_key+auth_key[x:x+36])
-//sha256_b = sha256(auth_key[40+x:76+x]+msg_key)
-//key = a[0:8]+b[8:24]+a[24:32]
-//iv = b[0:8]+a[8:24]+b[24:32]
-
-func deriveAESKeyIV(authKey, msgKey []byte, side MessageSide) (key, iv []byte) {
+// 从 msg_key 派生 aes key or iv，全部写进调用方栈上数组，不产生堆分配。
+// sha256_a = sha256(msg_key+auth_key[x:x+36])
+// sha256_b = sha256(auth_key[40+x:76+x]+msg_key)
+// key = a[0:8]+b[8:24]+a[24:32]
+// iv = b[0:8]+a[8:24]+b[24:32]
+func deriveAESKeyIVInto(authKey, msgKey []byte, side MessageSide, key, iv *[32]byte) {
 	x := getX(side)
+	var buf [52]byte
+	copy(buf[:16], msgKey)
+	copy(buf[16:52], authKey[x:x+36])
+	sha256A := sha256.Sum256(buf[:])
+	copy(buf[:36], authKey[40+x:76+x])
+	copy(buf[36:52], msgKey)
+	sha256B := sha256.Sum256(buf[:])
 
-	sha256A := sha256.Sum256(append(append([]byte(nil), msgKey...), authKey[x:x+36]...))
-	sha256B := sha256.Sum256(append(append([]byte(nil), authKey[40+x:76+x]...), msgKey...))
-
-	key = make([]byte, 32)
 	copy(key[0:8], sha256A[0:8])
 	copy(key[8:24], sha256B[8:24])
 	copy(key[24:32], sha256A[24:32])
 
-	iv = make([]byte, 32)
 	copy(iv[0:8], sha256B[0:8])
 	copy(iv[8:24], sha256A[8:24])
 	copy(iv[24:32], sha256B[24:32])
-
-	return key, iv
 }
 
 //mtproto padding
 //补 12-1023 字节随机 让明文对齐 16
 //pad = 16 + (16 - len%16)
 
+func encryptedPaddingLen(n int) int {
+	return 16 + (16 - n%16)
+}
+
 func padPlaintext(plaintext []byte) []byte {
-	pad := 16 + (16 - len(plaintext)%16)
+	pad := encryptedPaddingLen(len(plaintext))
 	out := make([]byte, len(plaintext)+pad)
 	copy(out, plaintext)
 	_, _ = rand.Read(out[len(plaintext):])
@@ -107,62 +118,88 @@ func unpadPlaintext(padded []byte, msgLen int) []byte {
 // 返回 auth_key_id(8)+msg_key(16)+encrypted
 // plaintext 应该是完整 envelope
 func EncryptData(authKey, authKeyID, plaintext []byte, side MessageSide) ([]byte, error) {
+	return encryptDataWithRand(authKey, authKeyID, plaintext, side, rand.Reader)
+}
+
+// encryptDataWithRand encrypts into a single allocation: the wire buffer itself
+// holds header(24)+plaintext+padding, encrypted in place. rng may be a buffered
+// reader to amortize getrandom syscalls.
+func encryptDataWithRand(authKey, authKeyID, plaintext []byte, side MessageSide, rng io.Reader) ([]byte, error) {
 	if len(authKey) != 256 {
 		return nil, fmt.Errorf("auth_key must be 256 bytes, got %d", len(authKey))
 	}
 	if len(authKeyID) != 8 {
 		return nil, fmt.Errorf("auth_key_id must be 8 bytes, got %d", len(authKeyID))
 	}
+	if rng == nil {
+		rng = rand.Reader
+	}
 
-	padded := padPlaintext(plaintext)
-	msgKey := MsgKey(authKey, padded, side)
-	key, iv := deriveAESKeyIV(authKey, msgKey[:], side)
+	pad := encryptedPaddingLen(len(plaintext))
+	out := make([]byte, 24+len(plaintext)+pad)
+	plain := out[24:]
+	copy(plain, plaintext)
+	if _, err := io.ReadFull(rng, plain[len(plaintext):]); err != nil {
+		return nil, fmt.Errorf("encrypt padding: %w", err)
+	}
 
-	ige, err := NewIGE(key)
+	msgKey := MsgKey(authKey, plain, side)
+	var key, iv [32]byte
+	deriveAESKeyIVInto(authKey, msgKey[:], side, &key, &iv)
+	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return nil, fmt.Errorf("encrypt: %w", err)
 	}
-	encrypted, err := ige.EncryptIGE(padded, iv)
-	if err != nil {
-		return nil, fmt.Errorf("encrypt ige: %w", err)
-	}
-
-	out := make([]byte, 8+16+len(encrypted))
 	copy(out[:8], authKeyID)
 	copy(out[8:24], msgKey[:])
-	copy(out[24:], encrypted)
+	ige := IGE{block: block}
+	if err := ige.EncryptIGEInPlace(plain, iv[:]); err != nil {
+		return nil, fmt.Errorf("encrypt ige: %w", err)
+	}
 	return out, nil
 }
 
 // 解 auth_key_id(8)+msg_key(16)+encrypted
 // 返回 padded 明文 顺手校验 msg_key
 func DecryptData(authKey, data []byte, side MessageSide) ([]byte, error) {
+	padded := make([]byte, 0, len(data))
+	return decryptDataInto(authKey, data, side, padded)
+}
+
+// decryptDataInto decrypts into dst (reusing its capacity when possible).
+func decryptDataInto(authKey, data []byte, side MessageSide, dst []byte) ([]byte, error) {
 	if len(data) < 24 {
 		return nil, fmt.Errorf("%w: encrypted message too short (%d)", ErrShortBuffer, len(data))
 	}
 	if len(authKey) != 256 {
 		return nil, fmt.Errorf("auth_key must be 256 bytes, got %d", len(authKey))
 	}
+	n := len(data) - 24
+	if cap(dst) < n {
+		dst = make([]byte, n)
+	} else {
+		dst = dst[:n]
+	}
+	copy(dst, data[24:])
 
 	msgKey := data[8:24]
-	key, iv := deriveAESKeyIV(authKey, msgKey, side)
-
-	ige, err := NewIGE(key)
+	var key, iv [32]byte
+	deriveAESKeyIVInto(authKey, msgKey, side, &key, &iv)
+	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return nil, fmt.Errorf("decrypt: %w", err)
 	}
-	padded, err := ige.DecryptIGE(data[24:], iv)
-	if err != nil {
+	ige := IGE{block: block}
+	if err := ige.DecryptIGEInPlace(dst, iv[:]); err != nil {
 		return nil, fmt.Errorf("decrypt ige: %w", err)
 	}
 
 	//校验 msg_key
-	calc := MsgKey(authKey, padded, side)
+	calc := MsgKey(authKey, dst, side)
 	if !bytes.Equal(calc[:], msgKey) {
 		return nil, fmt.Errorf("%w: msg_key mismatch", ErrBadMsgKey)
 	}
-
-	return padded, nil
+	return dst, nil
 }
 
 //session 级 信封+消息
@@ -376,7 +413,7 @@ func StripInit(body []byte) []byte {
 	}
 	//bit0 proxy bit1 params
 	if flags&(1<<0) != 0 {
-		proxyCtor, err := r.ReadUint32() 
+		proxyCtor, err := r.ReadUint32()
 		if err != nil || proxyCtor != tg.InputClientProxyTypeID {
 			return nil
 		}

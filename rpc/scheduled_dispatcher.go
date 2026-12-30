@@ -4,8 +4,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/gotd/td/tg"
-
 	"github.com/Monster-Box/Baigram/database"
 )
 
@@ -110,11 +108,45 @@ func (d *Dispatcher) dispatchOnlineScheduledFor(peerID int64) {
 	}
 }
 
+func (d *Dispatcher) dropScheduled(ctx context.Context, st *database.Store, item database.ScheduledMessage, now int, reason string) {
+	if _, derr := st.DeleteScheduledMessages(ctx, item.OwnerID, item.PeerID, []int{item.ID}, now); derr == nil {
+		del := deleteScheduledUpdate(scheduledPeerTL(item.PeerID), []int{item.ID}, nil, now)
+		d.pushToUser(item.OwnerID, del)
+	} else {
+		_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, derr.Error(), now)
+	}
+	d.log.Info("scheduled: dropped", "owner", item.OwnerID, "id", item.ID, "reason", reason)
+}
+
 func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, item database.ScheduledMessage, now int) {
-	peer, err := st.GetUserByID(ctx, item.PeerID)
-	if err != nil || peer == nil {
-		_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, "peer unavailable", now)
-		return
+	var user *database.User
+	var group *database.BasicGroup
+	var members []database.BasicGroupMember
+	if isBasicGroupPeerID(item.PeerID) {
+		g, ms, err := st.GetBasicGroup(ctx, item.OwnerID, item.PeerID)
+		if err != nil {
+			// The owner is no longer a member (or the group was deleted):
+			// the scheduled message can never be delivered.
+			d.dropScheduled(ctx, st, item, now, "group unavailable")
+			return
+		}
+		group, members = g, ms
+		required := uint64(database.BasicGroupBanViewMessages | database.BasicGroupBanSendMessages | database.BasicGroupBanSendPlain)
+		if item.MediaKind != "" {
+			required = database.BasicGroupBanViewMessages | database.BasicGroupBanSendMessages | database.BasicGroupBanSendMedia
+		}
+		if !basicGroupMemberCan(group, members, item.OwnerID, required) {
+			_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, "CHAT_WRITE_FORBIDDEN", now)
+			d.log.Warn("scheduled: group permission denied", "owner", item.OwnerID, "id", item.ID, "chat_id", item.PeerID)
+			return
+		}
+	} else {
+		peer, err := st.GetUserByID(ctx, item.PeerID)
+		if err != nil || peer == nil {
+			_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, "peer unavailable", now)
+			return
+		}
+		user = peer
 	}
 	reply := item.Reply
 	if !d.replyStillAllowed(ctx, st, item.OwnerID, reply) {
@@ -122,20 +154,14 @@ func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, i
 	}
 	if err := d.recheckScheduledForward(ctx, st, item.OwnerID, &item); err != nil {
 		if voicePrivacyForbidden(err) {
-			if _, derr := st.DeleteScheduledMessages(ctx, item.OwnerID, item.PeerID, []int{item.ID}, now); derr == nil {
-				del := deleteScheduledUpdate(&tg.PeerUser{UserID: item.PeerID}, []int{item.ID}, nil, now)
-				d.pushToUser(item.OwnerID, del)
-			} else {
-				_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, derr.Error(), now)
-			}
-			d.log.Info("scheduled: dropped voice message forbidden by privacy", "owner", item.OwnerID, "id", item.ID)
+			d.dropScheduled(ctx, st, item, now, "voice message forbidden by privacy")
 			return
 		}
 		_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, err.Error(), now)
 		d.log.Warn("scheduled: recheck forward", "owner", item.OwnerID, "id", item.ID, "err", err)
 		return
 	}
-	msg, _, _, err := d.sendPrivateMessage(ctx, st, item.OwnerID, peer, privateSend{
+	p := privateSend{
 		text: item.Text, silent: item.Silent, reply: reply,
 		forward: item.Forward, forwardSourceID: item.ForwardSourceID,
 		forwardSourcePeerID: item.ForwardSourcePeerID, forwardDropCaptions: item.ForwardDropCaptions,
@@ -143,16 +169,35 @@ func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, i
 		randomID: item.RandomID, date: now,
 		mediaKind: item.MediaKind, mediaID: item.MediaID, mediaFlags: item.MediaFlags,
 		groupedID: item.GroupedID, entities: item.Entities,
-	})
-	if err != nil {
-		_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, err.Error(), now)
-		d.log.Warn("scheduled: deliver", "owner", item.OwnerID, "id", item.ID, "err", err)
-		return
 	}
-	if err := st.MarkScheduledMessageSent(ctx, item.OwnerID, item.ID, msg.ID, now); err != nil {
+	var sentID int64
+	if group != nil {
+		upd, err := d.sendBasicGroupMessage(ctx, st, item.OwnerID, group, members, p)
+		if err != nil {
+			_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, err.Error(), now)
+			d.log.Warn("scheduled: deliver group", "owner", item.OwnerID, "id", item.ID, "err", err)
+			return
+		}
+		sentID = sentMessageIDFromUpdates(upd)
+		if sentID == 0 {
+			_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, "sent message missing", now)
+			d.log.Warn("scheduled: deliver group missing message id", "owner", item.OwnerID, "id", item.ID)
+			return
+		}
+		d.pushUpdatesExceptCurrent(ctx, item.OwnerID, upd)
+	} else {
+		msg, _, _, err := d.sendPrivateMessage(ctx, st, item.OwnerID, user, p)
+		if err != nil {
+			_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, err.Error(), now)
+			d.log.Warn("scheduled: deliver", "owner", item.OwnerID, "id", item.ID, "err", err)
+			return
+		}
+		sentID = msg.ID
+	}
+	if err := st.MarkScheduledMessageSent(ctx, item.OwnerID, item.ID, sentID, now); err != nil {
 		d.log.Warn("scheduled: mark sent", "owner", item.OwnerID, "id", item.ID, "err", err)
 		return
 	}
-	del := deleteScheduledUpdate(&tg.PeerUser{UserID: item.PeerID}, []int{item.ID}, []int{int(msg.ID)}, now)
+	del := deleteScheduledUpdate(scheduledPeerTL(item.PeerID), []int{item.ID}, []int{int(sentID)}, now)
 	d.pushToUser(item.OwnerID, del)
 }

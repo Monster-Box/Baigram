@@ -121,6 +121,13 @@ func registerPinHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		group, members, err := resolveBasicGroup(ctx, st, viewerID, req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		if group != nil {
+			return d.pinBasicGroupMessage(ctx, st, viewerID, group, members, req)
+		}
 		peer, err := resolveUserPeer(ctx, st, req.Peer, viewerID)
 		if err != nil {
 			return nil, err
@@ -238,6 +245,56 @@ func registerPinHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		group, members, err := resolveBasicGroup(ctx, st, viewerID, req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		if group != nil {
+			if !basicGroupMemberCan(group, members, viewerID, database.BasicGroupBanViewMessages) {
+				return nil, authErr(400, "CHAT_RESTRICTED")
+			}
+			if !basicGroupMemberCan(group, members, viewerID, database.BasicGroupBanPinMessages) {
+				return nil, authErr(400, "CHAT_ADMIN_REQUIRED")
+			}
+			ids, err := st.UnpinAllMessages(ctx, group.ID, group.ID)
+			if err != nil {
+				return nil, err
+			}
+			d.pins.invalidate(group.ID, group.ID)
+			if len(ids) == 0 {
+				pts, _, _, err := st.GetUserState(ctx, viewerID)
+				if err != nil {
+					return nil, err
+				}
+				return &tg.MessagesAffectedHistory{Pts: pts, PtsCount: 0, Offset: 0}, nil
+			}
+			now := int(time.Now().Unix())
+			ptsByUser, err := st.RecordBasicGroupPinnedUpdates(ctx, group.ID, ids, false, now)
+			if err != nil {
+				return nil, err
+			}
+			pinUpd := func(pts int) tg.UpdateClass {
+				u := &tg.UpdatePinnedMessages{
+					Peer:     &tg.PeerChat{ChatID: -group.ID},
+					Messages: []int{},
+					Pts:      pts,
+					PtsCount: len(ids),
+				}
+				u.SetPinned(false)
+				return u
+			}
+			d.pushBasicGroupUpdates(ctx, st, group, members, ptsByUser, func(uid int64, pts int) *tg.Updates {
+				return d.basicGroupUpdatesFor(ctx, st, uid, group, members, pts, nil, pinUpd(pts))
+			})
+			pts := ptsByUser[viewerID]
+			if pts == 0 {
+				pts, _, _, err = st.GetUserState(ctx, viewerID)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return &tg.MessagesAffectedHistory{Pts: pts, PtsCount: len(ids), Offset: 0}, nil
+		}
 		peer, err := resolveUserPeer(ctx, st, req.Peer, viewerID)
 		if err != nil {
 			return nil, err
@@ -277,7 +334,7 @@ func registerPinHandlers(d *Dispatcher) {
 				ids = append(ids, int64(im.ID))
 			}
 		}
-		msgs, err := st.GetMessagesInConv(ctx, viewerID, ids)
+		msgs, err := st.GetVisibleMessages(ctx, viewerID, ids)
 		if err != nil {
 			return nil, err
 		}
@@ -296,6 +353,8 @@ func registerPinHandlers(d *Dispatcher) {
 			uids = append(uids, msgs[i].FromID, msgs[i].ToID)
 		}
 		aliases := d.contactAliasMapFor(ctx, st, viewerID, uids...)
+		chats := make([]tg.ChatClass, 0)
+		seenGroups := map[int64]bool{}
 		for _, id := range ids {
 			msg := byID[id]
 			if msg == nil {
@@ -303,6 +362,12 @@ func registerPinHandlers(d *Dispatcher) {
 				continue
 			}
 			messages = append(messages, d.messageTL(ctx, st, msg, viewerID))
+			if msg.ToID <= database.BasicGroupIDStart && msg.ToID > -1000000000000 && !seenGroups[msg.ToID] {
+				seenGroups[msg.ToID] = true
+				if group, err := st.GetBasicGroupViewer(ctx, viewerID, msg.ToID); err == nil && basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+					chats = append(chats, basicGroupChatTL(group, viewerID, group.MemberCount, group.ViewerRole))
+				}
+			}
 			for _, uid := range []int64{msg.FromID, msg.ToID} {
 				if seen[uid] {
 					continue
@@ -316,7 +381,7 @@ func registerPinHandlers(d *Dispatcher) {
 		users = d.appendReplyUsers(ctx, st, users, viewerID, collectReplyInfos(msgs)...)
 		users = d.appendForwardUsers(ctx, st, users, viewerID, msgs...)
 		users = d.appendContactUsers(ctx, st, users, viewerID, msgs...)
-		return &tg.MessagesMessages{Messages: messages, Chats: []tg.ChatClass{}, Users: users}, nil
+		return &tg.MessagesMessages{Messages: messages, Chats: chats, Users: users}, nil
 	}); err != nil {
 		d.log.Warn("rpc: register getMessages", "err", err)
 	}
@@ -388,7 +453,8 @@ func (d *Dispatcher) pinUpdates(ctx context.Context, st *database.Store, viewerI
 
 func (d *Dispatcher) pushPinUpdate(ctx context.Context, st *database.Store, targetID, fromID int64, svc *database.Message, pts int, pinned bool, msgID int64) {
 	d.asyncPush(targetID, func() {
-		ctx := context.WithoutCancel(ctx)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
 		updates := make([]tg.UpdateClass, 0, 2)
 		if svc != nil {
 			updates = append(updates, &tg.UpdateNewMessage{

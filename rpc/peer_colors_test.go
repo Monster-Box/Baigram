@@ -23,8 +23,8 @@ func TestHelpPeerColors(t *testing.T) {
 	//if err := LoadPeerColors("../data/peer_colors.json"); err != nil {
 	//	t.Fatalf("LoadPeerColors: %v", err)
 	//}
-	yansetestSkip(t)//use yansetestSkip to try skip test at githubci
-	
+	yansetestSkip(t) //use yansetestSkip to try skip test at githubci
+
 	d := NewDispatcher(nil)
 	out, err := callRPCAtCanon(t, d, &mtp.Session{}, &tg.HelpGetPeerColorsRequest{})
 	if err != nil {
@@ -74,7 +74,7 @@ func TestHelpPeerProfileColors(t *testing.T) {
 	//if err := LoadPeerColors("../data/peer_colors.json"); err != nil {
 	//	t.Fatalf("LoadPeerColors: %v", err)
 	//}
-	yansetestSkip(t)//use yansetestSkip to try skip test at githubci
+	yansetestSkip(t) //use yansetestSkip to try skip test at githubci
 
 	d := NewDispatcher(nil)
 	out, err := callRPCAtCanon(t, d, &mtp.Session{}, &tg.HelpGetPeerProfileColorsRequest{})

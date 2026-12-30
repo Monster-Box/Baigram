@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	defaultControlQueue = 64
+	defaultControlQueue  = 32
+	defaultBulkFileQueue = 16
 
 	defaultOutboundBulkBytes    = 512 << 20
 	defaultOutboundControlBytes = 64 << 20
@@ -25,8 +26,12 @@ const (
 type outLane uint8
 
 const (
+	// laneBulk is ordinary traffic (rpc results, updates, acks).
 	laneBulk outLane = iota
 	laneControl
+	// laneFile is upload.getFile payloads; isolated so large chunks never
+	// delay ordinary/control frames behind them.
+	laneFile
 )
 
 type outboundBudget struct {
@@ -86,34 +91,41 @@ func (b *outboundBudget) release(lane outLane, n int64) {
 	b.mu.Unlock()
 }
 
-type outReservation struct {
-	conn   *Conn
-	budget *outboundBudget
-	lane   outLane
-	size   int64
-	once   sync.Once
-}
-
-func (r *outReservation) release() {
-	if r == nil {
-		return
-	}
-	r.once.Do(func() {
-		if r.budget != nil {
-			r.budget.release(r.lane, r.size)
-		}
-		if r.conn != nil {
-			r.conn.releaseOutBytes(r.lane, r.size)
-		}
-	})
-}
-
-// outItem is one unit of writer work.
+// outItem is one unit of writer work. Items are pooled and queued by pointer,
+// so an idle connection only pays for pointer slots (reference: 128+32+16).
 type outItem struct {
 	payload []byte //plain tl body or an already encrypted frame
 	ack     bool
 	token   uint32
-	res     *outReservation
+	conn    *Conn
+	budget  *outboundBudget
+	lane    outLane
+	size    int64
+	once    sync.Once
+}
+
+var outItemPool = sync.Pool{New: func() any { return new(outItem) }}
+
+func acquireOutItem() *outItem {
+	it := outItemPool.Get().(*outItem)
+	*it = outItem{}
+	return it
+}
+
+func (it *outItem) release() {
+	if it == nil {
+		return
+	}
+	it.once.Do(func() {
+		if it.budget != nil {
+			it.budget.release(it.lane, it.size)
+		}
+		if it.conn != nil {
+			it.conn.releaseOutBytes(it.lane, it.size)
+		}
+	})
+	*it = outItem{}
+	outItemPool.Put(it)
 }
 
 // wire hides the tcp/ws
@@ -149,13 +161,16 @@ type Conn struct {
 	// proto is set once after transport detection, read by logs.
 	proto atomic.Value //string
 
-	q     chan outItem
-	ctrlQ chan outItem
+	q     chan *outItem
+	ctrlQ chan *outItem
+	bulkQ chan *outItem
 	done  chan struct{}
 	once  sync.Once
 	wDone chan struct{}
 	//writeMu serializes codec state
 	writeMu sync.Mutex
+	// plainBuf is reused by inbound decryption on the single reader goroutine.
+	plainBuf []byte
 
 	outMu     sync.Mutex
 	outClosed bool
@@ -175,6 +190,10 @@ type Conn struct {
 	rpcRunning bool
 	rpcClosed  bool
 	rpcSched   *rpcScheduler
+	bulkSched  *rpcScheduler
+	// rpcDropJob releases per-job admission resources when closeRPC discards
+	// queued jobs without running them.
+	rpcDropJob func(rpcJob)
 
 	rpcCtx    context.Context
 	rpcCancel context.CancelFunc
@@ -213,8 +232,9 @@ func createConnectionState(ctx context.Context, id uint64, w wire, queueSize int
 	c := &Conn{
 		id:        id,
 		w:         w,
-		q:         make(chan outItem, queueSize),
-		ctrlQ:     make(chan outItem, defaultControlQueue),
+		q:         make(chan *outItem, queueSize),
+		ctrlQ:     make(chan *outItem, defaultControlQueue),
+		bulkQ:     make(chan *outItem, defaultBulkFileQueue),
 		rpcCtx:    rpcCtx,
 		rpcCancel: rpcCancel,
 		metrics:   NewMetrics(),
@@ -246,48 +266,71 @@ func (c *Conn) Protocol() string {
 	return s
 }
 
-// queues a payload
+// queues a payload on the ordinary lane
 func (c *Conn) Send(payload []byte) error {
 	if len(payload) == 0 {
 		return nil
 	}
-	return c.enqueue(c.q, laneBulk, outItem{payload: payload}, int64(len(payload)))
+	it := acquireOutItem()
+	it.payload = payload
+	return c.enqueue(c.q, laneBulk, it, int64(len(payload)))
 }
 
 func (c *Conn) SendControl(payload []byte) error {
 	if len(payload) == 0 {
 		return nil
 	}
-	return c.enqueue(c.ctrlQ, laneControl, outItem{payload: payload}, int64(len(payload)))
+	it := acquireOutItem()
+	it.payload = payload
+	return c.enqueue(c.ctrlQ, laneControl, it, int64(len(payload)))
+}
+
+// SendBulk queues a large file chunk on the isolated bulk lane.
+func (c *Conn) SendBulk(payload []byte) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	it := acquireOutItem()
+	it.payload = payload
+	return c.enqueue(c.bulkQ, laneFile, it, int64(len(payload)))
 }
 
 // queue a transport level quick ack.
 func (c *Conn) QueueQuickAck(token uint32) error {
-	return c.enqueue(c.ctrlQ, laneControl, outItem{ack: true, token: token}, 4)
+	it := acquireOutItem()
+	it.ack = true
+	it.token = token
+	return c.enqueue(c.ctrlQ, laneControl, it, 4)
 }
 
-func (c *Conn) enqueue(q chan outItem, lane outLane, it outItem, size int64) error {
+func (c *Conn) enqueue(q chan *outItem, lane outLane, it *outItem, size int64) error {
 	c.outMu.Lock()
 	defer c.outMu.Unlock()
 	if c.outClosed {
+		it.release()
 		return ErrConnectionClosed
 	}
 	if !c.reserveOutBytes(lane, size) {
 		c.metrics.OutboundBudget.Add(1)
+		it.release()
 		return ErrSendQueueFull
 	}
 	if !c.outBudget.reserve(lane, size) {
 		c.metrics.OutboundBudget.Add(1)
 		c.releaseOutBytes(lane, size)
+		it.release()
 		return ErrSendQueueFull
 	}
-	it.res = &outReservation{conn: c, budget: c.outBudget, lane: lane, size: size}
+	it.conn = c
+	it.budget = c.outBudget
+	it.lane = lane
+	it.size = size
 	select {
 	case q <- it:
 		return nil
 	default:
 		c.metrics.OutboundQueueFull.Add(1)
-		it.res.release()
+		it.release()
 		return ErrSendQueueFull
 	}
 }
@@ -321,6 +364,56 @@ func (c *Conn) releaseOutBytes(lane outLane, n int64) {
 	c.outBulk.Add(-n)
 }
 
+// outboundScratchPool bounds reusable encode buffers server-wide instead of
+// pinning one large buffer per connection (reference: shared scratch pool with
+// a 256 idle ceiling and large-frame drop on release).
+const (
+	maxIdleOutboundScratch     = 256
+	maxRetainedOutboundScratch = 2 << 20
+)
+
+var outboundScratchPool = make(chan []byte, maxIdleOutboundScratch)
+
+func acquireOutboundScratch() []byte {
+	select {
+	case b := <-outboundScratchPool:
+		return b[:0]
+	default:
+		return nil
+	}
+}
+
+func releaseOutboundScratch(b []byte) {
+	if cap(b) == 0 || cap(b) > maxRetainedOutboundScratch {
+		return
+	}
+	select {
+	case outboundScratchPool <- b[:0]:
+	default:
+	}
+}
+
+// popReady drains higher-priority lanes without blocking:
+// control > ordinary > bulk file chunks.
+func (c *Conn) popReady() *outItem {
+	select {
+	case it := <-c.ctrlQ:
+		return it
+	default:
+	}
+	select {
+	case it := <-c.q:
+		return it
+	default:
+	}
+	select {
+	case it := <-c.bulkQ:
+		return it
+	default:
+	}
+	return nil
+}
+
 func (c *Conn) writeLoop() {
 	defer close(c.wDone)
 	defer func() {
@@ -331,16 +424,12 @@ func (c *Conn) writeLoop() {
 		}
 	}()
 	for {
-		select {
-		case <-c.done:
-			return
-		case it := <-c.ctrlQ:
+		if it := c.popReady(); it != nil {
 			if err := c.writeItem(it); err != nil {
 				_ = c.Close()
 				return
 			}
 			continue
-		default:
 		}
 		select {
 		case <-c.done:
@@ -355,14 +444,17 @@ func (c *Conn) writeLoop() {
 				_ = c.Close()
 				return
 			}
+		case it := <-c.bulkQ:
+			if err := c.writeItem(it); err != nil {
+				_ = c.Close()
+				return
+			}
 		}
 	}
 }
 
-func (c *Conn) writeItem(it outItem) error {
-	if it.res != nil {
-		defer it.res.release()
-	}
+func (c *Conn) writeItem(it *outItem) error {
+	defer it.release()
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
@@ -378,7 +470,21 @@ func (c *Conn) writeItem(it outItem) error {
 		if c.codec == nil {
 			return ErrConnectionClosed
 		}
-		enc, err := c.codec.Encode(it.payload)
+		var enc []byte
+		var err error
+		if ei, ok := c.codec.(interface {
+			EncodeInto([]byte, []byte) ([]byte, error)
+		}); ok {
+			scratch := acquireOutboundScratch()
+			enc, err = ei.EncodeInto(it.payload, scratch)
+			if err == nil {
+				defer releaseOutboundScratch(enc)
+			} else if scratch != nil {
+				releaseOutboundScratch(scratch)
+			}
+		} else {
+			enc, err = c.codec.Encode(it.payload)
+		}
 		if err != nil {
 			return err
 		}
@@ -424,6 +530,7 @@ func (c *Conn) Close() error {
 		close(c.done)
 		c.drainOutLocked(c.q)
 		c.drainOutLocked(c.ctrlQ)
+		c.drainOutLocked(c.bulkQ)
 		c.outMu.Unlock()
 		c.sentMu.Lock()
 		c.sent = nil
@@ -435,13 +542,11 @@ func (c *Conn) Close() error {
 	return err
 }
 
-func (c *Conn) drainOutLocked(q chan outItem) {
+func (c *Conn) drainOutLocked(q chan *outItem) {
 	for {
 		select {
 		case it := <-q:
-			if it.res != nil {
-				it.res.release()
-			}
+			it.release()
 		default:
 			return
 		}

@@ -92,6 +92,11 @@ func (d *Dispatcher) dialogEntriesForPeers(ctx context.Context, st *database.Sto
 		seen[viewerID] = true
 	}
 	for _, peerID := range peerIDs {
+		if isBasicGroupPeerID(peerID) {
+			// Group dialogs are projected by getDialogs; dialog_meta pinning
+			// is only supported for private peers.
+			continue
+		}
 		msgs, err := st.GetHistoryPage(ctx, viewerID, peerID, 0, 0, 0, 1)
 		if err != nil {
 			return nil, nil, nil, err
@@ -235,6 +240,7 @@ func registerDialogMetaHandlers(d *Dispatcher) {
 				return nil, err
 			}
 			if changed {
+				d.dialogs.invalidate(viewerID)
 				upd := &tg.UpdateDialogPinned{Peer: &tg.DialogPeerFolder{FolderID: database.FolderArchive}}
 				upd.SetPinned(req.Pinned)
 				pushed := &tg.Updates{
@@ -294,8 +300,9 @@ func registerDialogMetaHandlers(d *Dispatcher) {
 			if meta.FolderID != 0 {
 				upd.SetFolderID(meta.FolderID)
 			}
-			pushCtx := context.WithoutCancel(ctx)
 			d.asyncPush(viewerID, func() {
+				pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
 				d.pushToUser(viewerID, &tg.Updates{
 					Updates: []tg.UpdateClass{upd},
 					Users:   d.dialogUsers(pushCtx, st, viewerID, peer.ID),

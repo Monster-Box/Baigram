@@ -157,6 +157,21 @@ func (d *Dispatcher) resolveInputMedia(ctx context.Context, st *database.Store, 
 }
 
 func (d *Dispatcher) resolvePhotoReference(ctx context.Context, st *database.Store, userID int64, in tg.InputPhotoClass) (*database.Photo, error) {
+	photo, err := lookupPhotoReference(ctx, st, in)
+	if err != nil {
+		return nil, err
+	}
+	allowed, err := d.canReusePhoto(ctx, st, userID, photo)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, authErr(400, "PHOTO_INVALID")
+	}
+	return photo, nil
+}
+
+func lookupPhotoReference(ctx context.Context, st *database.Store, in tg.InputPhotoClass) (*database.Photo, error) {
 	ref, ok := in.(*tg.InputPhoto)
 	if !ok || ref == nil || ref.ID == 0 {
 		return nil, authErr(400, "PHOTO_INVALID")
@@ -173,13 +188,6 @@ func (d *Dispatcher) resolvePhotoReference(ctx context.Context, st *database.Sto
 	}
 	if err := checkFileReference(photo.FileReference, ref.FileReference); err != nil {
 		return nil, err
-	}
-	allowed, err := d.canReusePhoto(ctx, st, userID, photo)
-	if err != nil {
-		return nil, err
-	}
-	if !allowed {
-		return nil, authErr(400, "PHOTO_INVALID")
 	}
 	return photo, nil
 }

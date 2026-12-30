@@ -93,6 +93,7 @@ type Call struct {
 	CalleeProtocol    Protocol
 	P2PAllowed        bool
 	DiscardReason     DiscardReason
+	DiscardSlug       string
 	Duration          int
 	PrivacyP2P        bool
 	CallerConnections []Connection
@@ -472,6 +473,12 @@ func (s *Service) FinishHandshake(ctx context.Context, userID, callID, accessHas
 }
 
 func (s *Service) Hangup(ctx context.Context, userID, callID, accessHash int64, reason DiscardReason, duration int) (Call, bool, error) {
+	return s.HangupWithSlug(ctx, userID, callID, accessHash, reason, "", duration)
+}
+
+// HangupWithSlug terminates a call and carries the conference slug for the
+// migrate_conference discard reason.
+func (s *Service) HangupWithSlug(ctx context.Context, userID, callID, accessHash int64, reason DiscardReason, slug string, duration int) (Call, bool, error) {
 	e, err := s.recordFor(callID, accessHash)
 	if err != nil {
 		return Call{}, false, err
@@ -499,6 +506,7 @@ func (s *Service) Hangup(ctx context.Context, userID, callID, accessHash int64, 
 		duration = maxDur
 	}
 	s.book.closeRecordLocked(e, reason, duration, int(s.clockNow().Unix()))
+	e.snap.DiscardSlug = slug
 	return e.snap, false, nil
 }
 
