@@ -1,0 +1,60 @@
+name: autobuild-main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: autobuild-main
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Apply BIND_IP patch for cloud NAT
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          p = 'main.go'
+          s = open(p, encoding='utf-8').read()
+          if 'bindHost' not in s:
+              old_host = 'host := get("HOST_IP", "127.0.0.1") //如果没用则127.0.0.1\n'
+              if old_host not in s:
+                  raise SystemExit('patch failed: HOST_IP line not found')
+              s = s.replace(old_host, old_host + '\tbindHost := get("BIND_IP", host)\n', 1)
+              s = s.replace('TCPAddr:                 net.JoinHostPort(host, tcpPort),', 'TCPAddr:                 net.JoinHostPort(bindHost, tcpPort),', 1)
+              s = s.replace('WSSAddr:                 net.JoinHostPort(host, wssPort),', 'WSSAddr:                 net.JoinHostPort(bindHost, wssPort),', 1)
+              open(p, 'w', encoding='utf-8').write(s)
+              print('BIND_IP patch applied')
+          else:
+              print('BIND_IP patch already present')
+          PY
+
+      - name: Build linux/arm64
+        env:
+          GOOS: linux
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o baigram-linux-arm64 .
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view autobuild-main >/dev/null 2>&1 || gh release create autobuild-main --title autobuild-main --notes "$GITHUB_SHA" --prerelease
+          gh release edit autobuild-main --notes "$GITHUB_SHA"
+          gh release upload autobuild-main baigram-linux-arm64 --clobber
+          echo "published $GITHUB_SHA"
