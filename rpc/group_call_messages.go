@@ -99,6 +99,13 @@ func (d *Dispatcher) groupCallMessageRecipients(ctx context.Context, st *databas
 func (d *Dispatcher) broadcastGroupCallUpdate(ctx context.Context, st *database.Store, scope *groupCallScope, userIDs []int64, build func() tg.UpdateClass) {
 	for _, viewerID := range d.groupCallMessageRecipients(ctx, st, scope) {
 		out := d.groupCallUpdateContainer(ctx, st, scope.group, scope.members, viewerID, []tg.UpdateClass{build()}, userIDs)
+		if viewerID == scope.userID {
+			// The sender's current session gets the update in the RPC response
+			// (together with updateMessageID); pushing it here as well races
+			// with that response and leaves a duplicate message bubble.
+			d.pushUpdatesExceptCurrent(ctx, viewerID, out)
+			continue
+		}
 		d.pushToUserAsync(viewerID, out)
 	}
 }
@@ -186,8 +193,13 @@ func (d *Dispatcher) onPhoneSendGroupCallMessage(ctx context.Context, req *tg.Ph
 		return &tg.UpdateGroupCallMessage{Call: input, Message: d.groupCallMessageTL(msg)}
 	}
 	d.broadcastGroupCallUpdate(ctx, st, scope, userIDs, build)
+	response := make([]tg.UpdateClass, 0, 2)
+	if req.RandomID != 0 {
+		response = append(response, &tg.UpdateMessageID{ID: int(msg.ID), RandomID: req.RandomID})
+	}
+	response = append(response, build())
 	return d.groupCallUpdateContainer(ctx, st, scope.group, scope.members, scope.userID,
-		[]tg.UpdateClass{build()}, userIDs), nil
+		response, userIDs), nil
 }
 
 func (d *Dispatcher) onPhoneSendGroupCallEncryptedMessage(ctx context.Context, req *tg.PhoneSendGroupCallEncryptedMessageRequest) (layerx.Out, error) {

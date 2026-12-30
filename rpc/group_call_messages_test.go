@@ -51,6 +51,22 @@ func TestBasicGroupCallMessagesFlow(t *testing.T) {
 	if upd.Message.ID == 0 || upd.Message.Message.Text != "hello call" || upd.Message.FromAdmin {
 		t.Fatalf("group call message = %+v", upd.Message)
 	}
+	// The sender's response must acknowledge random_id via updateMessageID
+	// before the message update, otherwise clients keep a pending bubble
+	// spinning next to the delivered one.
+	if len(updates.Updates) < 2 {
+		t.Fatalf("sendGroupCallMessage response updates = %#v", updates.Updates)
+	}
+	idUpd, ok := updates.Updates[0].(*tg.UpdateMessageID)
+	if !ok {
+		t.Fatalf("first update = %T, want *tg.UpdateMessageID", updates.Updates[0])
+	}
+	if idUpd.ID != upd.Message.ID || idUpd.RandomID != randomID {
+		t.Fatalf("updateMessageID = %+v, want id=%d random_id=%d", idUpd, upd.Message.ID, randomID)
+	}
+	if _, ok := updates.Updates[1].(*tg.UpdateGroupCallMessage); !ok {
+		t.Fatalf("second update = %T, want *tg.UpdateGroupCallMessage", updates.Updates[1])
+	}
 	if peer, ok := upd.Message.FromID.(*tg.PeerUser); !ok || peer.UserID != f.bob.ID {
 		t.Fatalf("message from = %#v", upd.Message.FromID)
 	}
@@ -252,4 +268,53 @@ func TestBasicGroupCallEncryptedMessageRejected(t *testing.T) {
 		Call: &tg.InputGroupCall{ID: call.ID, AccessHash: call.AccessHash}, EncryptedMessage: []byte("x"),
 	})
 	requireRPCError(t, err, "GROUPCALL_INVALID")
+}
+
+func TestGroupCallMessageSenderSessionPushExcluded(t *testing.T) {
+	f := newBasicGroupFixture(t)
+	cleanupGroupCallFixture(t, f.st, f.groupID)
+	call, _ := createBasicGroupCall(t, f, f.alice, &tg.PhoneCreateGroupCallRequest{
+		Peer: f.peer(), RandomID: int(nextReplyRandom()),
+	})
+	joinBasicGroupCall(t, f, f.alice, call, 1011)
+	joinBasicGroupCall(t, f, f.bob, call, 1012)
+
+	var pushedUsers []int64
+	var excludedUsers []int64
+	f.d.SetPusher(func(userID int64, obj bin.Object) int {
+		pushedUsers = append(pushedUsers, userID)
+		return 1
+	})
+	f.d.SetSessionExcluder(func(userID int64, authKeyHex string, sessionID int64, obj bin.Object) int {
+		excludedUsers = append(excludedUsers, userID)
+		if u, ok := obj.(*tg.Updates); ok {
+			if _, has := findCallUpdate[*tg.UpdateMessageID](u); has {
+				t.Errorf("excluded current-session push carries updateMessageID")
+			}
+		}
+		return 1
+	})
+	defer f.d.SetPusher(nil)
+	defer f.d.SetSessionExcluder(nil)
+
+	bobSess := authorizedTestSession(t, f.d, f.bob.ID)
+	out, err := callPhotoRPCWithSession(t, f.d, bobSess, 777, &tg.PhoneSendGroupCallMessageRequest{
+		Call:     &tg.InputGroupCall{ID: call.ID, AccessHash: call.AccessHash},
+		RandomID: nextReplyRandom(),
+		Message:  tg.TextWithEntities{Text: "once"},
+	})
+	if err != nil {
+		t.Fatalf("sendGroupCallMessage: %v", err)
+	}
+	if _, ok := findCallUpdate[*tg.UpdateMessageID](out.(*tg.Updates)); !ok {
+		t.Fatal("sender response missing updateMessageID")
+	}
+	if len(excludedUsers) != 1 || excludedUsers[0] != f.bob.ID {
+		t.Fatalf("excluded pushes = %v, want [%d]", excludedUsers, f.bob.ID)
+	}
+	for _, uid := range pushedUsers {
+		if uid == f.bob.ID {
+			t.Fatalf("sender current session received a plain push: %v", pushedUsers)
+		}
+	}
 }
