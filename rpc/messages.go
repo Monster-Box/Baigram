@@ -134,9 +134,6 @@ func registerMessageHandlers(d *Dispatcher) {
 			peerID: convPeerID, text: req.Message, silent: req.Silent, entities: entities,
 			groupedIDKnown: true,
 		}, nil, false, req.Noforwards)
-		if groupID != 0 && req.ReplyTo != nil {
-			return nil, authErr(400, "PEER_ID_INVALID")
-		}
 		if groupID != 0 && req.ScheduleDate == scheduleUntilOnline {
 			return nil, authErr(400, tg.ErrScheduleDateInvalid)
 		}
@@ -154,21 +151,21 @@ func registerMessageHandlers(d *Dispatcher) {
 				return upd, nil
 			}
 		}
+		reply, err := d.parseReplyTo(ctx, st, viewerID, convPeerID, req.ReplyTo)
+		if err != nil {
+			return nil, err
+		}
 		if group != nil {
 			if scheduled {
 				return d.scheduleOutgoing(ctx, st, viewerID, group.ID, scheduledSend{
-					randomID: req.RandomID, text: req.Message, silent: req.Silent,
+					randomID: req.RandomID, text: req.Message, silent: req.Silent, reply: reply,
 					scheduleDate: req.ScheduleDate, mediaFlags: flags, entities: entities,
 				}, now)
 			}
 			return d.sendBasicGroupMessage(ctx, st, viewerID, group, groupMembers, privateSend{
-				text: req.Message, silent: req.Silent, randomID: req.RandomID, date: now,
+				text: req.Message, silent: req.Silent, reply: reply, randomID: req.RandomID, date: now,
 				mediaFlags: flags, entities: entities,
 			})
-		}
-		reply, err := d.parseReplyTo(ctx, st, viewerID, convPeerID, req.ReplyTo)
-		if err != nil {
-			return nil, err
 		}
 		if scheduled {
 			return d.scheduleOutgoing(ctx, st, viewerID, peer.ID, scheduledSend{

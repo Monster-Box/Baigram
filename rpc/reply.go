@@ -194,7 +194,7 @@ func (d *Dispatcher) replyHeaderTL(ctx context.Context, st *database.Store, from
 		return nil
 	}
 	conversationPeer := toID
-	if viewerID != fromID {
+	if viewerID != fromID && !isBasicGroupPeerID(toID) {
 		conversationPeer = fromID
 	}
 	if reply.StoryID > 0 {

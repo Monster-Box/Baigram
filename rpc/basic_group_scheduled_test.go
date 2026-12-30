@@ -287,13 +287,20 @@ func TestBasicGroupScheduledLifecycle(t *testing.T) {
 	})
 	requireRPCError(t, err, "SCHEDULE_DATE_INVALID")
 
-	// Basic group replies with scheduling stay unsupported.
+	// Basic group replies can be scheduled and keep the reply header.
 	existing := f.sendText(t, f.alice, "reply target")
-	_, err = replyRPCErr(t, f.d, testSession(f.alice.ID), &tg.MessagesSendMessageRequest{
+	replyOut, err := replyRPCErr(t, f.d, testSession(f.alice.ID), &tg.MessagesSendMessageRequest{
 		Peer: f.peer(), Message: "reply scheduled", RandomID: nextReplyRandom(), ScheduleDate: date,
 		ReplyTo: &tg.InputReplyToMessage{ReplyToMsgID: int(existing.ID)},
 	})
-	requireRPCError(t, err, "PEER_ID_INVALID")
+	if err != nil {
+		t.Fatalf("scheduled group reply: %v", err)
+	}
+	replyUpdates := replyOut.(*tg.Updates)
+	replyHeader := findScheduledReplyHeader(replyUpdates)
+	if replyHeader == nil || replyHeader.ReplyToMsgID != int(existing.ID) {
+		t.Fatalf("scheduled group reply header = %#v", replyHeader)
+	}
 
 	// Non-members are denied across all scheduled RPCs.
 	_, err = callRPCAsErr(t, f.d, testSession(f.carol.ID), &tg.MessagesSendMessageRequest{
@@ -651,4 +658,19 @@ func TestBasicGroupScheduledDispatcher(t *testing.T) {
 	if !hasPushDeleteScheduled(pushes, f.bob.ID, f.chatID, removed.ID) {
 		t.Fatalf("removed owner did not receive delete-scheduled push: %#v", pushes)
 	}
+}
+
+func findScheduledReplyHeader(updates *tg.Updates) *tg.MessageReplyHeader {
+	if updates == nil {
+		return nil
+	}
+	for _, update := range updates.Updates {
+		if u, ok := update.(*tg.UpdateNewScheduledMessage); ok {
+			if msg, ok := u.Message.(*tg.Message); ok {
+				header, _ := msg.ReplyTo.(*tg.MessageReplyHeader)
+				return header
+			}
+		}
+	}
+	return nil
 }
