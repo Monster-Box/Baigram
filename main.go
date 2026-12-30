@@ -114,6 +114,7 @@ func main() {
 	}
 
 	host := get("HOST_IP", "127.0.0.1") //如果没用则127.0.0.1
+	bindHost := get("BIND_IP", host) //监听绑定地址；云主机NAT场景 HOST_IP 填公网IP 时 BIND_IP 设 0.0.0.0
 	tcpPort := get("TCP_PORT", "9442")
 	wssPort := get("WSS_PORT", "8080")
 	testMode := get("TEST_MODE", "false") //默认不开启测试
@@ -413,8 +414,8 @@ func main() {
 		rpc.SetDefaultCountryCode("US")
 	}
 	cfg := gateway.Config{
-		TCPAddr:                 net.JoinHostPort(host, tcpPort),
-		WSSAddr:                 net.JoinHostPort(host, wssPort),
+		TCPAddr:                 net.JoinHostPort(bindHost, tcpPort),
+		WSSAddr:                 net.JoinHostPort(bindHost, wssPort),
 		MetricsAddr:             get("METRICS_ADDR", ""),
 		WSOrigins:               splitCSV(get("WS_ORIGINS", "")),
 		WSAllowAllOrigins:       get("WS_ALLOW_ALL_ORIGINS", "false") == "true" || get("WS_ALLOW_ALL_ORIGINS", "false") == "1",
