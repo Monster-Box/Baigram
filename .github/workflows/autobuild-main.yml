@@ -58,3 +58,30 @@ jobs:
           gh release edit autobuild-main --notes "$GITHUB_SHA"
           gh release upload autobuild-main baigram-linux-arm64 --clobber
           echo "published $GITHUB_SHA"
+
+  admin-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: admin/vue/package-lock.json
+
+      - name: Build admin web
+        working-directory: admin/vue
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Pack admin dist
+        run: tar czf admin-vue-dist.tar.gz -C admin/vue dist
+
+      - name: Publish admin web asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload autobuild-main admin-vue-dist.tar.gz --clobber
