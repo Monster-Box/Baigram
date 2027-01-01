@@ -960,6 +960,7 @@ func deleteBasicGroupDataTx(ctx context.Context, tx *sql.Tx, chatID, photoID int
 		`DELETE FROM messages WHERE to_id=?`,
 		`DELETE FROM basic_group_invites WHERE chat_id=?`,
 		`DELETE FROM basic_group_photo_previews WHERE chat_id=?`,
+		`DELETE FROM basic_group_read_events WHERE group_id=?`,
 		`DELETE FROM basic_group_members WHERE chat_id=?`,
 		`DELETE FROM basic_groups WHERE id=?`,
 	}
@@ -2457,10 +2458,18 @@ func (s *Store) RecordBasicGroupPinnedUpdates(ctx context.Context, chatID int64,
 	return ptsByUser, nil
 }
 
-// MarkBasicGroupRead updates the reader's inbox boundary and notifies all
-// other members with an outbox read event carrying their own pts.
-func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID int64, date int) (int, map[int64]int, error) {
+// BasicGroupReadMarkExpireSeconds matches chat_read_mark_expire_period in the
+// client configuration: read receipts are kept for 7 days after a message is
+// sent.
+const BasicGroupReadMarkExpireSeconds = 7 * 24 * 60 * 60
+
+// MarkBasicGroupRead updates the reader's inbox boundary, records a read mark
+// event for getMessageReadParticipants, and advances every other member's
+// group outbox boundary to the minimum read position of the remaining members.
+// The outbox map contains only members whose boundary advanced.
+func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID int64, date int) (int, map[int64]int, map[int64]int64, error) {
 	ptsByUser := make(map[int64]int)
+	outboxByUser := make(map[int64]int64)
 	err := retryOnLockConflict(ctx, 3, func() error {
 		tx, err := s.DB.BeginTx(ctx, nil)
 		if err != nil {
@@ -2484,12 +2493,28 @@ func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID
 		if err != nil {
 			return err
 		}
+		var prevInbox int64
+		err = tx.QueryRowContext(ctx,
+			`SELECT read_inbox_max_id FROM dialog_read WHERE owner_id=? AND peer_id=? FOR UPDATE`,
+			viewerID, groupID).Scan(&prevInbox)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO dialog_read (owner_id, peer_id, read_inbox_max_id, read_outbox_max_id)
 			 VALUES (?,?,GREATEST(0,?),0)
 			 ON DUPLICATE KEY UPDATE read_inbox_max_id=GREATEST(read_inbox_max_id,VALUES(read_inbox_max_id))`,
 			viewerID, groupID, maxID); err != nil {
 			return err
+		}
+		if maxID > prevInbox {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO basic_group_read_events (group_id, user_id, max_id, read_at)
+				 VALUES (?,?,?,?)
+				 ON DUPLICATE KEY UPDATE read_at=LEAST(read_at,VALUES(read_at))`,
+				groupID, viewerID, maxID, date); err != nil {
+				return err
+			}
 		}
 		ownerPts, err := nextPtsTx(ctx, tx, viewerID, date)
 		if err != nil {
@@ -2498,18 +2523,33 @@ func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID
 		if err := appendUpdateTx(ctx, tx, viewerID, ownerPts, date, UpdateKindReadInbox, maxID, groupID); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT user_id FROM basic_group_members WHERE chat_id=? AND user_id<>? ORDER BY user_id`, groupID, viewerID)
+		rows, err := tx.QueryContext(ctx,
+			`SELECT bgm.user_id, COALESCE(dr.read_inbox_max_id,0), COALESCE(dr.read_outbox_max_id,0), bgm.available_min_id
+			 FROM basic_group_members bgm
+			 LEFT JOIN dialog_read dr ON dr.owner_id=bgm.user_id AND dr.peer_id=bgm.chat_id
+			 WHERE bgm.chat_id=? ORDER BY bgm.user_id`, groupID)
 		if err != nil {
 			return err
 		}
-		members := make([]int64, 0)
+		type memberRead struct {
+			userID int64
+			inbox  int64
+			outbox int64
+		}
+		members := make([]memberRead, 0)
 		for rows.Next() {
-			var uid int64
-			if err := rows.Scan(&uid); err != nil {
+			var m memberRead
+			var availableMinID int64
+			if err := rows.Scan(&m.userID, &m.inbox, &m.outbox, &availableMinID); err != nil {
 				rows.Close()
 				return err
 			}
-			members = append(members, uid)
+			// Messages before a member's available_min_id are invisible to
+			// them, so they cannot block read receipts for those messages.
+			if availableMinID > 0 && availableMinID-1 > m.inbox {
+				m.inbox = availableMinID - 1
+			}
+			members = append(members, m)
 		}
 		if err := rows.Close(); err != nil {
 			return err
@@ -2518,15 +2558,39 @@ func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID
 			return err
 		}
 		ptsByUser = make(map[int64]int, len(members))
-		for _, uid := range members {
-			pts, err := nextPtsTx(ctx, tx, uid, date)
+		outboxByUser = make(map[int64]int64, len(members))
+		for _, target := range members {
+			if target.userID == viewerID {
+				continue
+			}
+			minOther := int64(-1)
+			for _, other := range members {
+				if other.userID == target.userID {
+					continue
+				}
+				if minOther < 0 || other.inbox < minOther {
+					minOther = other.inbox
+				}
+			}
+			if minOther <= 0 || minOther <= target.outbox {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO dialog_read (owner_id, peer_id, read_inbox_max_id, read_outbox_max_id)
+				 VALUES (?,?,0,?)
+				 ON DUPLICATE KEY UPDATE read_outbox_max_id=GREATEST(read_outbox_max_id,VALUES(read_outbox_max_id))`,
+				target.userID, groupID, minOther); err != nil {
+				return err
+			}
+			pts, err := nextPtsTx(ctx, tx, target.userID, date)
 			if err != nil {
 				return err
 			}
-			if err := appendUpdateTx(ctx, tx, uid, pts, date, UpdateKindReadOutbox, maxID, viewerID); err != nil {
+			if err := appendUpdateTx(ctx, tx, target.userID, pts, date, UpdateKindReadOutbox, minOther, groupID); err != nil {
 				return err
 			}
-			ptsByUser[uid] = pts
+			ptsByUser[target.userID] = pts
+			outboxByUser[target.userID] = minOther
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -2535,9 +2599,9 @@ func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID
 		return nil
 	})
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return ptsByUser[viewerID], ptsByUser, nil
+	return ptsByUser[viewerID], ptsByUser, outboxByUser, nil
 }
 
 type BasicGroupDeleteResult struct {

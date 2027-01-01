@@ -357,7 +357,7 @@ func (d *Dispatcher) readBasicGroupHistory(ctx context.Context, st *database.Sto
 		return &tg.MessagesAffectedMessages{Pts: pts, PtsCount: 0}, nil
 	}
 	now := int(time.Now().Unix())
-	ownerPts, ptsByUser, err := st.MarkBasicGroupRead(ctx, viewerID, group.ID, maxID, now)
+	ownerPts, ptsByUser, outboxByUser, err := st.MarkBasicGroupRead(ctx, viewerID, group.ID, maxID, now)
 	if err != nil {
 		return nil, err
 	}
@@ -374,9 +374,14 @@ func (d *Dispatcher) readBasicGroupHistory(ctx context.Context, st *database.Sto
 		if !ok {
 			continue
 		}
+		readMax, ok := outboxByUser[member.UserID]
+		if !ok || readMax <= 0 {
+			continue
+		}
 		d.history.invalidate(member.UserID, group.ID)
-		d.pushToUserAsync(member.UserID, d.basicGroupUpdatesFor(ctx, st, member.UserID, group, members, pts, []int64{viewerID},
-			&tg.UpdateReadHistoryOutbox{Peer: &tg.PeerUser{UserID: viewerID}, MaxID: int(maxID), Pts: pts, PtsCount: 1}))
+		d.dialogs.invalidate(member.UserID)
+		d.pushToUserAsync(member.UserID, d.basicGroupUpdatesFor(ctx, st, member.UserID, group, members, pts, nil,
+			&tg.UpdateReadHistoryOutbox{Peer: &tg.PeerChat{ChatID: -group.ID}, MaxID: int(readMax), Pts: pts, PtsCount: 1}))
 	}
 	d.history.invalidate(viewerID, group.ID)
 	d.dialogs.invalidate(viewerID)

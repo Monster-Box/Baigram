@@ -98,6 +98,17 @@ func (d *Dispatcher) removeAuthz(keyHex string) {
 	d.authzMu.Unlock()
 }
 
+// removeAuthzIfPending drops the cached authorization only if it is still
+// password_pending, so a concurrent checkPassword promotion is not clobbered.
+func (d *Dispatcher) removeAuthzIfPending(keyHex string) {
+	keyHex = normalizeKeyHex(keyHex)
+	d.authzMu.Lock()
+	if e, ok := d.authz[keyHex]; ok && e.passwordPending {
+		delete(d.authz, keyHex)
+	}
+	d.authzMu.Unlock()
+}
+
 func (d *Dispatcher) authzFor(keyHex string) (authzEntry, bool) {
 	keyHex = normalizeKeyHex(keyHex)
 	d.authzMu.RLock()
@@ -211,6 +222,13 @@ func (d *Dispatcher) SweepAuthorizations(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	for _, a := range expired {
+		if a.PasswordPending {
+			if u, uerr := st.GetUserByID(ctx, a.UserID); uerr == nil && u != nil {
+				if nerr := d.sendIncompleteLoginNotice(ctx, st, u, a); nerr != nil {
+					d.log.Warn("rpc: send incomplete login notice", "user_id", a.UserID, "err", nerr)
+				}
+			}
+		}
 		d.onAuthorizationRevoked(ctx, a, true)
 	}
 	return len(expired), nil

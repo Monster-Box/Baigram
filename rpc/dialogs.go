@@ -257,7 +257,15 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 				}
 				maxID = visibleMax
 			}
-			seen[r.PeerID] = true
+			if isBasicGroupPeerID(r.PeerID) {
+				group, gerr := st.GetBasicGroupViewer(ctx, viewerID, r.PeerID)
+				if gerr != nil || !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+					continue
+				}
+				groupIDs[r.PeerID] = struct{}{}
+			} else {
+				seen[r.PeerID] = true
+			}
 			stillUnread := 0
 			if len(r.Payload) > 0 && maxID == r.MessageID {
 				var p struct {
@@ -289,7 +297,15 @@ func (d *Dispatcher) updatesGetDifference(ctx context.Context, reqPts int) (laye
 				}
 				maxID = visibleMax
 			}
-			seen[r.PeerID] = true
+			if isBasicGroupPeerID(r.PeerID) {
+				group, gerr := st.GetBasicGroupViewer(ctx, viewerID, r.PeerID)
+				if gerr != nil || !basicGroupRoleCan(group, group.ViewerRole, database.BasicGroupBanViewMessages) {
+					continue
+				}
+				groupIDs[r.PeerID] = struct{}{}
+			} else {
+				seen[r.PeerID] = true
+			}
 			otherUpdates = append(otherUpdates, &tg.UpdateReadHistoryOutbox{Peer: readPeerTL(r.PeerID), MaxID: int(maxID), Pts: int(r.Pts), PtsCount: 1})
 		case database.UpdateKindDialogPin:
 			folderID := int(r.MessageID >> 1)

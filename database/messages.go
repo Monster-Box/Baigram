@@ -57,6 +57,20 @@ type Message struct {
 	Entities             []byte
 	EditDate             int
 	TTLPeriod            int
+	// ReplyMarkup is the JSON-encoded database.ReplyMarkup attached to the
+	// message (inline keyboard buttons); nil when the message has none.
+	ReplyMarkup []byte
+}
+
+// InlineButton is one inline keyboard button stored in Message.ReplyMarkup.
+type InlineButton struct {
+	Text string `json:"text"`
+	Data string `json:"data"`
+}
+
+// ReplyMarkup is the JSON payload persisted in messages.reply_markup.
+type ReplyMarkup struct {
+	Inline [][]InlineButton `json:"inline,omitempty"`
 }
 
 type SendMessageRequest struct {
@@ -79,6 +93,9 @@ type SendMessageRequest struct {
 	GroupedID            int64
 	Entities             []byte
 	TTLPeriod            int
+	// ReplyMarkup, when non-nil, is the JSON-encoded database.ReplyMarkup
+	// attached to the message (inline keyboard buttons).
+	ReplyMarkup []byte
 	// AutoTTLAction, when non-zero, enables applying the participants' default
 	// history TTL to a brand-new conversation: the TTL is frozen and a
 	// messageActionSetMessagesTTL service message (with this action) is
@@ -271,8 +288,8 @@ func (s *Store) sendMessageExPtsTx(ctx context.Context, tx *sql.Tx, req SendMess
 			random_id, media_kind, media_id, media_flags, grouped_id, entities,
 			fwd_from_id, fwd_from_name, fwd_date, fwd_saved_from_id, fwd_saved_from_msg_id, fwd_saved_out, fwd_source_id,
 			fwd_saved_from_uid, fwd_saved_from_name, fwd_saved_date,
-			fwd_source_peer_id, fwd_drop_captions, fwd_drop_author, fwd_source_group_id, ttl_period, expires_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			fwd_source_peer_id, fwd_drop_captions, fwd_drop_author, fwd_source_group_id, ttl_period, expires_at, reply_markup)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		req.FromID, req.ToID, req.Text, req.Date, req.Silent,
 		req.Reply.MsgID, req.Reply.PeerID, req.Reply.StoryID,
 		nullableText(req.Reply.QuoteText), req.Reply.QuoteEntities, req.Reply.QuoteOffset, req.Reply.External,
@@ -280,7 +297,8 @@ func (s *Store) sendMessageExPtsTx(ctx context.Context, tx *sql.Tx, req SendMess
 		randomArg, req.MediaKind, req.MediaID, req.MediaFlags, req.GroupedID, req.Entities,
 		req.Forward.FromID, req.Forward.FromName, req.Forward.Date, req.Forward.SavedFromID, req.Forward.SavedFromMsgID, req.Forward.SavedOut, req.ForwardSourceID,
 		req.Forward.SavedFromUserID, req.Forward.SavedFromUserName, req.Forward.SavedDate,
-		req.ForwardSourcePeerID, req.ForwardDropCaptions, req.ForwardDropAuthor, req.ForwardSourceGroupID, ttlPeriod, expiresAt)
+		req.ForwardSourcePeerID, req.ForwardDropCaptions, req.ForwardDropAuthor, req.ForwardSourceGroupID, ttlPeriod, expiresAt,
+		nullableBytes(req.ReplyMarkup))
 	if err != nil {
 		return nil, err
 	}
@@ -311,7 +329,7 @@ func (s *Store) sendMessageExPtsTx(ctx context.Context, tx *sql.Tx, req SendMess
 		ForwardDropAuthor:    req.ForwardDropAuthor,
 		ForwardSourceGroupID: req.ForwardSourceGroupID,
 		MediaKind:            req.MediaKind, MediaID: req.MediaID, MediaFlags: req.MediaFlags, GroupedID: req.GroupedID,
-		Entities: req.Entities, TTLPeriod: ttlPeriod,
+		Entities: req.Entities, TTLPeriod: ttlPeriod, ReplyMarkup: req.ReplyMarkup,
 	}
 	resolved.SenderPts = senderPts
 	resolved.PeerPts = peerPts
@@ -583,6 +601,7 @@ func scanMessage(scanner interface{ Scan(...any) error }) (*Message, error) {
 		&m.Forward.FromID, &m.Forward.FromName, &m.Forward.Date, &m.Forward.SavedFromID, &m.Forward.SavedFromMsgID, &savedOut, &m.ForwardSourceID,
 		&m.Forward.SavedFromUserID, &m.Forward.SavedFromUserName, &m.Forward.SavedDate,
 		&m.ForwardSourcePeerID, &dropCaptions, &dropAuthor, &m.ForwardSourceGroupID, &m.TTLPeriod,
+		&m.ReplyMarkup,
 	); err != nil {
 		return nil, err
 	}
@@ -599,6 +618,13 @@ func nullableText(s string) any {
 		return nil
 	}
 	return s
+}
+
+func nullableBytes(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
 }
 
 func scanMessages(rows *sql.Rows) ([]Message, error) {

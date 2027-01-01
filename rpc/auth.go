@@ -32,7 +32,9 @@ func registerAuthHandlers(d *Dispatcher) {
 	registerReportMissingCodeHandler(d) //auth.reportMissingCode
 	registerSignInHandler(d)            //auth.signIn
 	registerSignUpHandler(d)            //auth.signUp
-	registerQRLoginHandlers(d)          //auth.exportLoginToken/importLoginToken/acceptLoginToken
+	registerLoginEmailHandlers(d)
+	registerPasswordHandlers(d) //2FA: auth.checkPassword/account.getPassword/...
+	registerQRLoginHandlers(d)  //auth.exportLoginToken/importLoginToken/acceptLoginToken
 }
 
 const (
@@ -106,7 +108,7 @@ func validCodeHash(h string) bool {
 	return true
 }
 
-// auth.sendCode: always SMS, test code goes to the log
+// auth.sendCode delivers through the service chat when a device is available.
 func registerSendCodeHandler(d *Dispatcher) {
 	if err := d.table.Add(layerx.SymAuthSendCode, func(ctx context.Context, m *layerx.Mark) (layerx.Out, error) {
 		req, ok := m.Obj().(*tg.AuthSendCodeRequest)
@@ -135,22 +137,32 @@ func registerSendCodeHandler(d *Dispatcher) {
 			}
 			return nil, err
 		}
-		testMode := testModeEnabled()
-		code, hash, err := st.SaveCode(ctx, phone, testMode)
+		u, uerr := st.FindUserByPhone(ctx, phone)
+		if uerr != nil && !errors.Is(uerr, sql.ErrNoRows) {
+			if err := st.ReleaseSendCode(ctx, phone, ip); err != nil {
+				d.log.Warn("rpc: release sendcode cooldown")
+			}
+			return nil, uerr
+		}
+		state, err := d.loginDestination(ctx, u)
 		if err != nil {
 			return nil, err
 		}
-		if testMode {
-			//fix: no sms gateway, print the code instead
-			d.log.Info("auth: test verification code", "phone", phone, "code", code, "hash", hash)
+		// New accounts require both proofs. Never downgrade an unavailable
+		// email setup to a phone-only registration.
+		if u == nil && !d.email.RequireSetup {
+			return nil, authErr(406, "SEND_CODE_UNAVAILABLE")
+		}
+		if state.Email != "" || u == nil {
+			return d.issueLoginEmail(ctx, phone, u, state)
+		}
+		delivery := d.currentSMSDelivery(ctx)
+		code, hash, err := st.SaveCode(ctx, phone, delivery == smsDeliveryTest)
+		if err != nil {
+			return nil, err
 		}
 
 		sentType := tg.AuthSentCodeTypeClass(&tg.AuthSentCodeTypeSMS{Length: len(code)})
-		u, uerr := st.FindUserByPhone(ctx, phone)
-		if uerr != nil && !errors.Is(uerr, sql.ErrNoRows) {
-			d.rollbackSendCode(ctx, st, hash, phone, ip)
-			return nil, uerr
-		}
 		if uerr == nil && u != nil {
 			auths, lerr := st.ListAuthorizations(ctx, u.ID, 1)
 			if lerr != nil {
@@ -169,13 +181,14 @@ func registerSendCodeHandler(d *Dispatcher) {
 			}
 		}
 
-		channel := codeChannelSMS
-		if _, ok := sentType.(*tg.AuthSentCodeTypeApp); ok {
-			channel = codeChannelDevice
+		channel := codeChannelDevice
+		if _, ok := sentType.(*tg.AuthSentCodeTypeSMS); ok {
+			channel = codeChannelSMS
+			delivery.logCode(d.log, "login", code, false)
 		}
 		// 验证码已落库并送达, 渠道只用于投递诊断, 写入失败不阻断登录
 		if err := st.SetCodeChannel(ctx, hash, channel); err != nil {
-			d.log.Warn("rpc: set code channel", "hash", hash, "err", err)
+			d.log.Warn("rpc: set code channel", "err", err)
 		}
 
 		out := &tg.AuthSentCode{
@@ -246,6 +259,12 @@ func registerResendCodeHandler(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		if handled, out, herr := d.tryResendConfirmPhoneCode(ctx, st, req); handled {
+			return out, herr
+		}
+		if handled, out, err := d.tryManageLoginEmail(ctx, phone, hash, true); handled {
+			return out, err
+		}
 		storedPhone, err := canonicalCodePhone(ctx, st, hash, phone)
 		if err != nil {
 			return nil, err
@@ -254,6 +273,11 @@ func registerResendCodeHandler(d *Dispatcher) {
 		u, uerr := st.FindUserByPhone(ctx, phone)
 		if uerr != nil && !errors.Is(uerr, sql.ErrNoRows) {
 			return nil, uerr
+		}
+		if state, err := d.loginDestination(ctx, u); err != nil {
+			return nil, err
+		} else if state.Email != "" {
+			return nil, errPhoneCodeExpired()
 		}
 		premium := uerr == nil && u != nil && u.Premium
 		if !premium {
@@ -279,8 +303,8 @@ func registerResendCodeHandler(d *Dispatcher) {
 			}
 			return nil, err
 		}
-		testMode := testModeEnabled()
-		resend, err := st.ResendCode(ctx, hash, storedPhone, testMode)
+		delivery := d.currentSMSDelivery(ctx)
+		resend, err := st.ResendCode(ctx, hash, storedPhone, delivery == smsDeliveryTest)
 		if err != nil {
 
 			if rerr := st.ReleaseResendCode(ctx, phone, ip); rerr != nil {
@@ -293,9 +317,6 @@ func registerResendCodeHandler(d *Dispatcher) {
 			return nil, err
 		}
 		code := resend.Code
-		if testMode {
-			d.log.Info("auth: test verification code", "phone", phone, "code", code, "hash", hash, "resend", true)
-		}
 
 		sentType := tg.AuthSentCodeTypeClass(&tg.AuthSentCodeTypeSMS{Length: len(code)})
 		channel := codeChannelSMS
@@ -313,9 +334,11 @@ func registerResendCodeHandler(d *Dispatcher) {
 				return nil, authErr(500, "INTERNAL")
 			}
 			sentType = &tg.AuthSentCodeTypeApp{Length: len(code)}
+		} else {
+			delivery.logCode(d.log, "login", code, true)
 		}
 		if err := st.SetCodeChannel(ctx, hash, channel); err != nil {
-			d.log.Warn("rpc: set code channel", "hash", hash, "err", err)
+			d.log.Warn("rpc: set code channel", "err", err)
 		}
 
 		out := &tg.AuthSentCode{
@@ -348,6 +371,15 @@ func registerCancelCodeHandler(d *Dispatcher) {
 		st, err := authStore(d)
 		if err != nil {
 			return nil, err
+		}
+		if handled, herr := d.tryCancelConfirmPhoneCode(ctx, st, req); handled {
+			if herr != nil {
+				return nil, herr
+			}
+			return &tg.BoolTrue{}, nil
+		}
+		if handled, out, err := d.tryManageLoginEmail(ctx, phone, hash, false); handled {
+			return out, err
 		}
 		storedPhone, err := canonicalCodePhone(ctx, st, hash, phone)
 		if err != nil {
@@ -485,12 +517,19 @@ func registerSignInHandler(d *Dispatcher) {
 		if !ok {
 			return nil, authErr(400, "BAD_REQUEST")
 		}
-		if _, ok := normalizePhone(req.PhoneNumber); !ok {
+		phone, ok := normalizePhone(req.PhoneNumber)
+		if !ok {
 			return nil, authErr(400, "PHONE_NUMBER_INVALID")
 		}
 		hash := req.PhoneCodeHash
 		if !validCodeHash(hash) {
 			return nil, authErr(400, "BAD_REQUEST")
+		}
+		if v, ok := req.GetEmailVerification(); ok {
+			if _, err := authStore(d); err != nil {
+				return nil, err
+			}
+			return d.signInEmail(ctx, phone, hash, emailVerificationDigits(v))
 		}
 		code, hasCode := req.GetPhoneCode()
 		if !hasCode || code == "" {
@@ -503,7 +542,7 @@ func registerSignInHandler(d *Dispatcher) {
 		}
 		storedPhone, err := st.PhoneForHash(ctx, hash)
 		if errors.Is(err, redis.Nil) || errors.Is(err, database.ErrCodeNotFound) {
-			return nil, authErr(400, "PHONE_CODE_EXPIRED")
+			return d.signInSignupPhone(ctx, phone, hash, code)
 		}
 		if err != nil {
 			return nil, err
@@ -526,19 +565,17 @@ func registerSignInHandler(d *Dispatcher) {
 
 		u, err := st.FindUserByPhone(ctx, storedPhone)
 		if errors.Is(err, sql.ErrNoRows) {
-			//fix: let signUp prove the verified hash, no long-lived session state
-			if err := st.MarkPendingSignup(ctx, hash, storedPhone); err != nil {
-				return nil, err
-			}
-			return &tg.AuthAuthorizationSignUpRequired{}, nil
+			return nil, errPhoneCodeExpired()
 		}
 		if err != nil {
 			return nil, err
 		}
-		if err := d.bindSessionUser(ctx, st, u); err != nil {
+		if state, err := d.loginDestination(ctx, u); err != nil {
 			return nil, err
+		} else if state.Email != "" {
+			return nil, errPhoneCodeExpired()
 		}
-		return d.authorizationFor(ctx, st, u), nil
+		return d.finishCodeLogin(ctx, st, u)
 	}); err != nil {
 		d.log.Warn("rpc: register signIn", "err", err)
 	}
@@ -559,7 +596,8 @@ func registerSignUpHandler(d *Dispatcher) {
 
 // shared by canonical auth.signUp and the d android private alia
 func (d *Dispatcher) handleSignUp(ctx context.Context, phoneNumber, phoneCodeHash, firstName, lastName string) (layerx.Out, error) {
-	if _, ok := normalizePhone(phoneNumber); !ok {
+	phone, ok := normalizePhone(phoneNumber)
+	if !ok {
 		return nil, authErr(400, "PHONE_NUMBER_INVALID")
 	}
 	first := strings.TrimSpace(firstName)
@@ -574,51 +612,44 @@ func (d *Dispatcher) handleSignUp(ctx context.Context, phoneNumber, phoneCodeHas
 		return nil, authErr(400, "BAD_REQUEST")
 	}
 
-	st, err := authStore(d)
+	if _, err := authStore(d); err != nil {
+		return nil, err
+	}
+	return d.signupWithEmail(ctx, phone, phoneCodeHash, first, last)
+}
+
+// Phone and email verification share the same password_pending gate.
+func (d *Dispatcher) finishCodeLogin(ctx context.Context, st *database.Store, u *database.User) (layerx.Out, error) {
+	return d.finishVerifiedLogin(ctx, st, u, nil)
+}
+
+func (d *Dispatcher) finishVerifiedLogin(ctx context.Context, st *database.Store, u *database.User, proof *database.LoginEmailProof) (layerx.Out, error) {
+	passwordNeeded, err := st.HasUserPassword(ctx, u.ID)
 	if err != nil {
+		d.log.Error("rpc: check user password", "user_id", u.ID, "err", err)
+		return nil, authErr(500, "AUTH_STORE_UNAVAILABLE")
+	}
+	if err := d.bindSessionWithProof(ctx, st, u, passwordNeeded, proof); err != nil {
 		return nil, err
 	}
-	pending, err := st.TakePendingSignup(ctx, phoneCodeHash)
-	if errors.Is(err, database.ErrCodeNotFound) {
-		return nil, authErr(400, "PHONE_CODE_EXPIRED")
-	}
-	if err != nil {
-		return nil, err
-	}
-	// signUp may carry a differently formatted phone; the verified hash phone is canonicalized
-	// before lookup/creation so formatting variants cannot create duplicate accounts.
-	if canonical, ok := normalizePhone(pending); ok {
-		pending = canonical
-	}
-	u, err := st.FindUserByPhone(ctx, pending)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	if u == nil {
-		u, err = st.CreateUser(ctx, pending, first, last)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := d.bindSessionUser(ctx, st, u); err != nil {
-		return nil, err
+	if passwordNeeded {
+		return nil, authErr(401, "SESSION_PASSWORD_NEEDED")
 	}
 	return d.authorizationFor(ctx, st, u), nil
 }
 
-// bind the auth key on this session to the user and remember who logged in
-func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u *database.User) error {
+// bind the auth key on this session to the user and remember who logged in.
+// passwordPending binds the auth key in the password_pending state: the user is
+// known but every business RPC stays unauthorized until 2FA passes.
+func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u *database.User, passwordPending bool) error {
+	return d.bindSessionWithProof(ctx, st, u, passwordPending, nil)
+}
+
+func (d *Dispatcher) bindSessionWithProof(ctx context.Context, st *database.Store, u *database.User, passwordPending bool, proof *database.LoginEmailProof) error {
 	sess := rpcSession(ctx)
 	if sess == nil || sess.AuthKey == nil {
 		return authErr(500, "INTERNAL")
 	}
-	if pack, code, ok := sessionLanguage(ctx); ok && code != "" {
-		if pack == "" {
-			pack = defaultLangPack
-		}
-		d.persistUserLanguage(u.ID, pack, code)
-	}
-
 	rawKeyHex := normalizeKeyHex(sess.AuthKey.AuthKeyIDHex())
 	perm := sess
 	//fix: login rides the temp key, persist the perm key it was bound to
@@ -650,21 +681,24 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 	}
 	deviceModel, systemVersion, appVersion, apiID := sess.DeviceInfo()
 	// 墓碑/归属校验与写入在同一事务内完成, 登录与并发吊销不会互相覆盖
-	bound, existed, err := st.BindLoginKey(ctx, database.Authorization{
-		AuthKeyID:     permKeyHex,
-		UserID:        u.ID,
-		Layer:         int(perm.Layer()),
-		DeviceModel:   sanitizeAuthorizationText(deviceModel, 128),
-		Platform:      authorizationPlatform(apiID),
-		SystemVersion: sanitizeAuthorizationText(systemVersion, 64),
-		APID:          int(apiID),
-		AppVersion:    sanitizeAuthorizationText(appVersion, 64),
-		IP:            sess.LastIP(),
-		TTLDays:       d.defaultTTLDays,
+	bound, existed, err := st.BindLoginKeyWithEmail(ctx, database.Authorization{
+		AuthKeyID:       permKeyHex,
+		UserID:          u.ID,
+		Layer:           int(perm.Layer()),
+		DeviceModel:     sanitizeAuthorizationText(deviceModel, 128),
+		Platform:        authorizationPlatform(apiID),
+		SystemVersion:   sanitizeAuthorizationText(systemVersion, 64),
+		APID:            int(apiID),
+		AppVersion:      sanitizeAuthorizationText(appVersion, 64),
+		IP:              sess.LastIP(),
+		PasswordPending: passwordPending,
+		TTLDays:         d.defaultTTLDays,
 	}, perm.AuthKey.AuthKey, perm.AuthKey.AuthKeyType, perm.ServerSalt(),
-		int(perm.AuthKey.ExpiresIn), perm.AuthKey.ExpiresAt)
+		int(perm.AuthKey.ExpiresIn), perm.AuthKey.ExpiresAt, proof)
 	if err != nil {
 		switch {
+		case errors.Is(err, database.ErrCodeNotFound):
+			return errPhoneCodeExpired()
 		case errors.Is(err, database.ErrAuthKeyRevoked):
 			d.log.Warn("rpc: login with revoked auth key", "auth_key_id", permKeyHex)
 			return authErr(401, "AUTH_KEY_UNREGISTERED")
@@ -676,7 +710,7 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 		return authErr(500, "AUTH_STORE_UNAVAILABLE")
 	}
 	hash := bound.Hash
-	if !existed {
+	if !existed && !passwordPending {
 		d.registerNewAuthorization(ctx, st, u.ID, permKeyHex)
 	}
 	//fix: 登录缓存以库为准, 防止并发撤销后 putAuthz 把已删授权又写回内存
@@ -684,14 +718,35 @@ func (d *Dispatcher) bindSessionUser(ctx context.Context, st *database.Store, u 
 	case lerr != nil:
 		//回读失败不能吞, 用刚写入的 hash 兜底, 否则登录成功后业务 RPC 全 401
 		d.log.Warn("rpc: read authorization after login", "user_id", u.ID, "err", lerr)
-		d.putAuthz(permKeyHex, authzEntry{userID: u.ID, hash: hash})
+		d.putAuthz(permKeyHex, authzEntry{userID: u.ID, hash: hash, passwordPending: passwordPending})
 	case found && row.UserID == u.ID:
-		d.putAuthz(permKeyHex, authzEntry{userID: row.UserID, hash: row.Hash})
+		d.putAuthz(permKeyHex, authzEntry{userID: row.UserID, hash: row.Hash, passwordPending: row.PasswordPending})
 	}
 	d.log.Debug("rpc: login bound authorization", "user_id", u.ID, "auth_key_id", permKeyHex, "hash", hash,
 		"device", sanitizeAuthorizationText(deviceModel, 128), "platform", authorizationPlatform(apiID),
-		"app_version", sanitizeAuthorizationText(appVersion, 64), "api_id", apiID)
+		"app_version", sanitizeAuthorizationText(appVersion, 64), "api_id", apiID, "password_pending", passwordPending)
 
+	if passwordPending {
+		// Login is not complete until auth.checkPassword passes: the session is
+		// not bound to any user (like the reference flow, bindSessionUser(0)),
+		// so every business RPC and presence stays unauthorized. The user is
+		// resolved from the password_pending authorization row only.
+		if st.Redis != nil {
+			_ = st.Redis.Del(ctx, "auth:incomplete_login_notice:"+permKeyHex).Err()
+		}
+		perm.SetUserID(0)
+		if sess != perm {
+			sess.SetUserID(0)
+		}
+		return nil
+	}
+	// Only a completed login may persist the session language for the user.
+	if pack, code, ok := sessionLanguage(ctx); ok && code != "" {
+		if pack == "" {
+			pack = defaultLangPack
+		}
+		d.persistUserLanguage(u.ID, pack, code)
+	}
 	perm.SetUserID(u.ID)
 	if sess != perm {
 		sess.SetUserID(u.ID)

@@ -92,8 +92,8 @@ func TestAuthSendCodeNotifiesExistingDevice(t *testing.T) {
 	if msg.FromID != OfficialUserID || msg.ToID != u.ID {
 		t.Fatalf("message participants = %d -> %d", msg.FromID, msg.ToID)
 	}
-	wantText := "Login code: 22222. Do not give this code to anyone, even if they say they are from Telegram!\n\n" +
-		"❗️This code can be used to log in to your Telegram account. We never ask it for anything else.\n\n" +
+	wantText := "Login code: 22222. Do not give this code to anyone, even if they say they are from BaiGram!\n\n" +
+		"❗️This code can be used to log in to your BaiGram account. We never ask it for anything else.\n\n" +
 		"If you didn't request this code by trying to log in on another device, simply ignore this message."
 	if msg.Text != wantText {
 		t.Fatalf("login code text mismatch:\n got: %q\nwant: %q", msg.Text, wantText)

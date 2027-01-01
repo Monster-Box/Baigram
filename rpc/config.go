@@ -20,6 +20,7 @@ var (
 	configTestMode     = false
 	configMePrefix     = "https://mepage.tv11.us/"
 	configInvitePrefix = "https://mepage.tv11.us/+"
+	configLinkBase     = "https://mepage.tv11.us"
 	configCountryCode  = "US"
 )
 
@@ -55,6 +56,24 @@ func SetInvitePrefix(prefix string) {
 	configMu.Lock()
 	configInvitePrefix = prefix + "/+"
 	configMu.Unlock()
+}
+
+// SetLinkBase sets the public link base (LINK) used in service message links
+// such as confirmphone.
+func SetLinkBase(prefix string) {
+	prefix = strings.TrimRight(strings.TrimSpace(prefix), "/+")
+	if prefix == "" {
+		return
+	}
+	configMu.Lock()
+	configLinkBase = prefix
+	configMu.Unlock()
+}
+
+func linkBase() string {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return configLinkBase
 }
 
 func invitePrefix() string {

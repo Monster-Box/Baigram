@@ -156,8 +156,13 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			id BIGINT PRIMARY KEY AUTO_INCREMENT,
 			phone VARCHAR(32) NOT NULL UNIQUE,
 			username VARCHAR(64) DEFAULT NULL,
+			login_email VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
+			login_email_version BIGINT NOT NULL DEFAULT 0,
+			login_email_reset_at BIGINT NOT NULL DEFAULT 0,
+			login_email_reset_for BINARY(32) DEFAULT NULL,
 			access_hash BIGINT NOT NULL DEFAULT 0,
 			UNIQUE KEY uk_username (username),
+			UNIQUE KEY uk_login_email (login_email),
 			first_name VARCHAR(128) NOT NULL DEFAULT '',
 			last_name VARCHAR(128) NOT NULL DEFAULT '',
 			bio VARCHAR(140) NOT NULL DEFAULT '',
@@ -171,6 +176,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			premium TINYINT NOT NULL DEFAULT 0,
 			profile_photo_thumb MEDIUMBLOB DEFAULT NULL,
 			last_seen_at BIGINT NOT NULL DEFAULT 0,
+			deleted_at BIGINT NOT NULL DEFAULT 0,
+			deletion_source VARCHAR(32) NOT NULL DEFAULT '',
+			deletion_reason VARCHAR(1024) NOT NULL DEFAULT '',
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -237,6 +245,15 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			granted_at INT NOT NULL,
 			PRIMARY KEY (user_id, chat_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS basic_group_read_events (
+			group_id BIGINT NOT NULL,
+			user_id BIGINT NOT NULL,
+			max_id BIGINT NOT NULL,
+			read_at INT NOT NULL,
+			PRIMARY KEY (group_id, user_id, max_id),
+			KEY idx_group_read_at (group_id, read_at),
+			KEY idx_read_at (read_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS auth_keys (
 			auth_key_id VARCHAR(32) PRIMARY KEY,
 			auth_key BLOB NOT NULL,
@@ -268,6 +285,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			app_version VARCHAR(64) NOT NULL DEFAULT '',
 			ip VARCHAR(64) NOT NULL DEFAULT '',
 			password_pending TINYINT(1) NOT NULL DEFAULT 0,
+			pending_cancelled TINYINT(1) NOT NULL DEFAULT 0,
 			encrypted_requests_disabled TINYINT(1) NOT NULL DEFAULT 0,
 			call_requests_disabled TINYINT(1) NOT NULL DEFAULT 0,
 			unconfirmed TINYINT(1) NOT NULL DEFAULT 0,
@@ -294,6 +312,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			date INT NOT NULL,
 			silent TINYINT NOT NULL DEFAULT 0,
 			random_id BIGINT DEFAULT NULL,
+			reply_markup MEDIUMBLOB DEFAULT NULL,
 			KEY idx_from (from_id, id),
 			KEY idx_to (to_id, id),
 			UNIQUE KEY uk_from_random (from_id, random_id)
@@ -383,6 +402,16 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			created_at BIGINT NOT NULL DEFAULT 0,
 			UNIQUE KEY uk_admin_username (username)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS otp_webhook_settings (
+			id TINYINT PRIMARY KEY,
+			enabled TINYINT(1) NOT NULL DEFAULT 0,
+			endpoint VARCHAR(2048) NOT NULL DEFAULT '',
+			signing_secret VARBINARY(512) NOT NULL DEFAULT '',
+			timeout_seconds SMALLINT UNSIGNED NOT NULL DEFAULT 5,
+			revision BIGINT NOT NULL DEFAULT 0,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`INSERT IGNORE INTO otp_webhook_settings (id) VALUES (1)`,
 		`CREATE TABLE IF NOT EXISTS admin_audit_logs (
 			id BIGINT PRIMARY KEY AUTO_INCREMENT,
 			admin_id BIGINT NOT NULL DEFAULT 0,
@@ -431,6 +460,42 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			PRIMARY KEY (user_id, document_id),
 			KEY idx_saved_music_order (user_id, sort_order)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS user_passwords (
+			user_id BIGINT PRIMARY KEY,
+			has_password TINYINT(1) NOT NULL DEFAULT 0,
+			srp_id BIGINT NOT NULL DEFAULT 0,
+			srp_verifier VARBINARY(256) NOT NULL DEFAULT '',
+			srp_b VARBINARY(256) NOT NULL DEFAULT '',
+			srp_b_secret VARBINARY(256) NOT NULL DEFAULT '',
+			current_salt1 VARBINARY(64) NOT NULL DEFAULT '',
+			current_salt2 VARBINARY(64) NOT NULL DEFAULT '',
+			current_g INT NOT NULL DEFAULT 0,
+			current_p VARBINARY(256) NOT NULL DEFAULT '',
+			hint VARCHAR(255) NOT NULL DEFAULT '',
+			recovery_email VARCHAR(255) NOT NULL DEFAULT '',
+			email_confirmed TINYINT(1) NOT NULL DEFAULT 0,
+			email_unconfirmed_pattern VARCHAR(255) NOT NULL DEFAULT '',
+			pending_reset_date INT NOT NULL DEFAULT 0,
+			reset_message_id BIGINT NOT NULL DEFAULT 0,
+			enabled_notice_pending TINYINT(1) NOT NULL DEFAULT 0,
+			secure_random VARBINARY(256) NOT NULL DEFAULT '',
+			password_changed_at BIGINT NOT NULL DEFAULT 0,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS account_deletion_requests (
+			id BIGINT PRIMARY KEY AUTO_INCREMENT,
+			user_id BIGINT NOT NULL,
+			requester_auth_key_id VARCHAR(64) NOT NULL DEFAULT '',
+			state VARCHAR(16) NOT NULL DEFAULT 'pending',
+			reason VARCHAR(1024) NOT NULL DEFAULT '',
+			confirm_hash_digest VARBINARY(32) NOT NULL,
+			requested_at BIGINT NOT NULL,
+			execute_at BIGINT NOT NULL,
+			completed_at BIGINT NOT NULL DEFAULT 0,
+			message_id BIGINT NOT NULL DEFAULT 0,
+			KEY idx_user_state (user_id, state),
+			KEY idx_state_execute (state, execute_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range schema {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -465,12 +530,18 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE basic_group_members ADD KEY idx_invite_key (chat_id, invite_key, joined_at)`,
 		`ALTER TABLE basic_group_members ADD COLUMN rank_title VARCHAR(64) NOT NULL DEFAULT ''`,
 		`ALTER TABLE basic_group_invites ADD COLUMN request_needed TINYINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE basic_group_read_events ADD KEY idx_read_at (read_at), ALGORITHM=INPLACE, LOCK=NONE`,
 		`ALTER TABLE photos ADD COLUMN sizes JSON DEFAULT NULL`,
 		`ALTER TABLE photos ADD COLUMN thumb MEDIUMBLOB DEFAULT NULL`,
 		`ALTER TABLE photos ADD KEY idx_owner_date (owner_id, deleted_at, date, id)`,
 		`ALTER TABLE users ADD COLUMN profile_photo_thumb MEDIUMBLOB DEFAULT NULL`,
 		`ALTER TABLE users ADD COLUMN access_hash BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD UNIQUE KEY uk_username (username)`,
+		`ALTER TABLE users ADD COLUMN login_email VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL`,
+		`ALTER TABLE users ADD COLUMN login_email_version BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN login_email_reset_at BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN login_email_reset_for BINARY(32) DEFAULT NULL`,
+		`ALTER TABLE users ADD UNIQUE KEY uk_login_email (login_email)`,
 		`ALTER TABLE messages ADD COLUMN service_action BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN action_int INT NOT NULL DEFAULT 0`,
 		`ALTER TABLE messages ADD COLUMN action_long BIGINT NOT NULL DEFAULT 0`,
@@ -481,6 +552,16 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE contact_avatars ADD KEY idx_photo (photo_id)`,
 		`ALTER TABLE authorizations ADD KEY idx_ttl (ttl_days, active_at)`,
 		`ALTER TABLE temp_key_bindings ADD KEY idx_perm (perm_auth_key_id)`,
+		`ALTER TABLE messages ADD COLUMN reply_markup MEDIUMBLOB DEFAULT NULL`,
+		`ALTER TABLE user_passwords ADD COLUMN reset_message_id BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE user_passwords ADD COLUMN enabled_notice_pending TINYINT(1) NOT NULL DEFAULT 0`,
+		`ALTER TABLE user_passwords ADD COLUMN password_changed_at BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE account_deletion_requests ADD COLUMN message_id BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE authorizations ADD COLUMN pending_cancelled TINYINT(1) NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN deleted_at BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN deletion_source VARCHAR(32) NOT NULL DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN deletion_reason VARCHAR(1024) NOT NULL DEFAULT ''`,
+		`ALTER TABLE users MODIFY COLUMN deletion_reason VARCHAR(1024) NOT NULL DEFAULT ''`,
 	}
 	for _, ddl := range columns {
 		if err := s.addColumn(ctx, ddl); err != nil {

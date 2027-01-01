@@ -100,6 +100,13 @@ func (c *contactsCache) invalidate(ids ...int64) {
 	c.mu.Unlock()
 }
 
+func (c *contactsCache) invalidateAll() {
+	c.mu.Lock()
+	c.epoch++
+	c.items = make(map[int64]contactsCacheEntry)
+	c.mu.Unlock()
+}
+
 func (c *contactsCache) pruneLocked() {
 	now := time.Now()
 	for k, e := range c.items {

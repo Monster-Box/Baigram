@@ -86,6 +86,11 @@ func TestAuthCodeFlow(t *testing.T) {
 			"auth:sendcode:ip:unknown", "auth:sendcode:global").Err()
 	}()
 
+	// Phone-only challenges still log in an existing account without a
+	// login email. They can no longer create an account on their own.
+	if _, err := st.CreateUser(t.Context(), canonical, "Test", "User"); err != nil {
+		t.Fatal(err)
+	}
 	sent, ok := callAuthRPC(t, d, &tg.AuthSendCodeRequest{
 		PhoneNumber: phone, APIID: 17349, APIHash: "test",
 	}).(*tg.AuthSentCode)
@@ -102,23 +107,15 @@ func TestAuthCodeFlow(t *testing.T) {
 		t.Fatalf("test code was not printed in the log: %s", logs.String())
 	}
 
-	//new phone: code is 22222 in test mode, then signup with names
-	if _, ok := callAuthRPC(t, d, &tg.AuthSignInRequest{
+	auth, ok := callAuthRPC(t, d, &tg.AuthSignInRequest{
 		PhoneNumber: phone, PhoneCodeHash: sent.PhoneCodeHash, PhoneCode: "22222",
-	}).(*tg.AuthAuthorizationSignUpRequired); !ok {
-		t.Fatal("new phone should require signUp")
-	}
-
-	auth, ok := callAuthRPC(t, d, &tg.AuthSignUpRequest{
-		PhoneNumber: phone, PhoneCodeHash: sent.PhoneCodeHash,
-		FirstName: "Test", LastName: "User",
 	}).(*tg.AuthAuthorization)
 	if !ok {
-		t.Fatal("signUp should return auth.authorization")
+		t.Fatal("existing phone should return auth.authorization")
 	}
 	user, ok := auth.User.(*tg.User)
 	if !ok || user.ID <= 0 || user.FirstName != "Test" || user.LastName != "User" {
-		t.Fatalf("bad user from signUp: %#v", auth.User)
+		t.Fatalf("bad user from signIn: %#v", auth.User)
 	}
 	t.Cleanup(func() {
 		_, _ = st.DB.ExecContext(context.Background(), `DELETE FROM revoked_auth_keys WHERE user_id=?`, user.ID)
@@ -167,21 +164,14 @@ func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 			"auth:sendcode:ip:unknown", "auth:sendcode:global").Err()
 	}()
 
-	sent, ok := callAuthRPC(t, d, &tg.AuthSendCodeRequest{
-		PhoneNumber: phone, APIID: 17349, APIHash: "test",
-	}).(*tg.AuthSentCode)
-	if !ok || sent.PhoneCodeHash == "" {
-		t.Fatalf("sendCode failed: %#v", sent)
-	}
-
-	if _, ok := callAuthRPC(t, d, &tg.AuthSignInRequest{
-		PhoneNumber: normalized, PhoneCodeHash: sent.PhoneCodeHash, PhoneCode: "22222",
-	}).(*tg.AuthAuthorizationSignUpRequired); !ok {
-		t.Fatal("signIn with normalized phone should require signUp")
-	}
-
-	auth, ok := callAuthRPC(t, d, &tg.AuthSignUpRequest{
-		PhoneNumber: normalized, PhoneCodeHash: sent.PhoneCodeHash,
+	sess := newAuthTestSession(t)
+	sender := &testEmailSender{}
+	d.SetEmailDelivery(EmailDelivery{LoginEnabled: true, RequireSetup: true, Sender: sender})
+	sign := signupPhoneChallenge(t, d, sess, phone, normalized+"@example.invalid", func() string { return sender.last.Code })
+	sign.PhoneNumber = normalized
+	emailRPC(t, d, sess, layerx.SymAuthSignIn, sign, &tg.AuthAuthorizationSignUpRequired{})
+	auth, ok := callRPCAs(t, d, sess, &tg.AuthSignUpRequest{
+		PhoneNumber: normalized, PhoneCodeHash: sign.PhoneCodeHash,
 		FirstName: "Format", LastName: "Test",
 	}).(*tg.AuthAuthorization)
 	if !ok {
@@ -205,13 +195,15 @@ func TestAuthCodeFlowPhoneFormatMismatch(t *testing.T) {
 		t.Fatalf("formatted phone alias should not create a separate row: %+v", raw)
 	}
 
-	_, secondHash, err := st.SaveCode(ctx, phone, true)
-	if err != nil {
-		t.Fatalf("issue second hash: %v", err)
+	if err := st.Redis.Del(ctx, "auth:sendcode:phone:"+normalized).Err(); err != nil {
+		t.Fatal(err)
 	}
-	again, ok := callAuthRPC(t, d, &tg.AuthSignInRequest{
-		PhoneNumber: normalized, PhoneCodeHash: secondHash, PhoneCode: "22222",
-	}).(*tg.AuthAuthorization)
+	againSess := newAuthTestSession(t)
+	var second tg.AuthSentCode
+	emailRPC(t, d, againSess, layerx.SymAuthSendCode, &tg.AuthSendCodeRequest{
+		PhoneNumber: phone, APIID: 17349, APIHash: "test",
+	}, &second)
+	again, ok := callRPCAs(t, d, againSess, emailSignIn(normalized, second.PhoneCodeHash, sender.last.Code)).(*tg.AuthAuthorization)
 	if !ok {
 		t.Fatal("existing phone should log in with normalized phone")
 	}

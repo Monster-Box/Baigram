@@ -18,7 +18,7 @@ func (s *Store) AdminSearchUsers(ctx context.Context, q string, limit, offset in
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT id, phone, COALESCE(username,''), access_hash, first_name, last_name, bio,
 		       birthday_day, birthday_month, birthday_year, profile_photo_id,
-		       profile_photo_dc, profile_photo_thumb, last_seen_at, created_at, premium
+		       profile_photo_dc, profile_photo_thumb, last_seen_at, created_at, premium, deleted_at
 		FROM users
 		WHERE CAST(id AS CHAR) = ?
 		   OR phone LIKE ?
@@ -34,11 +34,13 @@ func (s *Store) AdminSearchUsers(ctx context.Context, q string, limit, offset in
 	out := make([]User, 0, limit)
 	for rows.Next() {
 		var u User
+		var deletedAt int64
 		if err := rows.Scan(&u.ID, &u.Phone, &u.Username, &u.AccessHash, &u.FirstName,
 			&u.LastName, &u.Bio, &u.BirthdayDay, &u.BirthdayMonth, &u.BirthdayYear,
-			&u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt, &u.Premium); err != nil {
+			&u.ProfilePhotoID, &u.ProfilePhotoDC, &u.ProfilePhotoThumb, &u.LastSeenAt, &u.CreatedAt, &u.Premium, &deletedAt); err != nil {
 			return nil, err
 		}
+		u.Deleted = deletedAt != 0
 		out = append(out, u)
 	}
 	return out, rows.Err()

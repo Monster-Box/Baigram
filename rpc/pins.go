@@ -81,6 +81,12 @@ func (c *pinCache) invalidate(ownerID, peerID int64) {
 	c.mu.Unlock()
 }
 
+func (c *pinCache) invalidateAll() {
+	c.mu.Lock()
+	c.items = make(map[convKey]pinCacheEntry)
+	c.mu.Unlock()
+}
+
 func (c *pinCache) pruneLocked() {
 	now := time.Now()
 	for k, e := range c.items {

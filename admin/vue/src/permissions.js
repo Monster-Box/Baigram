@@ -24,6 +24,12 @@ export const navigation = [
     permission: 'auth_reports',
   },
   {
+    path: '/otp-webhook',
+    title: 'Webhook',
+    icon: 'Message',
+    permission: 'otp_webhook',
+  },
+  {
     path: '/wallpapers',
     title: '默认壁纸',
     icon: 'Picture',

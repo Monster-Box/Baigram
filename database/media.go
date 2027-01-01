@@ -39,6 +39,9 @@ type MessageEditFlags struct {
 	MediaKind  string
 	MediaID    int64
 	MediaFlags int
+	// SetReplyMarkup replaces the message's reply markup (nil clears it).
+	SetReplyMarkup bool
+	ReplyMarkup    []byte
 }
 
 var basicGroupMediaVisibility = basicGroupVisibleFilter("m")

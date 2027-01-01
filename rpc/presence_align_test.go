@@ -333,7 +333,7 @@ func TestPresenceLoginBindsConnUser(t *testing.T) {
 
 	ctx := withRPCSession(context.Background(), sess)
 	ctx = withPresenceSession(ctx, sess, &mtp.Envelope{SessionID: 55})
-	if err := d.bindSessionUser(ctx, st, user); err != nil {
+	if err := d.bindSessionUser(ctx, st, user, false); err != nil {
 		t.Fatalf("bindSessionUser: %v", err)
 	}
 	if calls == 0 || gotUser != user.ID || gotKey != keyHex || gotSession != 55 {
