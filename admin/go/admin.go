@@ -165,6 +165,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/admin/api/v1/wallpapers/", s.guard("wallpapers", s.handleWallPaperByID))
 	s.mux.HandleFunc("/admin/api/v1/call-ratings", s.guard("calls", s.handleCallRatings)) //calls路由
 	s.mux.HandleFunc("/admin/api/v1/auth-delivery-reports", s.guard("auth_reports", s.handleAuthDeliveryReports))
+	s.mux.HandleFunc("/admin/api/v1/otp-webhook", s.guard("otp_webhook", s.handleOTPWebhook))
 	s.mux.HandleFunc("/admin/api/v1/permissions", s.guard("admins", s.handlePermissionModules))
 	s.mux.HandleFunc("/admin/api/", func(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, http.StatusNotFound, "not found")

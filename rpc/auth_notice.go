@@ -15,15 +15,20 @@ import (
 	"github.com/Monster-Box/Baigram/mtp"
 )
 
-const (
-	loginCodeNoticeTemplate = "Login code: %s. Do not give this code to anyone, even if they say they are from Telegram!\n\n" +
-		"❗️This code can be used to log in to your Telegram account. We never ask it for anything else.\n\n" +
-		"If you didn't request this code by trying to log in on another device, simply ignore this message."
+const loginCodeNoticeTemplate = "Login code: %s. Do not give this code to anyone, even if they say they are from %s!\n\n" +
+	"❗️This code can be used to log in to your %s account. We never ask it for anything else.\n\n" +
+	"If you didn't request this code by trying to log in on another device, simply ignore this message."
 
+const (
 	newLoginNoticeTemplate = "New login. Dear %s, we detected a login into your account from a new device on %s.\n\n" +
 		"Device: %s\nLocation: %s\n\n" +
 		"If this wasn't you, you can terminate that session in Settings > Devices (or Privacy & Security > Active Sessions).\n\n" +
 		"If you think that somebody logged in to your account against your will, you can enable Two-Step Verification in Privacy and Security settings."
+
+	incompleteLoginNoticeTemplate = "Incomplete login attempt. Dear %s, we detected an attempt to log into your account from a new device on %s.\n\n" +
+		"Device: %s\nLocation: %s\n\n" +
+		"Nobody gained access to your chats because the login was not completed. The code was entered correctly, but no correct password was given.\n\n" +
+		"If this wasn't you, you can terminate the incomplete login in Settings > Devices (or Privacy & Security > Active Sessions)."
 
 	newLoginTimeLayout = "02/01/2006 at 15:04:05 UTC"
 )
@@ -48,6 +53,21 @@ func boldEntityFor(text, phrase, bold string) (tg.MessageEntityClass, bool) {
 	return &tg.MessageEntityBold{Offset: noticeUTF16Len(text[:start]), Length: noticeUTF16Len(bold)}, true
 }
 
+// messageURLEntity returns a clickable URL entity covering phrase in text.
+func messageURLEntity(text, phrase string) (tg.MessageEntityClass, bool) {
+	if phrase == "" {
+		return nil, false
+	}
+	idx := strings.Index(text, phrase)
+	if idx < 0 {
+		return nil, false
+	}
+	return &tg.MessageEntityURL{
+		Offset: noticeUTF16Len(text[:idx]),
+		Length: noticeUTF16Len(phrase),
+	}, true
+}
+
 func messageEntitiesFor(text string, pairs [][2]string) []tg.MessageEntityClass {
 	out := make([]tg.MessageEntityClass, 0, len(pairs))
 	for _, p := range pairs {
@@ -58,8 +78,8 @@ func messageEntitiesFor(text string, pairs [][2]string) []tg.MessageEntityClass 
 	return out
 }
 
-func loginCodeNotice(code string) (string, []tg.MessageEntityClass) {
-	text := fmt.Sprintf(loginCodeNoticeTemplate, code)
+func loginCodeNotice(name, code string) (string, []tg.MessageEntityClass) {
+	text := fmt.Sprintf(loginCodeNoticeTemplate, code, name, name)
 	ents := messageEntitiesFor(text, [][2]string{
 		{"Login code:", "Login code:"},
 		{"Do not give", "not"},
@@ -158,6 +178,11 @@ func (d *Dispatcher) ensureOfficialUser(ctx context.Context, st *database.Store)
 // logins) never sees it. When visibleFor is nil it is visible to all devices.
 func (d *Dispatcher) sendOfficialMessage(ctx context.Context, st *database.Store, toID int64, text string,
 	ents []tg.MessageEntityClass, visibleFor []string) (*database.Message, int, error) {
+	return d.sendOfficialMessageWithMarkup(ctx, st, toID, text, ents, nil, visibleFor)
+}
+
+func (d *Dispatcher) sendOfficialMessageWithMarkup(ctx context.Context, st *database.Store, toID int64, text string,
+	ents []tg.MessageEntityClass, markup []byte, visibleFor []string) (*database.Message, int, error) {
 	if err := d.ensureOfficialUser(ctx, st); err != nil {
 		return nil, 0, err
 	}
@@ -185,6 +210,7 @@ func (d *Dispatcher) sendOfficialMessage(ctx context.Context, st *database.Store
 		Text:               text,
 		Date:               int(time.Now().Unix()),
 		Entities:           raw,
+		ReplyMarkup:        markup,
 		VisibleForAuthKeys: keys,
 	})
 	if err != nil {
@@ -212,8 +238,60 @@ func (d *Dispatcher) sendOfficialMessage(ctx context.Context, st *database.Store
 }
 
 func (d *Dispatcher) sendLoginCodeNotice(ctx context.Context, st *database.Store, userID int64, code string) error {
-	text, ents := loginCodeNotice(code)
+	text, ents := loginCodeNotice(officialDisplayName(ctx, st), code)
 	_, _, err := d.sendOfficialMessage(ctx, st, userID, text, ents, nil)
+	return err
+}
+
+// sendIncompleteLoginNotice informs the account's other already-authorized
+// devices that a login entered the correct code but stopped at the 2FA
+// password step. The incomplete login stays listed in the device list until
+// it is terminated or expires.
+func (d *Dispatcher) sendIncompleteLoginNotice(ctx context.Context, st *database.Store, u *database.User, a database.Authorization) error {
+	key := normalizeKeyHex(a.AuthKeyID)
+	if u == nil || key == "" {
+		return nil
+	}
+	auths, err := st.ListAuthorizations(ctx, u.ID, 1000)
+	if err != nil {
+		return err
+	}
+	visible := make([]string, 0, len(auths))
+	for _, other := range auths {
+		if otherKey := normalizeKeyHex(other.AuthKeyID); otherKey != "" && otherKey != key && !other.PasswordPending {
+			visible = append(visible, otherKey)
+		}
+	}
+	if len(visible) == 0 {
+		return nil
+	}
+	// Claim the per-incomplete-login notice slot only when there is at least
+	// one device to notify, so logout/expiry paths share one dedupe rule.
+	if st.Redis != nil {
+		noticeTTL := database.PendingAuthorizationTTL + time.Hour
+		ok, rerr := st.Redis.SetNX(ctx, "auth:incomplete_login_notice:"+key, "1", noticeTTL).Result()
+		if rerr != nil {
+			d.log.Warn("rpc: claim incomplete login notice", "err", rerr)
+		} else if !ok {
+			return nil
+		}
+	}
+	at := a.CreatedAt
+	if at.IsZero() {
+		at = time.Now()
+	}
+	text := fmt.Sprintf(incompleteLoginNoticeTemplate,
+		newLoginDisplayName(u),
+		at.UTC().Format(newLoginTimeLayout),
+		newLoginDeviceLabel(a),
+		d.newLoginLocationLabel(a.IP),
+	)
+	ents := messageEntitiesFor(text, [][2]string{
+		{"Incomplete login attempt.", "Incomplete login attempt."},
+		{"Settings > Devices", "Settings > Devices"},
+		{"Privacy & Security > Active Sessions", "Privacy & Security > Active Sessions"},
+	})
+	_, _, err = d.sendOfficialMessage(ctx, st, u.ID, text, ents, visible)
 	return err
 }
 
@@ -230,7 +308,7 @@ func (d *Dispatcher) sendNewLoginNotice(ctx context.Context, st *database.Store,
 	// the device that just logged in and every later device are excluded.
 	visible := make([]string, 0, len(auths))
 	for _, other := range auths {
-		if otherKey := normalizeKeyHex(other.AuthKeyID); otherKey != "" && otherKey != key {
+		if otherKey := normalizeKeyHex(other.AuthKeyID); otherKey != "" && otherKey != key && !other.PasswordPending {
 			visible = append(visible, otherKey)
 		}
 	}

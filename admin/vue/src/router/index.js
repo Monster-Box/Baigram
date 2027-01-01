@@ -10,6 +10,7 @@ import DefaultWallpapers from '../views/DefaultWallpapers.vue'
 import Users from '../views/Users.vue'
 import CallRatings from '../views/CallRatings.vue'
 import AuthReports from '../views/AuthReports.vue'
+import OTPWebhook from '../views/OTPWebhook.vue'
 
 const routes = [
   { path: '/', redirect: '/home' },
@@ -60,6 +61,12 @@ const routes = [
     name: 'auth-reports',
     component: AuthReports,
     meta: { title: '验证码上报', permission: 'auth_reports' },
+  },
+  {
+    path: '/otp-webhook',
+    name: 'otp-webhook',
+    component: OTPWebhook,
+    meta: { title: '邮箱验证码 Webhook', permission: 'otp_webhook' },
   },
   { path: '/:pathMatch(.*)*', redirect: '/home' },
 ]

@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/redis/go-redis/v9"
+	"strconv"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // code ttl 5mins
@@ -65,6 +67,56 @@ func validPhoneKey(phone string) bool {
 
 func (s *Store) AllowSendCode(ctx context.Context, phone, ip string) error {
 	return s.allowSendCode(ctx, "auth:sendcode:phone:"+phone, phone, ip)
+}
+
+const (
+	passwordRecoveryCodePerUserPerHour = 5
+	passwordRecoveryCodePerIPPerHour   = 10
+	confirmPhoneCodePerUserPerHour     = 5
+	confirmPhoneCodePerIPPerHour       = 10
+)
+
+// allowScopedCode limits how often a 2FA-related code can be issued per user
+// and per IP. Unlike AllowSendCode there is no phone cooldown; the counters are
+// fixed one-hour windows.
+func (s *Store) allowScopedCode(ctx context.Context, scope string, userID int64, ip string, limitUser, limitIP int64) error {
+	if s.Redis == nil {
+		return nil
+	}
+	script := redis.NewScript(incrWithTTLLua)
+	window := int64(time.Hour / time.Second)
+	if userID > 0 && limitUser > 0 {
+		n, err := script.Run(ctx, s.Redis, []string{"auth:" + scope + ":user:" + strconv.FormatInt(userID, 10)},
+			window, limitUser).Int()
+		if err != nil {
+			return fmt.Errorf("redis %s user limit: %w", scope, err)
+		}
+		if int64(n) > limitUser {
+			return ErrSendCodeFlood
+		}
+	}
+	if ip != "" && limitIP > 0 {
+		n, err := script.Run(ctx, s.Redis, []string{"auth:" + scope + ":ip:" + ip}, window, limitIP).Int()
+		if err != nil {
+			return fmt.Errorf("redis %s ip limit: %w", scope, err)
+		}
+		if int64(n) > limitIP {
+			return ErrSendCodeFlood
+		}
+	}
+	return nil
+}
+
+// AllowPasswordRecoveryCode limits auth.requestPasswordRecovery per user/IP.
+func (s *Store) AllowPasswordRecoveryCode(ctx context.Context, userID int64, ip string) error {
+	return s.allowScopedCode(ctx, "password_recovery", userID, ip,
+		passwordRecoveryCodePerUserPerHour, passwordRecoveryCodePerIPPerHour)
+}
+
+// AllowConfirmPhoneCode limits account.sendConfirmPhoneCode per user/IP.
+func (s *Store) AllowConfirmPhoneCode(ctx context.Context, userID int64, ip string) error {
+	return s.allowScopedCode(ctx, "confirm_phone", userID, ip,
+		confirmPhoneCodePerUserPerHour, confirmPhoneCodePerIPPerHour)
 }
 
 // AllowResendCode applies the per-IP/global counters without the phone cooldown

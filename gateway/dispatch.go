@@ -624,6 +624,12 @@ func (d *v1Dispatch) pushToUserExceptSession(userID int64, authKeyIDHex string, 
 	return d.pushTargets(userID, nil, nil, exclude, obj)
 }
 
+type pushTarget struct {
+	conn      *Conn
+	authKeyID string
+	sessionID int64
+}
+
 func (d *v1Dispatch) pushTargets(userID int64, keys []string, sessionFilter *int64, exclude *sessionKey, obj bin.Object) int {
 	if obj == nil {
 		return 0
@@ -640,13 +646,8 @@ func (d *v1Dispatch) pushTargets(userID int64, keys []string, sessionFilter *int
 			return 0
 		}
 	}
-	type target struct {
-		conn      *Conn
-		authKeyID string
-		sessionID int64
-	}
 	d.ownerMu.Lock()
-	targets := make([]target, 0, 4)
+	targets := make([]pushTarget, 0, 4)
 	for _, conn := range d.userConns[userID] {
 		key := conn.ownerKey
 		if key == (sessionKey{}) {
@@ -655,10 +656,33 @@ func (d *v1Dispatch) pushTargets(userID int64, keys []string, sessionFilter *int
 		if sessionFilter != nil && key.SessionID != *sessionFilter {
 			continue
 		}
-		targets = append(targets, target{conn: conn, authKeyID: key.AuthKeyID, sessionID: key.SessionID})
+		targets = append(targets, pushTarget{conn: conn, authKeyID: key.AuthKeyID, sessionID: key.SessionID})
 	}
 	d.ownerMu.Unlock()
+	return d.sendPushTargets(userID, targets, filter, exclude, obj, true)
+}
 
+// pushToSessionKey sends obj to one session identified by its auth key and
+// session id regardless of the session's user binding (used for pending QR
+// logins that must be notified before 2FA completes).
+func (d *v1Dispatch) pushToSessionKey(authKeyIDHex string, sessionID int64, obj bin.Object) int {
+	key := sessionKey{AuthKeyID: strings.ToLower(strings.TrimSpace(authKeyIDHex)), SessionID: sessionID}
+	if key.AuthKeyID == "" || obj == nil {
+		return 0
+	}
+	d.ownerMu.Lock()
+	conn := d.owners[key]
+	d.ownerMu.Unlock()
+	if conn == nil {
+		return 0
+	}
+	return d.sendPushTargets(0, []pushTarget{{conn: conn, authKeyID: key.AuthKeyID, sessionID: sessionID}}, nil, nil, obj, false)
+}
+
+func (d *v1Dispatch) sendPushTargets(userID int64, targets []pushTarget, filter map[string]struct{}, exclude *sessionKey, obj bin.Object, requireUser bool) int {
+	if obj == nil || len(targets) == 0 {
+		return 0
+	}
 	encoded := make(map[layerx.Layer][]byte, 2)
 	sent := 0
 	for _, t := range targets {
@@ -667,7 +691,10 @@ func (d *v1Dispatch) pushTargets(userID int64, keys []string, sessionFilter *int
 			continue
 		}
 		sess, err := d.sessions.GetSessionByAuthKeyID(raw)
-		if err != nil || sess == nil || sess.UserID() != userID {
+		if err != nil || sess == nil {
+			continue
+		}
+		if requireUser && sess.UserID() != userID {
 			continue
 		}
 		if exclude != nil && t.sessionID == exclude.SessionID {

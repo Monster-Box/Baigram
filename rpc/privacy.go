@@ -119,6 +119,17 @@ func (c *privacyRulesCache) invalidate(ownerID int64) {
 	c.mu.Unlock()
 }
 
+func (c *privacyRulesCache) invalidateAll() {
+	c.mu.Lock()
+	for k := range c.items {
+		delete(c.items, k)
+	}
+	for k := range c.version {
+		c.version[k]++
+	}
+	c.mu.Unlock()
+}
+
 func (c *privacyRulesCache) pruneLocked() {
 	now := time.Now()
 	for k, e := range c.items {

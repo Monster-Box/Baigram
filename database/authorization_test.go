@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -811,5 +812,364 @@ func TestPruneStaleAuthArtifactsCleansRevokedTree(t *testing.T) {
 	}
 	if binds != 0 {
 		t.Fatalf("temp binding survived prune: %d", binds)
+	}
+}
+
+func TestPendingAuthRestoresWithZeroUserID(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	u := authTestUser(t, st)
+	key := authTestKeyID(t)
+	raw := make([]byte, 256)
+	if _, _, err := st.BindLoginKey(ctx, Authorization{
+		AuthKeyID: key, UserID: u.ID, PasswordPending: true,
+	}, raw, 1, 0, 0, 0); err != nil {
+		t.Fatalf("bind pending: %v", err)
+	}
+
+	findRecord := func() (AuthKeyRecord, bool) {
+		recs, err := st.LoadAuthKeyRecords(ctx)
+		if err != nil {
+			t.Fatalf("load auth key records: %v", err)
+		}
+		for _, r := range recs {
+			if r.AuthKeyIDHex == key {
+				return r, true
+			}
+		}
+		return AuthKeyRecord{}, false
+	}
+	rec, found := findRecord()
+	if !found || rec.UserID != 0 {
+		t.Fatalf("restored pending key found=%v userID=%d, want userID 0", found, rec.UserID)
+	}
+	active, found, err := st.AuthKeyByIDActive(ctx, key)
+	if err != nil || !found || active.UserID != 0 {
+		t.Fatalf("AuthKeyByIDActive pending found=%v userID=%d err=%v, want 0", found, active.UserID, err)
+	}
+
+	// Promotion is CAS-scoped to the pending owner.
+	if _, err := st.CompleteAuthorizationPassword(ctx, key, u.ID+999999); !errors.Is(err, ErrAuthorizationNotFound) {
+		t.Fatalf("complete for wrong user err = %v, want ErrAuthorizationNotFound", err)
+	}
+	row, found, err := st.AuthorizationByKey(ctx, key)
+	if err != nil || !found || !row.PasswordPending || row.UserID != u.ID {
+		t.Fatalf("pending row changed by wrong-user promotion: found=%v pending=%v user=%d err=%v", found, row.PasswordPending, row.UserID, err)
+	}
+	if _, err := st.CompleteAuthorizationPassword(ctx, key, u.ID); err != nil {
+		t.Fatalf("complete for owner: %v", err)
+	}
+	row, found, err = st.AuthorizationByKey(ctx, key)
+	if err != nil || !found || row.PasswordPending {
+		t.Fatalf("promoted row found=%v pending=%v err=%v", found, row.PasswordPending, err)
+	}
+	if rec, found = findRecord(); !found || rec.UserID != u.ID {
+		t.Fatalf("restored promoted key found=%v userID=%d, want %d", found, rec.UserID, u.ID)
+	}
+	if active, found, err = st.AuthKeyByIDActive(ctx, key); err != nil || !found || active.UserID != u.ID {
+		t.Fatalf("AuthKeyByIDActive promoted found=%v userID=%d err=%v, want %d", found, active.UserID, err, u.ID)
+	}
+}
+
+func TestCompletePasswordRejectsTakenOverPendingKey(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	a := authTestUser(t, st)
+	b := authTestUser(t, st)
+	key := authTestKeyID(t)
+	raw := make([]byte, 256)
+	if _, _, err := st.BindLoginKey(ctx, Authorization{
+		AuthKeyID: key, UserID: a.ID, PasswordPending: true,
+	}, raw, 1, 0, 0, 0); err != nil {
+		t.Fatalf("bind pending a: %v", err)
+	}
+	// b takes over the pending key with a completed login.
+	if _, _, err := st.BindLoginKey(ctx, Authorization{
+		AuthKeyID: key, UserID: b.ID, PasswordPending: false,
+	}, raw, 1, 0, 0, 0); err != nil {
+		t.Fatalf("bind takeover b: %v", err)
+	}
+	if _, err := st.CompleteAuthorizationPassword(ctx, key, a.ID); !errors.Is(err, ErrAuthorizationNotFound) {
+		t.Fatalf("complete a after takeover err = %v, want ErrAuthorizationNotFound", err)
+	}
+	row, found, err := st.AuthorizationByKey(ctx, key)
+	if err != nil || !found || row.UserID != b.ID || row.PasswordPending {
+		t.Fatalf("row after takeover complete found=%v user=%d pending=%v err=%v", found, row.UserID, row.PasswordPending, err)
+	}
+}
+
+func TestPasswordResetExpiryDoesNotDeleteAccount(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	u := authTestUser(t, st)
+	now := time.Now().Unix()
+	if _, err := st.DB.ExecContext(ctx,
+		`INSERT INTO user_passwords (user_id, has_password, pending_reset_date) VALUES (?,1,?)`,
+		u.ID, int(now+3600)); err != nil {
+		t.Fatalf("seed password row: %v", err)
+	}
+	res, err := st.ExecuteAccountDeletion(ctx, u.ID, AccountDeletionPasswordResetExpiry, "password reset expired", now)
+	if err != nil {
+		t.Fatalf("execute before due: %v", err)
+	}
+	if res.Changed {
+		t.Fatal("deletion applied before pending reset was due")
+	}
+	if alive, err := st.GetUserByID(ctx, u.ID); err != nil || alive.FirstName == "Deleted Account" {
+		t.Fatalf("user deleted before due: %+v err=%v", alive, err)
+	}
+	// A concurrent cancel clears pending_reset_date and wins.
+	if _, err := st.DB.ExecContext(ctx, `UPDATE user_passwords SET pending_reset_date=0 WHERE user_id=?`, u.ID); err != nil {
+		t.Fatalf("clear pending reset: %v", err)
+	}
+	if res, err = st.ExecuteAccountDeletion(ctx, u.ID, AccountDeletionPasswordResetExpiry, "password reset expired", now+7200); err != nil || res.Changed {
+		t.Fatalf("deletion applied after cancel: changed=%v err=%v", res.Changed, err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `UPDATE user_passwords SET pending_reset_date=? WHERE user_id=?`, int(now-60), u.ID); err != nil {
+		t.Fatalf("set due reset: %v", err)
+	}
+	if applied, err := st.ApplyExpiredPasswordReset(ctx, u.ID, now); err != nil || !applied {
+		t.Fatalf("expired password reset applied=%v err=%v", applied, err)
+	}
+	if alive, err := st.GetUserByID(ctx, u.ID); err != nil || alive.Deleted {
+		t.Fatalf("account changed by password reset: %+v err=%v", alive, err)
+	}
+	if p, found, err := st.GetUserPassword(ctx, u.ID); err != nil || !found || p.HasPassword || p.PendingResetDate != 0 {
+		t.Fatalf("password state after reset=%+v found=%v err=%v", p, found, err)
+	}
+	_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_passwords WHERE user_id=?`, u.ID)
+}
+
+func TestPendingDeletionExpiryRevalidatesRequest(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	u := authTestUser(t, st)
+	now := time.Now().Unix()
+	var digest [32]byte
+	first, _, err := st.ScheduleAccountDeletion(ctx, ScheduleAccountDeletion{UserID: u.ID, RequestedAt: now - 7200, ExecuteAt: now - 3600, ConfirmHashDigest: digest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CancelAccountDeletion(ctx, u.ID, digest, now); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.ExecutePendingAccountDeletion(ctx, u.ID, first.ID, AccountDeletionManual, "", now)
+	if err != nil || res.Changed {
+		t.Fatalf("cancelled deletion applied=%v err=%v", res.Changed, err)
+	}
+	second, created, err := st.ScheduleAccountDeletion(ctx, ScheduleAccountDeletion{UserID: u.ID, RequestedAt: now, ExecuteAt: now + 3600, ConfirmHashDigest: [32]byte{1}})
+	if err != nil || !created {
+		t.Fatalf("replacement request created=%v err=%v", created, err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `UPDATE account_deletion_requests SET execute_at=? WHERE id=?`, now-1, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	third, err := st.DB.ExecContext(ctx, `INSERT INTO account_deletion_requests (user_id,state,reason,confirm_hash_digest,requested_at,execute_at) VALUES (?,'pending','second pending',?,?,?)`, u.ID, []byte{2}, now, now-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdID, err := third.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = st.ExecutePendingAccountDeletion(ctx, u.ID, first.ID, AccountDeletionManual, "", now)
+	if err != nil || res.Changed {
+		t.Fatalf("stale request executed replacement: changed=%v err=%v", res.Changed, err)
+	}
+	if user, err := st.GetUserByID(ctx, u.ID); err != nil || user.Deleted {
+		t.Fatalf("replacement deletion ran: user=%+v err=%v", user, err)
+	}
+	var state string
+	if err := st.DB.QueryRowContext(ctx, `SELECT state FROM account_deletion_requests WHERE id=?`, second.ID).Scan(&state); err != nil || state != "pending" {
+		t.Fatalf("replacement request state=%q err=%v", state, err)
+	}
+	if err := st.DB.QueryRowContext(ctx, `SELECT state FROM account_deletion_requests WHERE id=?`, thirdID).Scan(&state); err != nil || state != "pending" {
+		t.Fatalf("other pending request state=%q err=%v", state, err)
+	}
+	res, err = st.ExecutePendingAccountDeletion(ctx, u.ID, second.ID, AccountDeletionManual, "", now)
+	if err != nil || !res.Changed {
+		t.Fatalf("current due request execution changed=%v err=%v", res.Changed, err)
+	}
+	if err := st.DB.QueryRowContext(ctx, `SELECT state FROM account_deletion_requests WHERE id=?`, second.ID).Scan(&state); err != nil || state != "executed" {
+		t.Fatalf("executed request state=%q err=%v", state, err)
+	}
+	if err := st.DB.QueryRowContext(ctx, `SELECT state FROM account_deletion_requests WHERE id=?`, thirdID).Scan(&state); err != nil || state != "cancelled" {
+		t.Fatalf("other pending request state=%q err=%v", state, err)
+	}
+}
+
+func TestExecuteAccountDeletionLongReasonAndScheduledCleanup(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	u := authTestUser(t, st)
+	if _, err := st.DB.ExecContext(ctx,
+		`INSERT INTO scheduled_messages (owner_id, scheduled_id, peer_id, text, schedule_date) VALUES (?,1,?, 'later', 1)`,
+		u.ID, u.ID); err != nil {
+		t.Fatalf("insert scheduled message: %v", err)
+	}
+	reason := strings.Repeat("删", 400)
+	res, err := st.ExecuteAccountDeletion(ctx, u.ID, AccountDeletionManual, reason, time.Now().Unix())
+	if err != nil {
+		t.Fatalf("execute deletion with long reason: %v", err)
+	}
+	if !res.Changed {
+		t.Fatal("deletion did not apply")
+	}
+	var gotReason string
+	if err := st.DB.QueryRowContext(ctx, `SELECT deletion_reason FROM users WHERE id=?`, u.ID).Scan(&gotReason); err != nil {
+		t.Fatalf("load deletion_reason: %v", err)
+	}
+	if gotReason != reason {
+		t.Fatalf("deletion_reason len=%d, want %d runes", len([]rune(gotReason)), len([]rune(reason)))
+	}
+	var scheduled int
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM scheduled_messages WHERE owner_id=?`, u.ID).Scan(&scheduled); err != nil || scheduled != 0 {
+		t.Fatalf("scheduled_messages after deletion = %d err=%v, want 0", scheduled, err)
+	}
+}
+
+func TestRecoveryCodeCorrectAfterWrongAttempts(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	const uid int64 = 987654321
+	t.Cleanup(func() {
+		_ = st.Redis.Del(ctx, passwordRecoveryCodeKey(uid), "password_recovery_attempts:"+fmt.Sprint(uid)).Err()
+	})
+	code, err := st.SavePasswordRecoveryCode(ctx, uid, true)
+	if err != nil {
+		t.Fatalf("save recovery code: %v", err)
+	}
+	for i := 0; i < passwordCodeMaxAttempts; i++ {
+		if err := st.VerifyPasswordRecoveryCode(ctx, uid, "00000", false); !errors.Is(err, ErrCodeMismatch) {
+			t.Fatalf("wrong attempt %d err = %v, want ErrCodeMismatch", i, err)
+		}
+	}
+	// A correct code must not consume an attempt: pre-check + consume both
+	// succeed even after the full wrong-attempt budget was used.
+	if err := st.VerifyPasswordRecoveryCode(ctx, uid, code, false); err != nil {
+		t.Fatalf("precheck correct code after wrong attempts: %v", err)
+	}
+	if err := st.VerifyPasswordRecoveryCode(ctx, uid, code, true); err != nil {
+		t.Fatalf("consume correct code after wrong attempts: %v", err)
+	}
+	if err := st.VerifyPasswordRecoveryCode(ctx, uid, code, true); !errors.Is(err, ErrCodeNotFound) {
+		t.Fatalf("code after consume err = %v, want ErrCodeNotFound", err)
+	}
+}
+
+func TestSameUserPendingReloginRefreshesCreatedAtAndClearsCancel(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	u := authTestUser(t, st)
+	key := authTestKeyID(t)
+	raw := make([]byte, 256)
+	if _, _, err := st.BindLoginKey(ctx, Authorization{
+		AuthKeyID: key, UserID: u.ID, PasswordPending: true,
+	}, raw, 1, 0, 0, 0); err != nil {
+		t.Fatalf("bind pending: %v", err)
+	}
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE authorizations SET created_at=DATE_SUB(NOW(), INTERVAL 2 DAY), active_at=DATE_SUB(NOW(), INTERVAL 2 DAY) WHERE auth_key_id=?`,
+		key); err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+	if marked, err := st.CancelPendingAuthorization(ctx, key, u.ID); err != nil || !marked {
+		t.Fatalf("cancel pending marked=%v err=%v", marked, err)
+	}
+	if _, err := st.CompleteAuthorizationPassword(ctx, key, u.ID); !errors.Is(err, ErrAuthorizationNotFound) {
+		t.Fatalf("complete cancelled pending err = %v, want ErrAuthorizationNotFound", err)
+	}
+	// Same user retries the login on the same key.
+	if _, _, err := st.BindLoginKey(ctx, Authorization{
+		AuthKeyID: key, UserID: u.ID, PasswordPending: true,
+	}, raw, 1, 0, 0, 0); err != nil {
+		t.Fatalf("rebind same user: %v", err)
+	}
+	row, found, err := st.AuthorizationByKey(ctx, key)
+	if err != nil || !found || row.PendingCancelled || !row.PasswordPending {
+		t.Fatalf("row after re-login found=%v cancelled=%v pending=%v err=%v", found, row.PendingCancelled, row.PasswordPending, err)
+	}
+	if time.Since(row.CreatedAt) > time.Minute {
+		t.Fatalf("created_at not refreshed: %v", row.CreatedAt)
+	}
+	if _, err := st.CompleteAuthorizationPassword(ctx, key, u.ID); err != nil {
+		t.Fatalf("complete after re-login: %v", err)
+	}
+}
+
+func TestPromptAuthorizationsExcludesPending(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	u := authTestUser(t, st)
+	confirmedKey := authTestKeyID(t)
+	pendingKey := authTestKeyID(t)
+	raw := make([]byte, 256)
+	if _, _, err := st.BindLoginKey(ctx, Authorization{AuthKeyID: confirmedKey, UserID: u.ID}, raw, 1, 0, 0, 0); err != nil {
+		t.Fatalf("bind confirmed: %v", err)
+	}
+	if _, _, err := st.BindLoginKey(ctx, Authorization{AuthKeyID: pendingKey, UserID: u.ID, PasswordPending: true}, raw, 1, 0, 0, 0); err != nil {
+		t.Fatalf("bind pending: %v", err)
+	}
+	old, err := st.PromptAuthorizations(ctx, u.ID, "ffffffffffffffff", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("prompt authorizations: %v", err)
+	}
+	for _, a := range old {
+		if a.AuthKeyID == pendingKey {
+			t.Fatal("pending authorization returned by PromptAuthorizations")
+		}
+	}
+	if ok, err := st.HasConfirmedOtherAuthorization(ctx, u.ID, confirmedKey); err != nil || ok {
+		t.Fatalf("HasConfirmedOtherAuthorization with only pending other = %v err=%v, want false", ok, err)
+	}
+}
+
+func TestExpireAuthorizationsPendingDefaultTTL(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	u := authTestUser(t, st)
+	key := authTestKeyID(t)
+	raw := make([]byte, 256)
+	if _, _, err := st.BindLoginKey(ctx, Authorization{AuthKeyID: key, UserID: u.ID, PasswordPending: true}, raw, 1, 0, 0, 0); err != nil {
+		t.Fatalf("bind pending: %v", err)
+	}
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE authorizations SET created_at=DATE_SUB(NOW(), INTERVAL 25 HOUR) WHERE auth_key_id=?`, key); err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+	expired, err := st.ExpireAuthorizations(ctx, 500)
+	if err != nil {
+		t.Fatalf("expire authorizations: %v", err)
+	}
+	foundExpired := false
+	for _, a := range expired {
+		if a.AuthKeyID == key {
+			foundExpired = true
+		}
+	}
+	if !foundExpired {
+		t.Fatal("pending authorization older than 24h was not expired with ttl_days=0")
+	}
+}
+
+func TestConfirmPhoneCorrectAfterWrongAttempts(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	hash := fmt.Sprintf("confirmtest-%d", time.Now().UnixNano())
+	rec := ConfirmPhoneCode{Code: "22222", UserID: 123, AuthKeyID: "abc", Phone: "+8613800000000", DigestHex: strings.Repeat("a", 64)}
+	t.Cleanup(func() {
+		_ = st.Redis.Del(ctx, confirmPhoneCodeKey(hash), confirmPhoneAttemptsKey(hash)).Err()
+	})
+	if err := st.SaveConfirmPhoneCode(ctx, hash, rec, ConfirmPhoneCodeTTL); err != nil {
+		t.Fatalf("save confirm phone code: %v", err)
+	}
+	raw := `{"code":"22222","user_id":123,"auth_key_id":"abc","phone":"+8613800000000","digest_hex":"` + rec.DigestHex + `"}`
+	for i := 0; i < confirmPhoneMaxTries; i++ {
+		if err := st.VerifyConfirmPhoneCode(ctx, hash, raw, rec.Code, "00000"); !errors.Is(err, ErrCodeMismatch) {
+			t.Fatalf("wrong attempt %d err = %v, want ErrCodeMismatch", i, err)
+		}
+	}
+	if err := st.VerifyConfirmPhoneCode(ctx, hash, raw, rec.Code, rec.Code); err != nil {
+		t.Fatalf("correct code after wrong attempts: %v", err)
 	}
 }

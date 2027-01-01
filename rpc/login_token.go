@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"crypto/rand"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -53,10 +54,11 @@ type loginTokenAuth struct {
 }
 
 type loginTokenExport struct {
-	token          []byte
-	expires        time.Time
-	accepted       bool
-	acceptedUserID int64
+	token           []byte
+	expires         time.Time
+	accepted        bool
+	acceptedPending bool
+	acceptedUserID  int64
 }
 
 type loginTokenAcceptStart struct {
@@ -65,16 +67,17 @@ type loginTokenAcceptStart struct {
 }
 
 type loginTokenRecord struct {
-	token          []byte
-	expires        time.Time
-	target         loginTokenTarget
-	auth           loginTokenAuth
-	exceptIDs      map[int64]struct{}
-	accepting      bool
-	accepted       bool
-	acceptedUserID int64
-	acceptedAt     time.Time
-	elem           *list.Element
+	token           []byte
+	expires         time.Time
+	target          loginTokenTarget
+	auth            loginTokenAuth
+	exceptIDs       map[int64]struct{}
+	accepting       bool
+	accepted        bool
+	acceptedPending bool
+	acceptedUserID  int64
+	acceptedAt      time.Time
+	elem            *list.Element
 }
 
 type loginTokenRegistry struct {
@@ -103,7 +106,7 @@ func (r *loginTokenRegistry) export(now time.Time, target loginTokenTarget, auth
 
 	if rec := r.byTarget[target.key()]; rec != nil && rec.expires.After(now) {
 		if rec.accepted {
-			return loginTokenExport{accepted: true, acceptedUserID: rec.acceptedUserID}, nil
+			return loginTokenExport{accepted: true, acceptedPending: rec.acceptedPending, acceptedUserID: rec.acceptedUserID}, nil
 		}
 		return loginTokenExport{token: append([]byte(nil), rec.token...), expires: rec.expires}, nil
 	}
@@ -148,7 +151,7 @@ func (r *loginTokenRegistry) existing(now time.Time, target loginTokenTarget) (l
 		return loginTokenExport{}, false
 	}
 	if rec.accepted {
-		return loginTokenExport{accepted: true, acceptedUserID: rec.acceptedUserID}, true
+		return loginTokenExport{accepted: true, acceptedPending: rec.acceptedPending, acceptedUserID: rec.acceptedUserID}, true
 	}
 	return loginTokenExport{token: append([]byte(nil), rec.token...), expires: rec.expires}, true
 }
@@ -172,7 +175,7 @@ func (r *loginTokenRegistry) lookup(now time.Time, token []byte) (loginTokenExpo
 			return loginTokenExport{}, errAuthTokenExpired()
 		}
 		r.cleanupExpiredLocked(now)
-		return loginTokenExport{accepted: true, acceptedUserID: rec.acceptedUserID}, nil
+		return loginTokenExport{accepted: true, acceptedPending: rec.acceptedPending, acceptedUserID: rec.acceptedUserID}, nil
 	}
 	if !rec.expires.After(now) {
 		r.deleteLocked(rec)
@@ -208,7 +211,7 @@ func (r *loginTokenRegistry) beginAccept(now time.Time, token []byte, userID int
 	return loginTokenAcceptStart{target: rec.target, auth: cloneLoginTokenAuth(rec.auth)}, nil
 }
 
-func (r *loginTokenRegistry) finishAccept(now time.Time, token []byte, userID int64) {
+func (r *loginTokenRegistry) finishAccept(now time.Time, token []byte, userID int64, passwordPending ...bool) {
 	if r == nil {
 		return
 	}
@@ -220,6 +223,7 @@ func (r *loginTokenRegistry) finishAccept(now time.Time, token []byte, userID in
 	}
 	rec.accepting = false
 	rec.accepted = true
+	rec.acceptedPending = len(passwordPending) > 0 && passwordPending[0]
 	rec.acceptedUserID = userID
 	rec.acceptedAt = now
 	// Extend the record so a requester polling right after acceptance (or
@@ -228,6 +232,38 @@ func (r *loginTokenRegistry) finishAccept(now time.Time, token []byte, userID in
 	if rec.elem != nil {
 		r.order.Remove(rec.elem)
 		rec.elem = r.order.PushBack(rec)
+	}
+}
+
+// clearIdentity drops any login-token record for the given permanent key
+// (used when a pending QR login is cancelled by auth.logOut).
+func (r *loginTokenRegistry) clearIdentity(identityKeyHex string) {
+	if r == nil || identityKeyHex == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, rec := range r.byTarget {
+		if strings.EqualFold(key.identityKeyHex, identityKeyHex) {
+			r.deleteLocked(rec)
+		}
+	}
+}
+
+// markPasswordPassed clears the pending-2FA flag of accepted QR logins for the
+// given permanent key once auth.checkPassword completes.
+func (r *loginTokenRegistry) markPasswordPassed(now time.Time, identityKeyHex string) {
+	if r == nil || identityKeyHex == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, rec := range r.byTarget {
+		if !strings.EqualFold(key.identityKeyHex, identityKeyHex) || !rec.accepted {
+			continue
+		}
+		rec.acceptedPending = false
+		rec.expires = now.Add(loginTokenAcceptedRetention)
 	}
 }
 

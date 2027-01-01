@@ -183,6 +183,12 @@ func main() {
 	defer store.Close()
 	slog.Info("database connected")
 
+	emailDelivery, err := rpc.NewManagedEmailDelivery(get, store.OTPWebhook)
+	if err != nil {
+		slog.Error("email delivery configuration", "err", err)
+		os.Exit(1)
+	}
+
 	mediaDir := get("MEDIA_DIR", "data/media")
 	driver := strings.ToLower(get("STORAGE_DRIVER", ""))
 	if driver == "" {
@@ -264,6 +270,16 @@ func main() {
 	}
 	compat := clientcompat.NewDefaultEngine()
 	dispatcher := rpc.NewDispatcher(nil)
+	dispatcher.SetEmailDelivery(emailDelivery)
+	//sms log
+	if get("LOCAL_TEST_SMS_LOG", "false") == "true" {
+		if !net.ParseIP(bindHost).IsLoopback() {
+			slog.Error("LOCAL_TEST_SMS_LOG requires a loopback BIND_IP")
+			os.Exit(1)
+		}
+		dispatcher.SetLocalTestSMSLog(true)
+		slog.Warn("local test SMS logging enabled, SMS is not sent")
+	}
 	dispatcher.SetCompat(compat)
 	dispatcher.SetStore(store)
 	dispatcher.SetPhoneService(phone.NewCallService(phone.Config{
@@ -409,6 +425,7 @@ func main() {
 	rpc.SetConfigOverride(host, tcpNum, testMode == "true" || testMode == "1")
 	rpc.SetMePrefix(mePrefix)
 	rpc.SetInvitePrefix(invitePrefix)
+	rpc.SetLinkBase(invitePrefix)
 	if !rpc.SetDefaultCountryCode(defaultCountryCode) {
 		slog.Warn("invalid DEFAULT_COUNTRY_CODE, using US", "value", defaultCountryCode)
 		rpc.SetDefaultCountryCode("US")
@@ -439,6 +456,7 @@ func main() {
 	dispatcher.SetKeyPusher(s.PushToUserKeys)
 	dispatcher.SetSessionPusher(s.PushToSession)
 	dispatcher.SetSessionExcluder(s.PushToUserExceptSession)
+	dispatcher.SetSessionPusherAny(s.PushToSessionKey)
 	dispatcher.SetSessionUserBinder(s.BindSessionUser)
 	dispatcher.SetOnlineUsers(s.OnlineUserIDsForCandidates)
 	dispatcher.SetLiveConn(s.HasUserConn)
@@ -580,6 +598,7 @@ func main() {
 	go dispatcher.RunPhoneExpiry(janitorCtx)
 	go dispatcher.RunGroupCallSweeper(janitorCtx, 10*time.Second, 45*time.Second)
 	go dispatcher.RunExpiredMessageSweeper(janitorCtx)
+	go store.RunBasicGroupReadEventSweeper(janitorCtx)
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
 		defer t.Stop()

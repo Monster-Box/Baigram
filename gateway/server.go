@@ -176,6 +176,15 @@ func (s *Server) PushToSession(userID int64, authKeyIDHex string, sessionID int6
 	return s.v1.pushToSession(userID, authKeyIDHex, sessionID, obj)
 }
 
+// PushToSessionKey targets one session by auth key/session id without checking
+// the session's user binding (pending QR login notifications).
+func (s *Server) PushToSessionKey(authKeyIDHex string, sessionID int64, obj bin.Object) int {
+	if s.v1 == nil {
+		return 0
+	}
+	return s.v1.pushToSessionKey(authKeyIDHex, sessionID, obj)
+}
+
 func (s *Server) PushToUserExceptSession(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int {
 	if s.v1 == nil {
 		return 0

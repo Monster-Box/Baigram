@@ -41,7 +41,7 @@ func registerQRLoginHandlers(d *Dispatcher) {
 		now := time.Now()
 		if existing, ok := d.loginTokens.existing(now, target); ok {
 			if existing.accepted {
-				return d.authLoginTokenSuccess(ctx, st, existing.acceptedUserID)
+				return d.loginTokenAcceptedOut(ctx, st, existing)
 			}
 			return &tg.AuthLoginToken{Expires: int(existing.expires.Unix()), Token: existing.token}, nil
 		}
@@ -61,7 +61,7 @@ func registerQRLoginHandlers(d *Dispatcher) {
 			return nil, authErr(500, "INTERNAL")
 		}
 		if result.accepted {
-			return d.authLoginTokenSuccess(ctx, st, result.acceptedUserID)
+			return d.loginTokenAcceptedOut(ctx, st, result)
 		}
 		return &tg.AuthLoginToken{Expires: int(result.expires.Unix()), Token: result.token}, nil
 	}); err != nil {
@@ -82,7 +82,7 @@ func registerQRLoginHandlers(d *Dispatcher) {
 			return nil, err
 		}
 		if result.accepted {
-			return d.authLoginTokenSuccess(ctx, st, result.acceptedUserID)
+			return d.loginTokenAcceptedOut(ctx, st, result)
 		}
 		return &tg.AuthLoginToken{Expires: int(result.expires.Unix()), Token: result.token}, nil
 	}); err != nil {
@@ -113,7 +113,13 @@ func registerQRLoginHandlers(d *Dispatcher) {
 			d.loginTokens.failAccept(req.Token)
 			return nil, errAuthTokenException()
 		}
-		row, existed, err := d.acceptLoginTokenTarget(ctx, st, scannerUserID, accept.target, accept.auth, now)
+		passwordNeeded, perr := st.HasUserPassword(ctx, scannerUserID)
+		if perr != nil {
+			d.loginTokens.failAccept(req.Token)
+			d.log.Error("rpc: check user password for QR login", "user_id", scannerUserID, "err", perr)
+			return nil, authErr(500, "AUTH_STORE_UNAVAILABLE")
+		}
+		row, existed, err := d.acceptLoginTokenTarget(ctx, st, scannerUserID, accept.target, accept.auth, now, passwordNeeded)
 		if err != nil {
 			d.loginTokens.failAccept(req.Token)
 			var rpcErr *tgerr.Error
@@ -123,10 +129,14 @@ func registerQRLoginHandlers(d *Dispatcher) {
 			d.log.Error("rpc: accept login token", "user_id", scannerUserID, "err", err)
 			return nil, authErr(500, "INTERNAL")
 		}
-		// 先把目标会话绑定到扫码用户再公布 accepted, 避免请求方拿到成功后会话仍未登录
-		d.finishLoginTokenTargetBinding(scannerUserID, accept.target, now)
-		d.loginTokens.finishAccept(now, req.Token, scannerUserID)
-		if !existed {
+		// 先把目标会话绑定到扫码用户再公布 accepted, 避免请求方拿到成功后会话仍未登录.
+		// 开启 2FA 时目标会话保持未登录(pending), 请求方必须再通过 auth.checkPassword.
+		if passwordNeeded && st.Redis != nil {
+			_ = st.Redis.Del(ctx, "auth:incomplete_login_notice:"+normalizeKeyHex(accept.target.identityKeyHex)).Err()
+		}
+		d.finishLoginTokenTargetBinding(scannerUserID, accept.target, now, passwordNeeded)
+		d.loginTokens.finishAccept(now, req.Token, scannerUserID, passwordNeeded)
+		if !existed && !passwordNeeded {
 			u, uerr := st.GetUserByID(ctx, scannerUserID)
 			if uerr == nil && u != nil {
 				d.registerNewAuthorization(ctx, st, scannerUserID, accept.target.identityKeyHex)
@@ -140,6 +150,15 @@ func registerQRLoginHandlers(d *Dispatcher) {
 	}); err != nil {
 		d.log.Warn("rpc: register acceptLoginToken", "err", err)
 	}
+}
+
+// loginTokenAcceptedOut answers a poll after the token was accepted: accounts
+// with 2FA stay pending until auth.checkPassword succeeds.
+func (d *Dispatcher) loginTokenAcceptedOut(ctx context.Context, st *database.Store, exp loginTokenExport) (layerx.Out, error) {
+	if exp.acceptedPending {
+		return nil, authErr(401, "SESSION_PASSWORD_NEEDED")
+	}
+	return d.authLoginTokenSuccess(ctx, st, exp.acceptedUserID)
 }
 
 func (d *Dispatcher) authLoginTokenSuccess(ctx context.Context, st *database.Store, userID int64) (layerx.Out, error) {
@@ -161,9 +180,11 @@ func (d *Dispatcher) requireLoginTokenTargetUnauthorized(ctx context.Context, se
 		return errAuthTokenAlreadyAccepted()
 	}
 	if d.store != nil {
-		if _, found, err := d.store.AuthorizationByKey(ctx, target.identityKeyHex); err != nil {
+		if row, found, err := d.store.AuthorizationByKey(ctx, target.identityKeyHex); err != nil {
 			return authErr(500, "AUTH_STORE_UNAVAILABLE")
-		} else if found {
+		} else if found && !row.PasswordPending {
+			// A pending (unfinished 2FA) row does not block a fresh QR login
+			// on the same key; BindLoginKey will take it over.
 			return errAuthTokenAlreadyAccepted()
 		}
 	}
@@ -303,21 +324,22 @@ func allowLoginTokenRate(ctx context.Context, st *database.Store, key string, li
 // acceptLoginTokenTarget binds the requester's permanent key to userID, stores
 // its authorization and auth key, and returns the created authorization row.
 func (d *Dispatcher) acceptLoginTokenTarget(ctx context.Context, st *database.Store, userID int64,
-	target loginTokenTarget, auth loginTokenAuth, now time.Time) (database.Authorization, bool, error) {
+	target loginTokenTarget, auth loginTokenAuth, now time.Time, passwordPending bool) (database.Authorization, bool, error) {
 	if target.identityKeyHex == "" || len(auth.key) != 256 || auth.keyType != mtp.AuthKeyTypePerm {
 		return database.Authorization{}, false, authErr(500, "INTERNAL")
 	}
 	row := database.Authorization{
-		AuthKeyID:     target.identityKeyHex,
-		UserID:        userID,
-		Layer:         auth.layer,
-		DeviceModel:   sanitizeAuthorizationText(auth.deviceModel, 128),
-		Platform:      authorizationPlatform(auth.apiID),
-		SystemVersion: sanitizeAuthorizationText(auth.systemVersion, 64),
-		APID:          int(auth.apiID),
-		AppVersion:    sanitizeAuthorizationText(auth.appVersion, 64),
-		IP:            auth.ip,
-		TTLDays:       d.defaultTTLDays,
+		AuthKeyID:       target.identityKeyHex,
+		UserID:          userID,
+		Layer:           auth.layer,
+		DeviceModel:     sanitizeAuthorizationText(auth.deviceModel, 128),
+		Platform:        authorizationPlatform(auth.apiID),
+		SystemVersion:   sanitizeAuthorizationText(auth.systemVersion, 64),
+		APID:            int(auth.apiID),
+		AppVersion:      sanitizeAuthorizationText(auth.appVersion, 64),
+		IP:              auth.ip,
+		PasswordPending: passwordPending,
+		TTLDays:         d.defaultTTLDays,
 	}
 	// 事务内拒绝已吊销/已属于他人的目标 key, 并发 accept 或导出后被吊销都无法改绑
 	bound, existed, err := st.BindLoginKey(ctx, row, auth.key, auth.keyType, auth.salt, auth.expiresIn, 0)
@@ -330,11 +352,16 @@ func (d *Dispatcher) acceptLoginTokenTarget(ctx context.Context, st *database.St
 		}
 		return database.Authorization{}, false, err
 	}
-	d.putAuthz(target.identityKeyHex, authzEntry{userID: userID, hash: bound.Hash})
+	d.putAuthz(target.identityKeyHex, authzEntry{userID: userID, hash: bound.Hash, passwordPending: passwordPending})
 	return bound, existed, nil
 }
 
-func (d *Dispatcher) finishLoginTokenTargetBinding(userID int64, target loginTokenTarget, now time.Time) {
+func (d *Dispatcher) finishLoginTokenTargetBinding(userID int64, target loginTokenTarget, now time.Time, passwordPending bool) {
+	sessionUser := userID
+	if passwordPending {
+		// 2FA 未完成前目标会话不绑定用户, 也不注册在线状态或接收推送.
+		sessionUser = 0
+	}
 	if d.sessions != nil {
 		setSession := func(keyHex string) {
 			raw, err := hex.DecodeString(keyHex)
@@ -346,12 +373,26 @@ func (d *Dispatcher) finishLoginTokenTargetBinding(userID int64, target loginTok
 				return
 			}
 			sess.SetIdentityKeyHex(target.identityKeyHex)
-			sess.SetUserID(userID)
+			sess.SetUserID(sessionUser)
 		}
 		setSession(target.rawKeyHex)
 		if target.identityKeyHex != target.rawKeyHex {
 			setSession(target.identityKeyHex)
 		}
+	}
+	if passwordPending {
+		// Notify the requester session directly by auth key/session id: it is
+		// still unbound (UserID 0), so a user-scoped push would not reach it.
+		if target.sessionID != 0 {
+			upd := &tg.UpdateShort{Update: &tg.UpdateLoginToken{}, Date: int(now.Unix())}
+			if d.sessionPushAny != nil {
+				d.sessionPushAny(target.rawKeyHex, target.sessionID, upd)
+				if target.identityKeyHex != target.rawKeyHex {
+					d.sessionPushAny(target.identityKeyHex, target.sessionID, upd)
+				}
+			}
+		}
+		return
 	}
 	if d.userBinder != nil && target.rawKeyHex != "" {
 		d.userBinder(userID, target.rawKeyHex, target.sessionID)

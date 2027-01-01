@@ -85,10 +85,64 @@ func (d *Dispatcher) onAuthLogOut(ctx context.Context) (*tg.AuthLoggedOut, error
 	if err != nil {
 		return nil, err
 	}
-	//fix: 只有登记过的key才能登出, 纯握手未登录的key按官方回401
-	if _, found, aerr := st.AuthorizationByKey(ctx, keyHex); aerr != nil {
+	row, found, aerr := st.AuthorizationByKey(ctx, keyHex)
+	if aerr != nil {
+		d.log.Error("auth: load authorization on logout", "err", aerr)
 		return nil, authErr(500, "AUTH_STORE_UNAVAILABLE")
-	} else if !found {
+	}
+	// A session whose authorization is still password_pending (2FA login not
+	// finished) cancels the unfinished login: the pending row is marked
+	// cancelled so it stays in the device list as an incomplete login but can
+	// no longer be promoted by auth.checkPassword, and 777000 notifies the
+	// account's other devices. The auth key and its connection stay alive so
+	// the client can start a new login on the same key. Branch on the stored
+	// row, not sess.UserID(), so a pending key restored after restart still
+	// takes this path.
+	if found && row.PasswordPending {
+		marked, merr := st.CancelPendingAuthorization(ctx, keyHex, row.UserID)
+		if merr != nil {
+			d.log.Error("auth: cancel pending authorization", "err", merr)
+			return nil, authErr(500, "AUTH_STORE_UNAVAILABLE")
+		}
+		if marked {
+			if d.loginTokens != nil {
+				d.loginTokens.clearIdentity(keyHex)
+			}
+			// Notify the account's other devices once per incomplete login;
+			// sendIncompleteLoginNotice claims the dedupe slot itself.
+			if u, uerr := st.GetUserByID(ctx, row.UserID); uerr == nil && u != nil {
+				if nerr := d.sendIncompleteLoginNotice(ctx, st, u, row); nerr != nil {
+					d.log.Warn("rpc: send incomplete login notice", "user_id", row.UserID, "err", nerr)
+				}
+			}
+			d.removeAuthzIfPending(keyHex)
+			if sess != nil {
+				sess.SetUserID(0)
+			}
+			d.log.Info("auth: incomplete login cancelled", "key_prefix", keyHex[:min(8, len(keyHex))])
+			return &tg.AuthLoggedOut{}, nil
+		}
+		// The row changed concurrently: either it was already cancelled or
+		// auth.checkPassword promoted it. Reload before deciding.
+		row, found, aerr = st.AuthorizationByKey(ctx, keyHex)
+		if aerr != nil {
+			d.log.Error("auth: reload authorization on logout", "err", aerr)
+			return nil, authErr(500, "AUTH_STORE_UNAVAILABLE")
+		}
+		if found && row.PasswordPending {
+			// Already cancelled: idempotent logout, no duplicate notice.
+			if d.loginTokens != nil {
+				d.loginTokens.clearIdentity(keyHex)
+			}
+			d.removeAuthzIfPending(keyHex)
+			if sess != nil {
+				sess.SetUserID(0)
+			}
+			return &tg.AuthLoggedOut{}, nil
+		}
+	}
+	//fix: 只有登记过的key才能登出, 纯握手未登录的key按官方回401
+	if !found {
 		if _, ok, kerr := st.AuthKeyByID(ctx, keyHex); kerr != nil {
 			return nil, authErr(500, "AUTH_STORE_UNAVAILABLE")
 		} else if !ok {
@@ -107,7 +161,11 @@ func (d *Dispatcher) onAuthLogOut(ctx context.Context) (*tg.AuthLoggedOut, error
 	}
 
 	removed := append([]string{keyHex}, temps...)
-	if userID := sess.UserID(); userID != 0 {
+	userID := sess.UserID()
+	if userID == 0 && found {
+		userID = row.UserID
+	}
+	if userID != 0 {
 		d.setPresenceFromContext(ctx, st, userID, true, presencePersistSync)
 		d.presence.clearSessionsForAuthKeys(removed)
 		if key, ok := presenceSessionKeyFromContext(ctx); ok {
