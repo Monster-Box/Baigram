@@ -68,6 +68,20 @@ func (m *resolvedMedia) tl() tg.MessageMediaClass {
 	return nil
 }
 
+// resolveScheduledInputMedia resolves media for a message that will be stored
+// as scheduled: dice are kept as an unrolled placeholder and only rolled when
+// the message is delivered.
+func (d *Dispatcher) resolveScheduledInputMedia(ctx context.Context, st *database.Store, userID int64, in tg.InputMediaClass) (*resolvedMedia, error) {
+	if dice, ok := in.(*tg.InputMediaDice); ok {
+		id, media, err := createScheduledDiceMedia(ctx, st, dice.Emoticon)
+		if err != nil {
+			return nil, err
+		}
+		return &resolvedMedia{kind: database.MediaKindDice, diceID: id, dice: media}, nil
+	}
+	return d.resolveInputMedia(ctx, st, userID, in)
+}
+
 func (d *Dispatcher) resolveInputMedia(ctx context.Context, st *database.Store, userID int64, in tg.InputMediaClass) (*resolvedMedia, error) {
 	if in == nil {
 		return nil, authErr(400, "MEDIA_INVALID")

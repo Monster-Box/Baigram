@@ -33,7 +33,8 @@ func TestBasicGroupReadParticipantsAndReceipts(t *testing.T) {
 		t.Fatalf("participants = %#v", out)
 	}
 
-	// Alice reads; carol has not, so bob's outbox must not advance yet.
+	// Alice reads; bob's outbox advances immediately (any other member reading
+	// marks the message as read in a basic group), even though carol has not.
 	if _, err := replyRPCErr(t, f.d, testSession(f.alice.ID), &tg.MessagesReadHistoryRequest{
 		Peer: f.peer(), MaxID: msg.ID,
 	}); err != nil {
@@ -43,20 +44,37 @@ func TestBasicGroupReadParticipantsAndReceipts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadState: %v", err)
 	}
-	if outbox >= int64(msg.ID) {
-		t.Fatalf("bob outbox after one of two readers = %d, must be < %d", outbox, msg.ID)
+	if outbox != int64(msg.ID) {
+		t.Fatalf("bob outbox after first reader = %d, want %d", outbox, msg.ID)
 	}
 	diffOut, err := replyRPCErr(t, f.d, testSession(f.bob.ID), &tg.UpdatesGetDifferenceRequest{Pts: 0})
 	if err != nil {
 		t.Fatalf("getDifference: %v", err)
 	}
+	foundOutbox := false
 	for _, u := range diffOut.(*tg.UpdatesDifference).OtherUpdates {
 		if o, ok := u.(*tg.UpdateReadHistoryOutbox); ok && o.MaxID >= msg.ID {
-			t.Fatalf("unexpected outbox update before all members read: %+v", o)
+			foundOutbox = true
 		}
 	}
+	if !foundOutbox {
+		t.Fatal("getDifference missing UpdateReadHistoryOutbox after first reader")
+	}
+	out, err = replyRPCErr(t, f.d, testSession(f.bob.ID), &tg.MessagesGetMessageReadParticipantsRequest{
+		Peer: f.peer(), MsgID: msg.ID,
+	})
+	if err != nil {
+		t.Fatalf("getMessageReadParticipants: %v", err)
+	}
+	vec, ok = out.(*tg.ReadParticipantDateVector)
+	if !ok {
+		t.Fatalf("participants type = %T", out)
+	}
+	if len(vec.Elems) != 1 || vec.Elems[0].UserID != f.alice.ID {
+		t.Fatalf("participants after alice read = %+v, want only alice", vec.Elems)
+	}
 
-	// Carol reads; now everyone but bob has read and bob's outbox advances.
+	// Carol reads; bob's outbox stays at msg.ID and both readers are listed.
 	if _, err := replyRPCErr(t, f.d, testSession(f.carol.ID), &tg.MessagesReadHistoryRequest{
 		Peer: f.peer(), MaxID: msg.ID,
 	}); err != nil {

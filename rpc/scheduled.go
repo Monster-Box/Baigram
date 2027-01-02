@@ -166,11 +166,6 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		for _, item := range pending {
-			if item.MediaKind == database.MediaKindDice {
-				return nil, authErr(400, tg.ErrScheduleDateInvalid)
-			}
-		}
 		if peer.group != nil {
 			if !basicGroupMemberCan(peer.group, peer.members, viewerID, database.BasicGroupBanViewMessages) {
 				return nil, authErr(400, "CHAT_RESTRICTED")
@@ -405,9 +400,6 @@ type scheduledSend struct {
 }
 
 func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, viewerID int64, peerID int64, p scheduledSend, now int) (*tg.Updates, error) {
-	if p.mediaKind == database.MediaKindDice {
-		return nil, authErr(400, tg.ErrScheduleDateInvalid)
-	}
 	msg, _, err := st.CreateScheduledMessage(ctx, database.CreateScheduledMessageRequest{
 		OwnerID:              viewerID,
 		PeerID:               peerID,
@@ -601,9 +593,18 @@ func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Stor
 				releaseFrom(i + 1)
 				break
 			}
-			var err error
+			mediaID, cleanupDice, err := d.prepareScheduledDice(ctx, st, scheduled.OwnerID, scheduled.RandomID, scheduled.MediaKind, scheduled.MediaID)
+			if err != nil {
+				_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
+				releaseFrom(i + 1)
+				break
+			}
+			p.mediaID = mediaID
 			upd, err = d.sendBasicGroupMessage(ctx, st, scheduled.OwnerID, peer.group, peer.members, p)
 			if err != nil {
+				if cleanupDice != nil {
+					cleanupDice()
+				}
 				_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
 				releaseFrom(i + 1)
 				break
@@ -616,8 +617,18 @@ func (d *Dispatcher) sendClaimedScheduled(ctx context.Context, st *database.Stor
 			}
 			d.pushUpdatesExceptCurrent(ctx, scheduled.OwnerID, upd)
 		} else {
+			mediaID, cleanupDice, err := d.prepareScheduledDice(ctx, st, scheduled.OwnerID, scheduled.RandomID, scheduled.MediaKind, scheduled.MediaID)
+			if err != nil {
+				_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
+				releaseFrom(i + 1)
+				break
+			}
+			p.mediaID = mediaID
 			msg, _, pUpd, err := d.sendPrivateMessage(ctx, st, scheduled.OwnerID, peer.user, p)
 			if err != nil {
+				if cleanupDice != nil {
+					cleanupDice()
+				}
 				_ = st.ReleaseScheduledMessage(ctx, scheduled.OwnerID, scheduled.ID, err.Error(), now)
 				releaseFrom(i + 1)
 				break
@@ -778,9 +789,6 @@ func (d *Dispatcher) displayScheduledForward(ctx context.Context, st *database.S
 }
 
 func (d *Dispatcher) recheckScheduledForward(ctx context.Context, st *database.Store, ownerID int64, item *database.ScheduledMessage) error {
-	if item.MediaKind == database.MediaKindDice {
-		return authErr(400, tg.ErrScheduleDateInvalid)
-	}
 	fwd, err := d.downgradeScheduledForward(ctx, st, ownerID, item.Forward)
 	if err != nil {
 		return err
