@@ -286,3 +286,64 @@ func TestDeleteOrphanVenues(t *testing.T) {
 		t.Fatalf("referenced venue disappeared: %v", err)
 	}
 }
+func TestDeleteOrphanDiceMedia(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	owner := time.Now().UnixNano() & 0x3fffffffffffffff
+	orphan, used := owner, owner+1
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, "DELETE FROM messages WHERE from_id=?", owner)
+		_, _ = st.DB.ExecContext(ctx, "DELETE FROM dice_media WHERE id IN (?,?)", orphan, used)
+	})
+	for _, id := range []int64{orphan, used} {
+		if err := st.CreateDiceMedia(ctx, id, []byte{1}); err != nil {
+			t.Fatalf("create dice %d: %v", id, err)
+		}
+	}
+	if _, _, err := st.SendMessageEx(ctx, SendMessageRequest{FromID: owner, ToID: owner, Date: int(time.Now().Unix()), MediaKind: MediaKindDice, MediaID: used}); err != nil {
+		t.Fatalf("send dice message: %v", err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if _, err := st.DB.ExecContext(ctx, "UPDATE dice_media SET created_at=? WHERE id IN (?,?)", old, orphan, used); err != nil {
+		t.Fatalf("age dice: %v", err)
+	}
+	if _, err := st.DeleteOrphanDiceMedia(ctx, time.Now().Add(-24*time.Hour), 100); err != nil {
+		t.Fatalf("delete orphan dice: %v", err)
+	}
+	if _, err := st.GetDiceMedia(ctx, orphan); err == nil {
+		t.Fatal("orphan dice still present")
+	}
+	if _, err := st.GetDiceMedia(ctx, used); err != nil {
+		t.Fatalf("referenced dice disappeared: %v", err)
+	}
+}
+func TestDeleteUnreferencedDiceMedia(t *testing.T) {
+	st := openMediaTestStore(t)
+	ctx := context.Background()
+	owner := time.Now().UnixNano() & 0x3fffffffffffffff
+	orphan, used := owner, owner+1
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, "DELETE FROM messages WHERE from_id=?", owner)
+		_, _ = st.DB.ExecContext(ctx, "DELETE FROM dice_media WHERE id IN (?,?)", orphan, used)
+	})
+	for _, id := range []int64{orphan, used} {
+		if err := st.CreateDiceMedia(ctx, id, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := st.SendMessageEx(ctx, SendMessageRequest{FromID: owner, ToID: owner, Date: int(time.Now().Unix()), MediaKind: MediaKindDice, MediaID: used}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteUnreferencedDiceMedia(ctx, used); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetDiceMedia(ctx, used); err != nil {
+		t.Fatalf("referenced dice disappeared: %v", err)
+	}
+	if err := st.DeleteUnreferencedDiceMedia(ctx, orphan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetDiceMedia(ctx, orphan); err == nil {
+		t.Fatal("unreferenced dice still present")
+	}
+}

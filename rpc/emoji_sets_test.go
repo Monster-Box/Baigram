@@ -471,3 +471,64 @@ func TestSetTypingEmojiInteraction(t *testing.T) {
 	})
 	requireRPCError(t, err, "AUTH_KEY_UNREGISTERED")
 }
+
+func TestFetchedDiceSets(t *testing.T) {
+	dir := filepath.Join("..", "data", "dice-fetch")
+	if _, err := os.Stat(filepath.Join(dir, "manifest.json")); os.IsNotExist(err) {
+		t.Skip("fetched dice assets not present")
+	}
+	loadTestEmojiSets(t)
+	if err := LoadDiceSets(dir); err != nil {
+		t.Fatal(err)
+	}
+	if findEmojiSet(&tg.InputStickerSetShortName{ShortName: "AnimatedEmojies"}) == nil {
+		t.Fatal("ordinary emoji set lost after dice merge")
+	}
+	cases := []struct {
+		emoji   string
+		count   int
+		indexed bool
+	}{
+		{"\U0001f3b2", 7, true},
+		{"\U0001f3af", 7, true},
+		{"\U0001f3b3", 7, true},
+		{"\u26bd", 6, true},
+		{"\U0001f3c0", 6, true},
+		{"\U0001f3b0", 21, false},
+	}
+	for _, tc := range cases {
+		set := findEmojiSet(&tg.InputStickerSetDice{Emoticon: tc.emoji + "\ufe0f"})
+		if set == nil {
+			t.Fatalf("dice set not found for %q", tc.emoji)
+		}
+		if len(set.docs) != tc.count {
+			t.Fatalf("%q: got %d documents, want %d", tc.emoji, len(set.docs), tc.count)
+		}
+		for i, doc := range set.docs {
+			if doc.dcID != 2 {
+				t.Errorf("%q document %d: dc = %d", tc.emoji, i, doc.dcID)
+			}
+			if !tc.indexed {
+				continue
+			}
+			label := "#\u20e3"
+			if i > 0 {
+				label = fmt.Sprintf("%d\u20e3", i)
+			}
+			found := false
+			for _, pack := range set.packs {
+				if strings.ReplaceAll(pack.Emoticon, "\ufe0f", "") == label && len(pack.Documents) == 1 && pack.Documents[0] == doc.id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%q document %d does not match its numbered pack", tc.emoji, i)
+			}
+		}
+		if !tc.indexed && len(set.packs) != 10 {
+			t.Errorf("slots: got %d packs, want 10", len(set.packs))
+		}
+
+	}
+}

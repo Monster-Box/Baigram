@@ -110,6 +110,7 @@ func TestFaststartBlobAndTrackProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new store: %v", err)
 	}
+	t.Cleanup(func() { _ = ms.Close() })
 	data := testMP4(true, false)
 	key := "doc:424242"
 	if err := ms.WriteBlob(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {

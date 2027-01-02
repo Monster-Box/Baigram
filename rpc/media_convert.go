@@ -43,6 +43,12 @@ func (d *Dispatcher) messageMediaTL(ctx context.Context, st *database.Store, kin
 			return nil
 		}
 		return venueMessageMedia(venue)
+	case database.MediaKindDice:
+		dice, err := loadDiceMedia(ctx, st, id)
+		if err != nil {
+			return nil
+		}
+		return dice
 	}
 	return nil
 }

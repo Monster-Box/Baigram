@@ -54,6 +54,7 @@ func TestS3RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	var raw bytes.Buffer
 	if err := jpeg.Encode(&raw, image.NewRGBA(image.Rect(0, 0, 400, 300)), &jpeg.Options{Quality: 80}); err != nil {
 		t.Fatalf("encode: %v", err)

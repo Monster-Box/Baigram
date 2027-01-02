@@ -57,6 +57,20 @@ func NewCache(inner Storage, maxBytes int64, maxEntry int) *Cache {
 	}
 }
 
+func (c *Cache) Close() error {
+	c.mu.Lock()
+	c.totalBytes = 0
+	c.epoch++
+	c.lru.Init()
+	clear(c.items)
+	clear(c.byKey)
+	c.mu.Unlock()
+	if closer, ok := c.inner.(interface{ Close() error }); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
 func (c *Cache) Read(key string, offset int64, limit int) ([]byte, bool) {
 	ck := cacheKey{key: key, offset: offset, limit: limit}
 

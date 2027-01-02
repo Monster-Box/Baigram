@@ -40,6 +40,7 @@ func newAvatarTestDispatcher(t *testing.T) (*Dispatcher, *database.Store, *datab
 	if err != nil {
 		t.Fatalf("media: %v", err)
 	}
+	t.Cleanup(func() { _ = ms.Close() })
 	d := NewDispatcher(slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 	d.SetStore(st)
 	d.SetMedia(ms)

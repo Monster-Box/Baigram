@@ -194,6 +194,7 @@ func (l *Local) WriteReader(key string, r io.Reader, size int64) error {
 		return err
 	}
 	dst := l.path(key)
+	l.drop(dst)
 	if err := os.Rename(name, dst); err != nil {
 		_ = os.Remove(name)
 		return err
@@ -204,6 +205,7 @@ func (l *Local) WriteReader(key string, r io.Reader, size int64) error {
 
 func (l *Local) Delete(key string) error {
 	dst := l.path(key)
+	l.drop(dst)
 	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -212,6 +214,22 @@ func (l *Local) Delete(key string) error {
 }
 
 const hexDigits = "0123456789ABCDEF"
+
+func (l *Local) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, lf := range l.open {
+		lf.stale = true
+		lf.refs = 0
+		if lf.f != nil {
+			_ = lf.f.Close()
+			lf.f = nil
+		}
+	}
+	clear(l.open)
+	l.order.Init()
+	return nil
+}
 
 func escapeKey(key string) string {
 	var b strings.Builder

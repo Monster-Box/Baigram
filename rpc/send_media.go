@@ -43,6 +43,9 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if captionTooLong(req.Message) {
 			return nil, authErr(400, "MEDIA_CAPTION_TOO_LONG")
 		}
+		if err := rejectScheduledDice(req.ScheduleDate, req.Media); err != nil {
+			return nil, err
+		}
 		if req.ScheduleRepeatPeriod != 0 {
 			return nil, authErr(400, "SCHEDULE_DATE_INVALID")
 		}
@@ -75,7 +78,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			viewerID: viewerID, convPeerID: peerID, reply: req.ReplyTo,
 			peerID: peerID, text: req.Message, silent: req.Silent, entities: entities,
 			groupedIDKnown: true,
-		}, req.Media, req.InvertMedia, req.Noforwards)
+		}, req.Media, req.InvertMedia, req.Noforwards || (target.group != nil && target.group.NoForwards))
 		if req.ScheduleDate != 0 {
 			if upd, replayed, err := d.replayScheduled(ctx, st, viewerID, req.RandomID, req.ScheduleDate, fingerprint); err != nil {
 				return nil, err
@@ -98,6 +101,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		defer d.cleanupPreparedDice(st, media)
 		if media == nil && req.Message == "" {
 			return nil, authErr(400, "MESSAGE_EMPTY")
 		}
@@ -160,6 +164,9 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		for i := range req.MultiMedia {
 			albumMedias[i] = req.MultiMedia[i].Media
 		}
+		if err := rejectScheduledDice(req.ScheduleDate, albumMedias...); err != nil {
+			return nil, err
+		}
 		if err := d.checkGeoWriteRate(ctx, st, viewerID, albumMedias...); err != nil {
 			return nil, err
 		}
@@ -196,7 +203,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			items[i] = withMediaFingerprint(sendFingerprint{
 				viewerID: viewerID, convPeerID: peerID, reply: req.ReplyTo,
 				peerID: peerID, text: item.Message, silent: req.Silent, entities: encoded,
-			}, item.Media, req.InvertMedia, req.Noforwards)
+			}, item.Media, req.InvertMedia, req.Noforwards || (target.group != nil && target.group.NoForwards))
 		}
 		scheduled := req.ScheduleDate != 0 && (req.ScheduleDate == scheduleUntilOnline || req.ScheduleDate > now+scheduleImmediateWindow)
 		if target.group != nil && req.ScheduleDate == scheduleUntilOnline {
@@ -226,6 +233,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 			if err != nil {
 				return nil, err
 			}
+			defer d.cleanupPreparedDice(st, media)
 			if media == nil {
 				return nil, authErr(400, "MEDIA_INVALID")
 			}
@@ -335,6 +343,7 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
+		defer d.cleanupPreparedDice(st, media)
 		if media == nil {
 			return nil, authErr(400, "MEDIA_INVALID")
 		}
@@ -393,6 +402,8 @@ func mediaFingerprint(in tg.InputMediaClass) string {
 		return geoInputFingerprint(v.GeoPoint)
 	case *tg.InputMediaVenue:
 		return venueInputFingerprint(v)
+	case *tg.InputMediaDice:
+		return diceFingerprint(v.Emoticon)
 	}
 	return fmt.Sprintf("%T", in)
 }
@@ -419,4 +430,14 @@ func (d *Dispatcher) checkVoicePrivacy(ctx context.Context, st *database.Store, 
 		return authErr(403, "VOICE_MESSAGES_FORBIDDEN")
 	}
 	return nil
+}
+func (d *Dispatcher) cleanupPreparedDice(st *database.Store, media *resolvedMedia) {
+	if media == nil || media.dice == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := st.DeleteUnreferencedDiceMedia(ctx, media.diceID); err != nil {
+		d.log.Warn("cleanup dice media", "err", err)
+	}
 }

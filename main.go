@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Monster-Box/Baigram/admin/go"
+	admin "github.com/Monster-Box/Baigram/admin/go"
 	"github.com/Monster-Box/Baigram/clientcompat"
 	"github.com/Monster-Box/Baigram/database" //数据库
 	"github.com/Monster-Box/Baigram/gateway"
@@ -114,7 +114,7 @@ func main() {
 	}
 
 	host := get("HOST_IP", "127.0.0.1") //如果没用则127.0.0.1
-	bindHost := get("BIND_IP", host) //监听绑定地址；云主机NAT场景 HOST_IP 填公网IP 时 BIND_IP 设 0.0.0.0
+	bindHost := get("BIND_IP", host)    //监听绑定地址；云主机NAT场景 HOST_IP 填公网IP 时 BIND_IP 设 0.0.0.0
 	tcpPort := get("TCP_PORT", "9442")
 	wssPort := get("WSS_PORT", "8080")
 	testMode := get("TEST_MODE", "false") //默认不开启测试
@@ -395,6 +395,9 @@ func main() {
 	}
 	if err := rpc.LoadEmojiSets(get("EMOJI_DIR", "data/emoji")); err != nil {
 		slog.Warn("load emoji sets", "err", err)
+	}
+	if err := rpc.LoadDiceSets(get("DICE_DIR", "data/dice-fetch")); err != nil {
+		slog.Warn("load dice sets", "err", err)
 	}
 	wallpapersDir := get("WALLPAPERS_DIR", "data/wallps")
 	if err := rpc.LoadWallPapers(wallpapersDir); err != nil {
@@ -682,6 +685,11 @@ func main() {
 					slog.Debug("media: orphan contact cards", "count", n)
 				} else if err != nil {
 					slog.Warn("media: orphan contact cards", "err", err)
+				}
+				if n, err := store.DeleteOrphanDiceMedia(ctx, time.Now().Add(-24*time.Hour), 200); err == nil && n > 0 {
+					slog.Debug("media: orphan dice media", "count", n)
+				} else if err != nil {
+					slog.Warn("media: orphan dice media", "err", err)
 				}
 				//用独立的短超时
 				if n, err := func() (int64, error) {

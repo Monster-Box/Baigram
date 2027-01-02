@@ -93,6 +93,11 @@ func (s *Store) ensureMediaSchema(ctx context.Context) error {
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			KEY idx_owner (owner_id, id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS dice_media (
+			id BIGINT PRIMARY KEY,
+			data BLOB NOT NULL,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range tables {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
