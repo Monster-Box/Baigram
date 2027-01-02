@@ -536,3 +536,116 @@ func TestLoginTokenRegistryExpiry(t *testing.T) {
 		t.Fatalf("lookup accepted = %#v, err=%v", res, err)
 	}
 }
+
+// A QR login into a 2FA-protected account must stop at SESSION_PASSWORD_NEEDED:
+// the target session stays pending and unauthenticated until auth.checkPassword
+// succeeds with the 2FA password.
+func TestQRLoginRequiresPassword(t *testing.T) {
+	st := openTestStore(t)
+	d := newQRTestDispatcher(t, st)
+	ctx := context.Background()
+
+	u := newTestUser(t, st, "QR2FA")
+	t.Cleanup(func() {
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM messages WHERE from_id=? OR to_id=?`, u.ID, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM user_passwords WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM authorizations WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM auth_keys WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM revoked_auth_keys WHERE user_id=?`, u.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM users WHERE id=?`, u.ID)
+	})
+	seedPasswordDirectly(t, st, u.ID, "secret", time.Now().Add(-30*24*time.Hour).Unix())
+
+	oldSess := newAuthTestSession(t)
+	oldKey := normalizeKeyHex(oldSess.AuthKey.AuthKeyIDHex())
+	seedAuthorization(t, st, u.ID, oldKey, "Old Device", 0, false)
+
+	requester := newAuthTestSession(t)
+	requester.ID = 7101
+	requester.SetDeviceInfo(mtp.DeviceInfo{
+		APID: 2040, DeviceModel: "X99-BD3", SystemVersion: "Windows 11 x64", AppVersion: "7.4.3 x64",
+	})
+	requester.SetLastIP("8.8.8.8")
+	targetKey := normalizeKeyHex(requester.AuthKey.AuthKeyIDHex())
+	t.Cleanup(func() {
+		_ = st.Redis.Del(ctx, "auth:export_login_token:"+targetKey).Err()
+	})
+
+	exported, err := callRPCAsErr(t, d, requester, &tg.AuthExportLoginTokenRequest{APIID: 2040, APIHash: "test"})
+	if err != nil {
+		t.Fatalf("exportLoginToken: %v", err)
+	}
+	tok, ok := exported.(*tg.AuthLoginToken)
+	if !ok {
+		t.Fatalf("exportLoginToken = %T", exported)
+	}
+
+	scanner := newAuthTestSession(t)
+	scanner.ID = 7102
+	scanner.SetUserID(u.ID)
+	scannerKey := normalizeKeyHex(scanner.AuthKey.AuthKeyIDHex())
+	seedAuthorization(t, st, u.ID, scannerKey, "Scanner Device", 0, false)
+
+	accepted, err := callRPCAsErr(t, d, scanner, &tg.AuthAcceptLoginTokenRequest{Token: tok.Token})
+	if err != nil {
+		t.Fatalf("acceptLoginToken: %v", err)
+	}
+	if _, ok := accepted.(*tg.Authorization); !ok {
+		t.Fatalf("acceptLoginToken = %T, want *tg.Authorization", accepted)
+	}
+	row, found, err := st.AuthorizationByKey(ctx, targetKey)
+	if err != nil || !found || !row.PasswordPending || row.UserID != u.ID {
+		t.Fatalf("target authorization found=%v pending=%v user=%d err=%v", found, row.PasswordPending, row.UserID, err)
+	}
+	if got := requester.UserID(); got != 0 {
+		t.Fatalf("pending QR session userID = %d, want 0", got)
+	}
+
+	// The requester cannot get a login success without the 2FA password.
+	_, err = callRPCAsErr(t, d, requester, &tg.AuthExportLoginTokenRequest{APIID: 2040, APIHash: "test"})
+	requireAuthRPCError(t, err, 401, "SESSION_PASSWORD_NEEDED")
+	importer := newAuthTestSession(t)
+	_, err = callRPCAsErr(t, d, importer, &tg.AuthImportLoginTokenRequest{Token: tok.Token})
+	requireAuthRPCError(t, err, 401, "SESSION_PASSWORD_NEEDED")
+	// Business RPCs stay blocked while pending.
+	_, err = rawAuthCall(t, d, requester, &tg.AccountGetAuthorizationsRequest{})
+	requireAuthRPCError(t, err, 401, "AUTH_KEY_UNREGISTERED")
+	if history, herr := st.GetHistoryPage(ctx, u.ID, OfficialUserID, 0, 0, 0, 10); herr != nil || len(history) != 0 {
+		t.Fatalf("new login notice sent before 2FA: len=%d err=%v", len(history), herr)
+	}
+
+	pwdOut, err := rawAuthCall(t, d, requester, &tg.AccountGetPasswordRequest{})
+	if err != nil {
+		t.Fatalf("account.getPassword on pending QR session: %v", err)
+	}
+	pwd, ok := pwdOut.(*tg.AccountPassword)
+	if !ok {
+		t.Fatalf("account.getPassword = %T", pwdOut)
+	}
+	authOut, err := rawAuthCall(t, d, requester, &tg.AuthCheckPasswordRequest{
+		Password: testSRPClientCheck(t, pwd, "secret"),
+	})
+	if err != nil {
+		t.Fatalf("auth.checkPassword: %v", err)
+	}
+	if _, ok := authOut.(*tg.AuthAuthorization); !ok {
+		t.Fatalf("auth.checkPassword = %T, want *tg.AuthAuthorization", authOut)
+	}
+	if got := requester.UserID(); got != u.ID {
+		t.Fatalf("session userID after checkPassword = %d, want %d", got, u.ID)
+	}
+	row, found, err = st.AuthorizationByKey(ctx, targetKey)
+	if err != nil || !found || row.PasswordPending {
+		t.Fatalf("target authorization after 2FA found=%v pending=%v err=%v", found, row.PasswordPending, err)
+	}
+	importSuccess, err := callRPCAsErr(t, d, importer, &tg.AuthImportLoginTokenRequest{Token: tok.Token})
+	if err != nil {
+		t.Fatalf("importLoginToken after 2FA: %v", err)
+	}
+	if _, ok := importSuccess.(*tg.AuthLoginTokenSuccess); !ok {
+		t.Fatalf("import after 2FA = %T, want *tg.AuthLoginTokenSuccess", importSuccess)
+	}
+	if history, herr := st.GetHistoryPage(ctx, u.ID, OfficialUserID, 0, 0, 0, 10); herr != nil || len(history) != 1 {
+		t.Fatalf("new login notice after 2FA len=%d err=%v, want 1", len(history), herr)
+	}
+}

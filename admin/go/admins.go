@@ -22,6 +22,7 @@ var permissionModules = []permissionModule{
 	{Key: "apps", Label: "应用凭据"},
 	{Key: "calls", Label: "通话评价"}, //用calls 没有all calls
 	{Key: "auth_reports", Label: "验证码上报"},
+	{Key: "otp_webhook", Label: "邮箱验证码 Webhook"},
 	{Key: "wallpapers", Label: "默认壁纸"},
 }
 

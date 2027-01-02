@@ -983,6 +983,9 @@ func (d *Dispatcher) messageTL(ctx context.Context, st *database.Store, m *datab
 	if ents := decodeMessageEntities(m.Entities); len(ents) > 0 {
 		msg.SetEntities(ents)
 	}
+	if markup := replyMarkupTL(m.ReplyMarkup); markup != nil {
+		msg.SetReplyMarkup(markup)
+	}
 	if header := d.replyHeaderTL(ctx, st, m.FromID, m.ToID, m.Reply, viewerID); header != nil {
 		msg.SetReplyTo(header)
 	}
@@ -1257,4 +1260,47 @@ func (d *Dispatcher) pushMessageNow(ctx context.Context, st *database.Store, msg
 		return
 	}
 	d.pushToUser(targetID, upd)
+}
+
+// replyMarkupTL converts the persisted JSON reply markup into TL inline keyboard rows.
+func replyMarkupTL(raw []byte) tg.ReplyMarkupClass {
+	if len(raw) == 0 {
+		return nil
+	}
+	var rm database.ReplyMarkup
+	if err := json.Unmarshal(raw, &rm); err != nil || len(rm.Inline) == 0 {
+		return nil
+	}
+	rows := make([]tg.KeyboardInlineButtonRow, 0, len(rm.Inline))
+	for _, row := range rm.Inline {
+		buttons := make([]tg.KeyboardInlineButton, 0, len(row))
+		for _, b := range row {
+			if b.Text == "" || b.Data == "" {
+				continue
+			}
+			buttons = append(buttons, tg.KeyboardInlineButton{
+				Text: b.Text,
+				Type: &tg.InlineButtonTypeCallback{Data: []byte(b.Data)},
+			})
+		}
+		if len(buttons) > 0 {
+			rows = append(rows, tg.KeyboardInlineButtonRow{Buttons: buttons})
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return &tg.ReplyInlineMarkup{Rows: rows}
+}
+
+// encodeReplyMarkup marshals an inline keyboard for storage in messages.reply_markup.
+func encodeReplyMarkup(markup database.ReplyMarkup) []byte {
+	if len(markup.Inline) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(markup)
+	if err != nil {
+		return nil
+	}
+	return raw
 }

@@ -48,6 +48,7 @@ func newBasicGroupFixture(t *testing.T) *basicGroupFixture {
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM message_pins WHERE peer_id=?`, -chatID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM basic_group_invites WHERE chat_id=?`, -chatID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM basic_group_photo_previews WHERE chat_id=?`, -chatID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM basic_group_read_events WHERE group_id=?`, -chatID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM basic_group_members WHERE chat_id=?`, -chatID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM messages WHERE to_id=?`, -chatID)
 		_, _ = st.DB.ExecContext(ctx, `DELETE FROM basic_groups WHERE id=?`, -chatID)
@@ -363,13 +364,20 @@ func TestBasicGroupReadHistoryAndTyping(t *testing.T) {
 	for _, u := range diffOut.(*tg.UpdatesDifference).OtherUpdates {
 		if o, ok := u.(*tg.UpdateReadHistoryOutbox); ok && o.MaxID == msg.ID {
 			foundOutbox = true
-			if p, ok := o.Peer.(*tg.PeerUser); !ok || p.UserID != f.alice.ID {
+			if p, ok := o.Peer.(*tg.PeerChat); !ok || p.ChatID != f.chatID {
 				t.Fatalf("outbox peer = %+v", o.Peer)
 			}
 		}
 	}
 	if !foundOutbox {
 		t.Fatal("getDifference missing UpdateReadHistoryOutbox")
+	}
+	_, groupOutbox, err := f.st.ReadState(context.Background(), f.bob.ID, f.groupID)
+	if err != nil {
+		t.Fatalf("ReadState group outbox: %v", err)
+	}
+	if groupOutbox != int64(msg.ID) {
+		t.Fatalf("group outbox = %d, want %d", groupOutbox, msg.ID)
 	}
 
 	_, err = replyRPCErr(t, f.d, testSession(f.carol.ID), &tg.MessagesReadHistoryRequest{Peer: f.peer()})

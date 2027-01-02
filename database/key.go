@@ -39,14 +39,17 @@ type AuthKeyRecord struct {
 
 // LoadAuthKeyRecords loads only keys bound to a real user, never temp keys or orphans.
 func (s *Store) LoadAuthKeyRecords(ctx context.Context) ([]AuthKeyRecord, error) {
+	// A password_pending (unfinished 2FA) login must restore with userID 0 so
+	// the unauthenticated session is never indexed under the account or sent
+	// its pushes before the password is verified.
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT k.auth_key_id, k.auth_key, k.user_id, k.key_type, k.server_salt, k.expires_in, k.expires_at, k.created_at
-		FROM auth_keys k JOIN users u ON u.id = k.user_id
+		SELECT k.auth_key_id, k.auth_key,
+			CASE WHEN a.password_pending = 1 THEN 0 ELSE k.user_id END,
+			k.key_type, k.server_salt, k.expires_in, k.expires_at, k.created_at
+		FROM auth_keys k
+		JOIN authorizations a ON a.auth_key_id = k.auth_key_id AND a.user_id = k.user_id
+		JOIN users u ON u.id = k.user_id
 		WHERE k.key_type = 1
-		  AND EXISTS (
-			SELECT 1 FROM authorizations a
-			WHERE a.auth_key_id = k.auth_key_id AND a.user_id = k.user_id
-		  )
 		  AND NOT EXISTS (
 			SELECT 1 FROM revoked_auth_keys r WHERE r.auth_key_id = k.auth_key_id
 		  )`)
@@ -58,8 +61,15 @@ func (s *Store) LoadAuthKeyRecords(ctx context.Context) ([]AuthKeyRecord, error)
 
 // AuthKeyByIDActive 查未被撤销的 key, bindTempAuthKey 用
 func (s *Store) AuthKeyByIDActive(ctx context.Context, authKeyIDHex string) (AuthKeyRecord, bool, error) {
+	// password_pending keys report userID 0: callers resolving the permanent
+	// session of an unfinished 2FA login must not treat it as authenticated.
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT auth_key_id, auth_key, COALESCE(user_id,0), key_type, server_salt, expires_in, expires_at, created_at
+		SELECT k.auth_key_id, k.auth_key,
+			CASE WHEN EXISTS (
+				SELECT 1 FROM authorizations a
+				WHERE a.auth_key_id = k.auth_key_id AND a.password_pending = 1
+			) THEN 0 ELSE COALESCE(k.user_id,0) END,
+			k.key_type, k.server_salt, k.expires_in, k.expires_at, k.created_at
 		FROM auth_keys k
 		WHERE k.auth_key_id = ?
 		  AND NOT EXISTS (SELECT 1 FROM revoked_auth_keys r WHERE r.auth_key_id = k.auth_key_id)`, authKeyIDHex)

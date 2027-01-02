@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Monster-Box/Baigram/database"
@@ -24,6 +25,20 @@ const (
 	officialAvatarPhotoID int64 = 777000
 	defaultOfficialAvatar       = "view/baigram.png"
 )
+
+// officialDisplayName returns the 777000 account's current display name, used
+// in service messages instead of a hard-coded product name. Falls back to the
+// seeded default when the account row is missing or has no name.
+func officialDisplayName(ctx context.Context, st *database.Store) string {
+	if st != nil {
+		if u, err := st.GetUserByID(ctx, OfficialUserID); err == nil && u != nil {
+			if name := strings.TrimSpace(u.FirstName); name != "" {
+				return name
+			}
+		}
+	}
+	return officialFirstName
+}
 
 // SeedOfficialAccount creates the 777000 account if absent and seeds its avatar
 // from avatarPath so clients can render and download it. Idempotent.

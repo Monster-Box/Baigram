@@ -69,6 +69,10 @@ func (s *Store) editMessageOnce(ctx context.Context, messageID, editorID int64, 
 			`UPDATE messages SET edit_date=?, media_flags=(media_flags & ~?) | ? WHERE id=?`,
 			date, flags.Clear, flags.Set, messageID)
 	}
+	if err == nil && flags.SetReplyMarkup {
+		_, err = tx.ExecContext(ctx, `UPDATE messages SET reply_markup=? WHERE id=?`,
+			nullableBytes(flags.ReplyMarkup), messageID)
+	}
 	if err != nil {
 		return nil, 0, 0, err
 	}

@@ -98,27 +98,27 @@ func (c *diceTestConn) QueryContext(_ context.Context, query string, args []driv
 		return diceRows(1, []driver.Value{c.f.raw}), nil
 	case strings.Contains(query, "FROM users WHERE id=?"):
 		id := args[0].Value.(int64)
-		return diceRows(16, []driver.Value{id, "+10000000000", "", int64(123), "Dice", "", "", int64(0), int64(0), int64(0), int64(0), int64(0), nil, int64(0), time.Unix(1700000000, 0), false}), nil
+		return diceRows(17, []driver.Value{id, "+10000000000", "", int64(123), "Dice", "", "", int64(0), int64(0), int64(0), int64(0), int64(0), nil, int64(0), time.Unix(1700000000, 0), false, int64(0)}), nil
 	case strings.Contains(query, "FROM messages m"):
-		return diceRows(41), nil
+		return diceRows(42), nil
 	case strings.Contains(query, "FROM messages WHERE from_id=? AND random_id=?"):
 		if args[0].Value != int64(101) || args[1].Value != int64(1001) {
 			c.f.t.Errorf("unexpected replay identity: %v", args)
-			return diceRows(41), nil
+			return diceRows(42), nil
 		}
-		row := make([]driver.Value, 41)
+		row := make([]driver.Value, 42)
 		for i := range row {
 			row[i] = int64(0)
 		}
 		for _, i := range []int{3, 15, 27, 34} {
 			row[i] = ""
 		}
-		for _, i := range []int{11, 12, 14, 24} {
+		for _, i := range []int{11, 12, 14, 24, 41} {
 			row[i] = nil
 		}
 		row[0], row[1], row[2], row[4] = int64(10), int64(101), int64(101), int64(1700000000)
 		row[19], row[20], row[21], row[22] = int64(1001), database.MediaKindDice, int64(77), int64(c.f.flags)
-		return diceRows(41, row), nil
+		return diceRows(42, row), nil
 	case strings.Contains(query, "FROM message_hidden WHERE user_id=? AND message_id=?"):
 		return diceRows(1), nil
 	default:

@@ -26,6 +26,7 @@ type Authorization struct {
 	AppVersion           string
 	IP                   string
 	PasswordPending      bool
+	PendingCancelled     bool
 	EncryptedRequestsOff bool
 	CallRequestsOff      bool
 	Unconfirmed          bool
@@ -45,7 +46,7 @@ type AuthorizationClientInfo struct {
 }
 
 const authorizationColumns = `auth_key_id, user_id, hash, layer, device_model, platform,
-	system_version, api_id, app_version, ip, password_pending,
+	system_version, api_id, app_version, ip, password_pending, pending_cancelled,
 	encrypted_requests_disabled, call_requests_disabled, unconfirmed, ttl_days,
 	created_at, active_at`
 
@@ -98,16 +99,17 @@ func isRetryableTxErr(err error) bool {
 
 func scanAuthorization(row interface{ Scan(...any) error }) (Authorization, error) {
 	var a Authorization
-	var passwordPending, encOff, callOff, unconfirmed int
+	var passwordPending, pendingCancelled, encOff, callOff, unconfirmed int
 	err := row.Scan(
 		&a.AuthKeyID, &a.UserID, &a.Hash, &a.Layer, &a.DeviceModel, &a.Platform,
-		&a.SystemVersion, &a.APID, &a.AppVersion, &a.IP, &passwordPending,
+		&a.SystemVersion, &a.APID, &a.AppVersion, &a.IP, &passwordPending, &pendingCancelled,
 		&encOff, &callOff, &unconfirmed, &a.TTLDays, &a.CreatedAt, &a.ActiveAt,
 	)
 	if err != nil {
 		return Authorization{}, err
 	}
 	a.PasswordPending = passwordPending != 0
+	a.PendingCancelled = pendingCancelled != 0
 	a.EncryptedRequestsOff = encOff != 0
 	a.CallRequestsOff = callOff != 0
 	a.Unconfirmed = unconfirmed != 0
@@ -182,17 +184,17 @@ func (s *Store) upsertAuthorizationOnce(ctx context.Context, a Authorization, ha
 	return hash, nil
 }
 
-//插入一条新的授权记录
+// 插入一条新的授权记录
 func insertAuthorizationTx(ctx context.Context, tx *sql.Tx, a Authorization, hash int64) (int64, error) {
 	inserted := false
 	for round := 0; round < 8; round++ {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO authorizations
 				(auth_key_id, user_id, hash, layer, device_model, platform, system_version,
-				 api_id, app_version, ip, password_pending, ttl_days, created_at, active_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NOW(),NOW())`,
+				 api_id, app_version, ip, password_pending, pending_cancelled, ttl_days, created_at, active_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NOW(),NOW())`,
 			a.AuthKeyID, a.UserID, hash, a.Layer, a.DeviceModel, a.Platform,
-			a.SystemVersion, a.APID, a.AppVersion, a.IP, boolInt(a.PasswordPending), a.TTLDays)
+			a.SystemVersion, a.APID, a.AppVersion, a.IP, boolInt(a.PasswordPending), boolInt(a.PendingCancelled), a.TTLDays)
 		if err == nil {
 			inserted = true
 			break
@@ -225,9 +227,14 @@ func insertAuthorizationTx(ctx context.Context, tx *sql.Tx, a Authorization, has
 	return hash, nil
 }
 
-//原子持久化存储身份验证密钥及其针对 a.UserID 的授权
+// 原子持久化存储身份验证密钥及其针对 a.UserID 的授权
 func (s *Store) BindLoginKey(ctx context.Context, a Authorization, key []byte, keyType int,
 	salt int64, expiresIn int, expiresAt int64) (Authorization, bool, error) {
+	return s.BindLoginKeyWithEmail(ctx, a, key, keyType, salt, expiresIn, expiresAt, nil)
+}
+
+func (s *Store) BindLoginKeyWithEmail(ctx context.Context, a Authorization, key []byte, keyType int,
+	salt int64, expiresIn int, expiresAt int64, proof *LoginEmailProof) (Authorization, bool, error) {
 	if a.AuthKeyID == "" || a.UserID == 0 {
 		return Authorization{}, false, errors.New("authorization: auth_key_id and user_id are required")
 	}
@@ -242,7 +249,7 @@ func (s *Store) BindLoginKey(ctx context.Context, a Authorization, key []byte, k
 		return Authorization{}, false, errors.New("authorization: bad auth_key_id")
 	}
 	for attempt := 0; attempt < maxUpsertAttempts; attempt++ {
-		row, existed, err := s.bindLoginKeyOnce(ctx, a, key, keyType, salt, expiresIn, expiresAt, hash)
+		row, existed, err := s.bindLoginKeyOnce(ctx, a, key, keyType, salt, expiresIn, expiresAt, hash, proof)
 		if err == nil {
 			return row, existed, nil
 		}
@@ -254,7 +261,7 @@ func (s *Store) BindLoginKey(ctx context.Context, a Authorization, key []byte, k
 }
 
 func (s *Store) bindLoginKeyOnce(ctx context.Context, a Authorization, key []byte, keyType int,
-	salt int64, expiresIn int, expiresAt int64, hash int64) (Authorization, bool, error) {
+	salt int64, expiresIn int, expiresAt int64, hash int64, proof *LoginEmailProof) (Authorization, bool, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Authorization{}, false, err
@@ -269,20 +276,49 @@ func (s *Store) bindLoginKeyOnce(ctx context.Context, a Authorization, key []byt
 	}
 
 	var keyOwner sql.NullInt64
+	keyRowExists := true
 	err = tx.QueryRowContext(ctx,
 		`SELECT user_id FROM auth_keys WHERE auth_key_id = ? FOR UPDATE`, a.AuthKeyID).Scan(&keyOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		keyRowExists = false
+	} else if err != nil {
+		return Authorization{}, false, err
+	}
+
+	// 未完成的登录(卡在 2FA)不占用 auth key: 客户端放弃后换号登录会复用同一把 key,
+	// 允许新登录接管 pending 授权; 已完成的授权仍然拒绝改绑到其他用户。
+	existed := false
+	pendingTakeover := false
+	var existingUser, existingHash int64
+	var existingPending bool
+	err = tx.QueryRowContext(ctx,
+		`SELECT user_id, hash, password_pending FROM authorizations WHERE auth_key_id = ? FOR UPDATE`, a.AuthKeyID).
+		Scan(&existingUser, &existingHash, &existingPending)
 	switch {
+	case err == nil:
+		if existingUser != a.UserID {
+			if !existingPending {
+				return Authorization{}, false, ErrAuthKeyOwnerConflict
+			}
+			pendingTakeover = true
+		}
+		existed = true
+		hash = existingHash
 	case errors.Is(err, sql.ErrNoRows):
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO auth_keys (auth_key_id, auth_key, user_id, key_type, server_salt, expires_in, expires_at)
-			 VALUES (?,?,?,?,?,?,?)`,
-			a.AuthKeyID, key, a.UserID, keyType, salt, expiresIn, expiresAt); err != nil {
+	default:
+		return Authorization{}, false, err
+	}
+
+	if proof != nil {
+		if proof.Reset && existed && !existingPending {
+			return Authorization{}, false, ErrAuthKeyOwnerConflict
+		}
+		if err := proof.apply(ctx, tx, a); err != nil {
 			return Authorization{}, false, err
 		}
-	case err != nil:
-		return Authorization{}, false, err
-	default:
-		if keyOwner.Valid && keyOwner.Int64 != 0 && keyOwner.Int64 != a.UserID {
+	}
+	if keyRowExists {
+		if keyOwner.Valid && keyOwner.Int64 != 0 && keyOwner.Int64 != a.UserID && !pendingTakeover {
 			return Authorization{}, false, ErrAuthKeyOwnerConflict
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -290,31 +326,38 @@ func (s *Store) bindLoginKeyOnce(ctx context.Context, a Authorization, key []byt
 			a.UserID, salt, expiresAt, a.AuthKeyID); err != nil {
 			return Authorization{}, false, err
 		}
+	} else {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO auth_keys (auth_key_id, auth_key, user_id, key_type, server_salt, expires_in, expires_at)
+			 VALUES (?,?,?,?,?,?,?)`,
+			a.AuthKeyID, key, a.UserID, keyType, salt, expiresIn, expiresAt); err != nil {
+			return Authorization{}, false, err
+		}
 	}
 
-	existed := false
-	var existingUser, existingHash int64
-	err = tx.QueryRowContext(ctx,
-		`SELECT user_id, hash FROM authorizations WHERE auth_key_id = ? FOR UPDATE`, a.AuthKeyID).
-		Scan(&existingUser, &existingHash)
-	switch {
-	case err == nil:
-		if existingUser != a.UserID {
-			return Authorization{}, false, ErrAuthKeyOwnerConflict
-		}
-		existed = true
-		hash = existingHash
+	if existed {
 		if err := updateAuthorizationTx(ctx, tx, a, hash); err != nil {
 			return Authorization{}, false, err
 		}
-	case errors.Is(err, sql.ErrNoRows):
+		if existingPending {
+			// 新的登录覆盖旧的未完成登录(同账号重试或换账号接管): 这是一段全新
+			// 的登录会话, 刷新创建/活跃时间并清除旧的未确认/取消标记.
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE authorizations SET created_at=NOW(), active_at=NOW(), unconfirmed=0, pending_cancelled=0 WHERE auth_key_id=?`,
+				a.AuthKeyID); err != nil {
+				return Authorization{}, false, err
+			}
+		}
+		if pendingTakeover {
+			// 旧账号的未完成登录不算已存在的授权, 新登录按首次登录处理(通知/注册).
+			existed = false
+		}
+	} else {
 		insertedHash, ierr := insertAuthorizationTx(ctx, tx, a, hash)
 		if ierr != nil {
 			return Authorization{}, false, ierr
 		}
 		hash = insertedHash
-	default:
-		return Authorization{}, false, err
 	}
 
 	row, err := scanAuthorization(tx.QueryRowContext(ctx,
@@ -341,6 +384,7 @@ func updateAuthorizationTx(ctx context.Context, tx *sql.Tx, a Authorization, has
 			app_version = IF(? <> '', ?, app_version),
 			ip = IF(? <> '', ?, ip),
 			password_pending = ?,
+			pending_cancelled = ?,
 			ttl_days = IF(? > 0, ?, ttl_days),
 			active_at = NOW()
 		WHERE auth_key_id = ?`,
@@ -351,7 +395,7 @@ func updateAuthorizationTx(ctx context.Context, tx *sql.Tx, a Authorization, has
 		a.APID, a.APID,
 		a.AppVersion, a.AppVersion,
 		a.IP, a.IP,
-		boolInt(a.PasswordPending),
+		boolInt(a.PasswordPending), boolInt(a.PendingCancelled),
 		a.TTLDays, a.TTLDays,
 		a.AuthKeyID)
 	return err
@@ -478,7 +522,7 @@ func putAuthKeyTombstone(ctx context.Context, tx *sql.Tx, keyHex string, userID 
 	return err
 }
 
-//用于判断 keyHex 是否存在撤销标记
+// 用于判断 keyHex 是否存在撤销标记
 func (s *Store) IsAuthKeyRevoked(ctx context.Context, keyHex string) (bool, error) {
 	var one int
 	err := s.DB.QueryRowContext(ctx,
@@ -492,7 +536,7 @@ func (s *Store) IsAuthKeyRevoked(ctx context.Context, keyHex string) (bool, erro
 	return true, nil
 }
 
-//遇到数据库死锁 重试fn
+// 遇到数据库死锁 重试fn
 func retryDeadlock(fn func() error) error {
 	var err error
 	for attempt := 0; attempt < maxUpsertAttempts; attempt++ {
@@ -528,6 +572,75 @@ func (s *Store) deleteAuthorizationByKeyOnce(ctx context.Context, keyHex string)
 		return err
 	}
 	return tx.Commit()
+}
+
+// PendingAuthorizationTTL is how long a password_pending (unfinished 2FA)
+// login may stay around regardless of the user's normal authorization TTL.
+const PendingAuthorizationTTL = 24 * time.Hour
+
+// CancelPendingAuthorization marks a password_pending authorization as
+// cancelled (incomplete login) so auth.checkPassword can no longer promote it,
+// while the row stays visible in the device list until expiry/termination.
+func (s *Store) CancelPendingAuthorization(ctx context.Context, keyHex string, userID int64) (bool, error) {
+	if keyHex == "" || userID <= 0 {
+		return false, nil
+	}
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE authorizations SET pending_cancelled=1
+		 WHERE auth_key_id=? AND user_id=? AND password_pending=1 AND pending_cancelled=0`,
+		keyHex, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// DeletePendingAuthorizationByKey removes the authorization row of an
+// unfinished password_pending login (the client cancelled the 2FA login flow)
+// without deleting or tombstoning the auth key, so the same key can start a
+// new login immediately. The auth key's user binding is released as well.
+func (s *Store) DeletePendingAuthorizationByKey(ctx context.Context, keyHex string, userID int64, createdBefore time.Time) (Authorization, bool, error) {
+	if keyHex == "" || userID <= 0 {
+		return Authorization{}, false, nil
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Authorization{}, false, err
+	}
+	defer tx.Rollback()
+	a, err := scanAuthorization(tx.QueryRowContext(ctx,
+		`SELECT `+authorizationColumns+` FROM authorizations WHERE auth_key_id = ? FOR UPDATE`, keyHex))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Authorization{}, false, nil
+	}
+	if err != nil {
+		return Authorization{}, false, err
+	}
+	if !a.PasswordPending || a.UserID != userID {
+		// Only unfinished logins of the expected account may be retired lazily;
+		// a concurrent checkPassword or takeover changes the row.
+		return Authorization{}, false, nil
+	}
+	if !createdBefore.IsZero() && !a.CreatedAt.Before(createdBefore) {
+		// The pending row was refreshed by a newer login attempt.
+		return Authorization{}, false, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM authorizations WHERE auth_key_id = ?`, keyHex); err != nil {
+		return Authorization{}, false, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE auth_keys SET user_id = 0 WHERE auth_key_id = ?`, keyHex); err != nil {
+		return Authorization{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Authorization{}, false, err
+	}
+	return a, true, nil
 }
 
 func (s *Store) DeleteAuthorizationByHash(ctx context.Context, userID, hash int64) (Authorization, bool, error) {
@@ -790,13 +903,14 @@ func (s *Store) ExpireAuthorizations(ctx context.Context, limit int) ([]Authoriz
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	pendingHours := int(PendingAuthorizationTTL / time.Hour)
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT `+authorizationColumns+`
 		FROM authorizations
-		WHERE ttl_days > 0
-		  AND active_at < DATE_SUB(NOW(), INTERVAL ttl_days DAY)
+		WHERE (ttl_days > 0 AND active_at < DATE_SUB(NOW(), INTERVAL ttl_days DAY))
+		   OR (password_pending = 1 AND created_at < DATE_SUB(NOW(), INTERVAL ? HOUR))
 		ORDER BY active_at
-		LIMIT ?`, limit)
+		LIMIT ?`, pendingHours, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -825,8 +939,10 @@ func (s *Store) ExpireAuthorizations(ctx context.Context, limit int) ([]Authoriz
 	for _, a := range expired {
 		res, err := tx.ExecContext(ctx, `
 			DELETE FROM authorizations
-			WHERE auth_key_id = ? AND ttl_days > 0
-			  AND active_at < DATE_SUB(NOW(), INTERVAL ttl_days DAY)`, a.AuthKeyID)
+			WHERE auth_key_id = ?
+			  AND ((ttl_days > 0 AND active_at < DATE_SUB(NOW(), INTERVAL ttl_days DAY))
+			    OR (password_pending = 1 AND created_at < DATE_SUB(NOW(), INTERVAL ? HOUR)))`,
+			a.AuthKeyID, pendingHours)
 		if err != nil {
 			return nil, err
 		}
@@ -901,14 +1017,13 @@ func (s *Store) OldAuthorizations(ctx context.Context, userID int64, excludeKey 
 	return out, rows.Err()
 }
 
-
 func (s *Store) PromptAuthorizations(ctx context.Context, userID int64, excludeKey string, cutoff time.Time) ([]Authorization, error) {
 	rows, err := s.DB.QueryContext(ctx, // 执行带上下文的参数化查询
 		"SELECT "+authorizationColumns+` FROM authorizations
-		 WHERE user_id=? AND auth_key_id<>? AND (unconfirmed=0 OR created_at<=?)
+		 WHERE user_id=? AND auth_key_id<>? AND password_pending=0 AND (unconfirmed=0 OR created_at<=?)
 		 ORDER BY created_at`, userID, excludeKey, cutoff)
 	if err != nil {
-		return nil, err//返回空切片和错误
+		return nil, err //返回空切片和错误
 	}
 	defer rows.Close()
 	out := make([]Authorization, 0, 4)
@@ -917,17 +1032,17 @@ func (s *Store) PromptAuthorizations(ctx context.Context, userID int64, excludeK
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, a)// 追加到结果切片
+		out = append(out, a) // 追加到结果切片
 	}
 	return out, rows.Err()
 }
 
 // 检查用户是否存在除excludeKey 之外的已确认授权
 func (s *Store) HasConfirmedOtherAuthorization(ctx context.Context, userID int64, excludeKey string) (bool, error) {
-	var one int// 用于接收占位查询结果的变量
+	var one int // 用于接收占位查询结果的变量
 	err := s.DB.QueryRowContext(ctx,
 		`SELECT 1 FROM authorizations
-		 WHERE user_id=? AND auth_key_id<>? AND unconfirmed=0
+		 WHERE user_id=? AND auth_key_id<>? AND password_pending=0 AND unconfirmed=0
 		 LIMIT 1`, userID, excludeKey).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) { //未查到任何记录
 		return false, nil

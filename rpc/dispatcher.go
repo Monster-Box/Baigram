@@ -45,6 +45,9 @@ type Dispatcher struct {
 	knownApp func(int32) bool
 	//apiStore validates api credentials against the database app list
 	apiStore *database.Store
+	// Authentication code delivery, configured before accepting traffic.
+	email           EmailDelivery
+	localTestSMSLog bool
 	//store backs auth handlers
 	store          *database.Store
 	photos         *photoCache
@@ -74,6 +77,7 @@ type Dispatcher struct {
 	pushKeys          func(userID int64, keys []string, obj bin.Object) int
 	sessionPush       func(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int
 	sessionPushExcept func(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int
+	sessionPushAny    func(authKeyIDHex string, sessionID int64, obj bin.Object) int
 	// selfPhotoEchoPushDelay delays echoing avatar updates back to the current session so DrKLO's
 	// RPC response callback cannot overwrite the pushed has_video/stripped_thumb projection.
 	// <= 0 pushes synchronously (used by tests).
@@ -248,6 +252,7 @@ func NewDispatcher(log *slog.Logger) *Dispatcher {
 	registerBasicGroupHandlers(d)
 	registerForwardHandler(d)
 	registerReadDateHandlers(d)
+	registerReadParticipantsHandler(d)
 	registerSendMediaHandlers(d)
 	registerScheduledHandlers(d)
 	registerPinHandlers(d)
@@ -311,6 +316,12 @@ func (d *Dispatcher) SetKeyPusher(p func(userID int64, keys []string, obj bin.Ob
 
 func (d *Dispatcher) SetSessionExcluder(p func(userID int64, authKeyIDHex string, sessionID int64, obj bin.Object) int) {
 	d.sessionPushExcept = p
+}
+
+// SetSessionPusherAny installs a pusher that targets a session by auth key and
+// session id without requiring a user binding (pending QR logins).
+func (d *Dispatcher) SetSessionPusherAny(p func(authKeyIDHex string, sessionID int64, obj bin.Object) int) {
+	d.sessionPushAny = p
 }
 
 func (d *Dispatcher) SetPhoneService(s *phone.Service) {
@@ -462,7 +473,7 @@ func (d *Dispatcher) handleAtLayer(ctx context.Context, sess *mtp.Session, layer
 	sym := taken.Mark().Sym()
 	d.log.Debug("rpc: request", "sym", layerx.SymName(sym), "layer", layer, "ctor", ctor)
 
-	if !isPreLogin(sym) {
+	if !isPreLogin(sym) && !isLoginEmailSetup(taken.Mark()) {
 		if sess == nil || sess.AuthKey == nil || !d.authorizedSession(sess) {
 			d.log.Debug("rpc: unauthorized", "sym", layerx.SymName(sym), "layer", layer)
 			return mtp.RPCResult(msgID, mtp.RPCError(401, "AUTH_KEY_UNREGISTERED")), nil
