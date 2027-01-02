@@ -196,8 +196,8 @@ func (s *Store) DeleteOrphanDiceMedia(ctx context.Context, before time.Time, lim
 		 WHERE created_at < ?
 		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='dice' AND m.media_id=dice_media.id)
 		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='dice' AND m.reply_media_id=dice_media.id)
-		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='dice' AND s.media_id=dice_media.id)
-		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='dice' AND s.reply_media_id=dice_media.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='dice' AND s.media_id=dice_media.id AND s.state IN ('pending','dispatching'))
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='dice' AND s.reply_media_id=dice_media.id AND s.state IN ('pending','dispatching'))
 		 LIMIT ?`, before, limit)
 	if err != nil {
 		return 0, err
@@ -205,6 +205,6 @@ func (s *Store) DeleteOrphanDiceMedia(ctx context.Context, before time.Time, lim
 	return res.RowsAffected()
 }
 func (s *Store) DeleteUnreferencedDiceMedia(ctx context.Context, id int64) error {
-	_, err := s.DB.ExecContext(ctx, `DELETE FROM dice_media WHERE id = ? AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='dice' AND m.media_id=dice_media.id) AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='dice' AND m.reply_media_id=dice_media.id) AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='dice' AND s.media_id=dice_media.id) AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='dice' AND s.reply_media_id=dice_media.id)`, id)
+	_, err := s.DB.ExecContext(ctx, `DELETE FROM dice_media WHERE id = ? AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='dice' AND m.media_id=dice_media.id) AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='dice' AND m.reply_media_id=dice_media.id) AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='dice' AND s.media_id=dice_media.id AND s.state IN ('pending','dispatching')) AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='dice' AND s.reply_media_id=dice_media.id AND s.state IN ('pending','dispatching'))`, id)
 	return err
 }

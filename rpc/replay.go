@@ -600,9 +600,6 @@ func (d *Dispatcher) albumScheduledReplay(ctx context.Context, st *database.Stor
 }
 
 func (d *Dispatcher) scheduledMessageUpdates(ctx context.Context, st *database.Store, viewerID int64, msg database.ScheduledMessage, randomID int64, date int) (*tg.Updates, error) {
-	if msg.MediaKind == database.MediaKindDice {
-		return nil, authErr(400, tg.ErrScheduleDateInvalid)
-	}
 	users := make([]tg.UserClass, 0, 2)
 	if me, err := st.GetUserByID(ctx, viewerID); err == nil && me != nil {
 		users = append(users, d.userTLFor(ctx, st, me, viewerID))

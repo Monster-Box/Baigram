@@ -19,14 +19,11 @@ import (
 // An in-memory SQL fixture exercises the real RPC/replay code without services.
 // Unexpected reads, writes and transactions fail the test instead of reaching a DB.
 type diceTestDB struct {
-	t            *testing.T
-	raw          []byte
-	flags        int
-	readErr      error
-	allowCreate  bool
-	scheduleDate int
-	allowCancel  bool
-	cancelled    bool
+	t           *testing.T
+	raw         []byte
+	flags       int
+	readErr     error
+	allowCreate bool
 }
 
 func (f *diceTestDB) Connect(context.Context) (driver.Conn, error) { return &diceTestConn{f}, nil }
@@ -43,25 +40,11 @@ func (c *diceTestConn) Prepare(string) (driver.Stmt, error) {
 }
 func (c *diceTestConn) Close() error { return nil }
 func (c *diceTestConn) Begin() (driver.Tx, error) {
-	if c.f.allowCancel {
-		return diceTestTx{}, nil
-	}
 	c.f.t.Error("unexpected transaction")
 	return nil, errors.New("unexpected transaction")
 }
 
-type diceTestTx struct{}
-
-func (diceTestTx) Commit() error   { return nil }
-func (diceTestTx) Rollback() error { return nil }
 func (c *diceTestConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if c.f.allowCancel && strings.HasPrefix(query, "UPDATE scheduled_messages SET state=?, updated_at=?") {
-		if args[0].Value != database.ScheduledStateDeleted {
-			c.f.t.Errorf("wrong cancelled state: %v", args[0])
-		}
-		c.f.cancelled = true
-		return driver.RowsAffected(1), nil
-	}
 	if c.f.allowCreate && query == "INSERT INTO dice_media (id, data) VALUES (?, ?)" {
 		c.f.raw = append([]byte(nil), args[1].Value.([]byte)...)
 		return driver.RowsAffected(1), nil
@@ -71,23 +54,6 @@ func (c *diceTestConn) ExecContext(_ context.Context, query string, args []drive
 }
 func (c *diceTestConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	switch {
-	case c.f.allowCancel && query == "SELECT id FROM users WHERE id=? FOR UPDATE":
-		return diceRows(1, []driver.Value{int64(101)}), nil
-	case c.f.scheduleDate != 0 && strings.Contains(query, "FROM scheduled_messages"):
-		row := make([]driver.Value, 43)
-		for i := range row {
-			row[i] = int64(0)
-		}
-		for _, i := range []int{4, 13, 21, 30, 37} {
-			row[i] = ""
-		}
-		for _, i := range []int{9, 10, 12, 28} {
-			row[i] = nil
-		}
-		row[0], row[1], row[2], row[3] = int64(101), int64(1), int64(101), int64(1001)
-		row[16], row[18], row[24], row[25] = int64(c.f.scheduleDate), database.ScheduledStatePending, database.MediaKindDice, int64(77)
-		row[35], row[39] = int64(10), int64(101)
-		return diceRows(43, row), nil
 	case query == "SELECT data FROM dice_media WHERE id = ?":
 		if c.f.readErr != nil {
 			return nil, c.f.readErr
@@ -231,9 +197,6 @@ func TestDiceImmediateResolve(t *testing.T) {
 	fixture.allowCreate = true
 	d := newEmojiTestDispatcher()
 	input := &tg.InputMediaDice{Emoticon: "\u26bd\ufe0f"}
-	if err := rejectScheduledDice(0, input); err != nil {
-		t.Fatal(err)
-	}
 	media, err := d.resolveInputMedia(context.Background(), st, 101, input)
 	if err != nil {
 		t.Fatal(err)
@@ -245,39 +208,43 @@ func TestDiceImmediateResolve(t *testing.T) {
 	if err != nil || saved.Emoticon != media.dice.Emoticon || saved.Value != media.dice.Value {
 		t.Fatalf("persisted roll changed: %v %v", saved, err)
 	}
-	if err := rejectScheduledDice(1700003600, &tg.InputMediaEmpty{}); err != nil {
-		t.Fatal("non-dice scheduling changed")
-	}
 }
 
-func TestDiceSchedulingGuards(t *testing.T) {
+func TestScheduledDicePlaceholder(t *testing.T) {
+	st, fixture := diceTestStore(t, "", 0)
+	fixture.raw = nil
+	fixture.allowCreate = true
 	d := newEmojiTestDispatcher()
 	ctx := context.Background()
-	_, err := d.scheduleOutgoing(ctx, nil, 101, 202, scheduledSend{mediaKind: database.MediaKindDice, scheduleDate: 1700003600}, 1700000000)
-	requireRPCError(t, err, tg.ErrScheduleDateInvalid)
-	item := database.ScheduledMessage{MediaKind: database.MediaKindDice}
-	_, err = d.scheduledMessageUpdates(ctx, nil, 101, item, 1, 1700000000)
-	requireRPCError(t, err, tg.ErrScheduleDateInvalid)
-	err = d.recheckScheduledForward(ctx, nil, 101, &item)
-	requireRPCError(t, err, tg.ErrScheduleDateInvalid)
-}
 
-func TestDiceLegacyScheduledWire(t *testing.T) {
-	st, fixture := diceTestStore(t, "\U0001f3b2", 0)
-	fixture.scheduleDate = int(time.Now().Unix()) + 3600
-	d := newEmojiTestDispatcher()
-	d.SetStore(st)
-	_, err := callRPCAsErr(t, d, testSession(101), &tg.MessagesSendScheduledMessagesRequest{Peer: &tg.InputPeerSelf{}, ID: []int{1}})
-	requireRPCError(t, err, tg.ErrScheduleDateInvalid)
-	// A scheduled forwarding replay must not bypass the new validation.
-	_, err = callRPCAsErr(t, d, testSession(101), &tg.MessagesForwardMessagesRequest{
-		FromPeer: &tg.InputPeerSelf{}, ToPeer: &tg.InputPeerSelf{}, ID: []int{10}, RandomID: []int64{1001}, ScheduleDate: fixture.scheduleDate,
-	})
-	requireRPCError(t, err, tg.ErrScheduleDateInvalid)
-	fixture.allowCancel = true
-	d.deliverScheduled(context.Background(), st, database.ScheduledMessage{OwnerID: 101, PeerID: 101, ID: 1, MediaKind: database.MediaKindDice}, int(time.Now().Unix()))
-	if !fixture.cancelled {
-		t.Fatal("background delivery did not cancel the legacy roll")
+	id, placeholder, err := createScheduledDiceMedia(ctx, st, "\u26bd\ufe0f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id == 0 || placeholder.Emoticon != "\u26bd" || placeholder.Value != 0 {
+		t.Fatalf("placeholder = %#v", placeholder)
+	}
+	saved, err := loadDiceMedia(ctx, st, id)
+	if err != nil || saved.Emoticon != "\u26bd" || saved.Value != 0 {
+		t.Fatalf("stored placeholder = %#v, %v", saved, err)
+	}
+	if _, _, err := createScheduledDiceMedia(ctx, st, "not-a-dice"); err == nil {
+		t.Fatal("invalid scheduled dice emoji accepted")
+	}
+
+	// A die that already has a value (e.g. a scheduled forward) is delivered
+	// unchanged without creating a new row.
+	st2, _ := diceTestStore(t, "\U0001f3b2", 0)
+	mediaID, cleanup, err := d.prepareScheduledDice(ctx, st2, 101, 0, database.MediaKindDice, 77)
+	if err != nil || mediaID != 77 || cleanup != nil {
+		t.Fatalf("already rolled dice prepared: id=%d cleanup=%v err=%v", mediaID, cleanup != nil, err)
+	}
+	kept, err := loadDiceMedia(ctx, st2, 77)
+	if err != nil || kept.Value != 4 {
+		t.Fatalf("already rolled dice changed: %#v, %v", kept, err)
+	}
+	if mediaID, cleanup, err := d.prepareScheduledDice(ctx, st2, 101, 0, database.MediaKindPhoto, 55); err != nil || mediaID != 55 || cleanup != nil {
+		t.Fatalf("non-dice media touched: id=%d cleanup=%v err=%v", mediaID, cleanup != nil, err)
 	}
 }
 

@@ -2465,8 +2465,10 @@ const BasicGroupReadMarkExpireSeconds = 7 * 24 * 60 * 60
 
 // MarkBasicGroupRead updates the reader's inbox boundary, records a read mark
 // event for getMessageReadParticipants, and advances every other member's
-// group outbox boundary to the minimum read position of the remaining members.
-// The outbox map contains only members whose boundary advanced.
+// group outbox boundary to the maximum read position reached by any other
+// member: a basic-group message is marked read for its sender as soon as any
+// other member has read it. The outbox map contains only members whose
+// boundary advanced.
 func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID int64, date int) (int, map[int64]int, map[int64]int64, error) {
 	ptsByUser := make(map[int64]int)
 	outboxByUser := make(map[int64]int64)
@@ -2524,7 +2526,7 @@ func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID
 			return err
 		}
 		rows, err := tx.QueryContext(ctx,
-			`SELECT bgm.user_id, COALESCE(dr.read_inbox_max_id,0), COALESCE(dr.read_outbox_max_id,0), bgm.available_min_id
+			`SELECT bgm.user_id, COALESCE(dr.read_inbox_max_id,0), COALESCE(dr.read_outbox_max_id,0)
 			 FROM basic_group_members bgm
 			 LEFT JOIN dialog_read dr ON dr.owner_id=bgm.user_id AND dr.peer_id=bgm.chat_id
 			 WHERE bgm.chat_id=? ORDER BY bgm.user_id`, groupID)
@@ -2539,15 +2541,9 @@ func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID
 		members := make([]memberRead, 0)
 		for rows.Next() {
 			var m memberRead
-			var availableMinID int64
-			if err := rows.Scan(&m.userID, &m.inbox, &m.outbox, &availableMinID); err != nil {
+			if err := rows.Scan(&m.userID, &m.inbox, &m.outbox); err != nil {
 				rows.Close()
 				return err
-			}
-			// Messages before a member's available_min_id are invisible to
-			// them, so they cannot block read receipts for those messages.
-			if availableMinID > 0 && availableMinID-1 > m.inbox {
-				m.inbox = availableMinID - 1
 			}
 			members = append(members, m)
 		}
@@ -2563,34 +2559,37 @@ func (s *Store) MarkBasicGroupRead(ctx context.Context, viewerID, groupID, maxID
 			if target.userID == viewerID {
 				continue
 			}
-			minOther := int64(-1)
+			// Any other member's read advances the target's outbox boundary:
+			// Telegram shows the second tick in basic groups as soon as at
+			// least one other member has read the message.
+			maxOther := int64(0)
 			for _, other := range members {
 				if other.userID == target.userID {
 					continue
 				}
-				if minOther < 0 || other.inbox < minOther {
-					minOther = other.inbox
+				if other.inbox > maxOther {
+					maxOther = other.inbox
 				}
 			}
-			if minOther <= 0 || minOther <= target.outbox {
+			if maxOther <= 0 || maxOther <= target.outbox {
 				continue
 			}
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO dialog_read (owner_id, peer_id, read_inbox_max_id, read_outbox_max_id)
 				 VALUES (?,?,0,?)
 				 ON DUPLICATE KEY UPDATE read_outbox_max_id=GREATEST(read_outbox_max_id,VALUES(read_outbox_max_id))`,
-				target.userID, groupID, minOther); err != nil {
+				target.userID, groupID, maxOther); err != nil {
 				return err
 			}
 			pts, err := nextPtsTx(ctx, tx, target.userID, date)
 			if err != nil {
 				return err
 			}
-			if err := appendUpdateTx(ctx, tx, target.userID, pts, date, UpdateKindReadOutbox, minOther, groupID); err != nil {
+			if err := appendUpdateTx(ctx, tx, target.userID, pts, date, UpdateKindReadOutbox, maxOther, groupID); err != nil {
 				return err
 			}
 			ptsByUser[target.userID] = pts
-			outboxByUser[target.userID] = minOther
+			outboxByUser[target.userID] = maxOther
 		}
 		if err := tx.Commit(); err != nil {
 			return err

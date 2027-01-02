@@ -119,11 +119,6 @@ func (d *Dispatcher) dropScheduled(ctx context.Context, st *database.Store, item
 }
 
 func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, item database.ScheduledMessage, now int) {
-	// Cancel legacy queued dice: their results may already have been inspected.
-	if item.MediaKind == database.MediaKindDice {
-		d.dropScheduled(ctx, st, item, now, "SCHEDULE_DATE_INVALID")
-		return
-	}
 	var user *database.User
 	var group *database.BasicGroup
 	var members []database.BasicGroupMember
@@ -175,10 +170,20 @@ func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, i
 		mediaKind: item.MediaKind, mediaID: item.MediaID, mediaFlags: item.MediaFlags,
 		groupedID: item.GroupedID, entities: item.Entities,
 	}
+	mediaID, cleanupDice, err := d.prepareScheduledDice(ctx, st, item.OwnerID, item.RandomID, item.MediaKind, item.MediaID)
+	if err != nil {
+		_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, err.Error(), now)
+		d.log.Warn("scheduled: prepare dice", "owner", item.OwnerID, "id", item.ID, "err", err)
+		return
+	}
+	p.mediaID = mediaID
 	var sentID int64
 	if group != nil {
 		upd, err := d.sendBasicGroupMessage(ctx, st, item.OwnerID, group, members, p)
 		if err != nil {
+			if cleanupDice != nil {
+				cleanupDice()
+			}
 			_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, err.Error(), now)
 			d.log.Warn("scheduled: deliver group", "owner", item.OwnerID, "id", item.ID, "err", err)
 			return
@@ -193,6 +198,9 @@ func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, i
 	} else {
 		msg, _, _, err := d.sendPrivateMessage(ctx, st, item.OwnerID, user, p)
 		if err != nil {
+			if cleanupDice != nil {
+				cleanupDice()
+			}
 			_ = st.ReleaseScheduledMessage(ctx, item.OwnerID, item.ID, err.Error(), now)
 			d.log.Warn("scheduled: deliver", "owner", item.OwnerID, "id", item.ID, "err", err)
 			return

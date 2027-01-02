@@ -483,27 +483,91 @@ func TestSendMediaDice(t *testing.T) {
 	}
 }
 func TestSendScheduledDice(t *testing.T) {
-	d := newEmojiTestDispatcher()
-	// Any database access would panic: rejected requests must not create a roll.
-	d.SetStore(&database.Store{})
-	for _, schedule := range []int{1, int(time.Now().Unix()), int(time.Now().Unix()) + 3600, scheduleUntilOnline} {
-		for _, peer := range []tg.InputPeerClass{&tg.InputPeerSelf{}, &tg.InputPeerUser{UserID: 2, AccessHash: 3}, &tg.InputPeerChat{ChatID: 4}} {
-			_, err := callRPCAsErr(t, d, testSession(101), &tg.MessagesSendMediaRequest{
-				Peer: peer, RandomID: 1002, ScheduleDate: schedule,
-				Media: &tg.InputMediaDice{Emoticon: "\U0001f3af"},
-			})
-			requireRPCError(t, err, tg.ErrScheduleDateInvalid)
-			_, err = callRPCAsErr(t, d, testSession(101), &tg.MessagesSendMultiMediaRequest{
-				Peer: peer, ScheduleDate: schedule,
-				MultiMedia: []tg.InputSingleMedia{
-					{RandomID: 1003, Media: &tg.InputMediaEmpty{}},
-					{RandomID: 1004, Media: &tg.InputMediaDice{Emoticon: "\U0001f3b2"}},
-				},
-			})
-			requireRPCError(t, err, tg.ErrScheduleDateInvalid)
+	st := openTestStore(t)
+	d := newMediaDispatcher(t, st)
+	alice := newTestUser(t, st, "SchedDiceA")
+	bob := newTestUser(t, st, "SchedDiceB")
+	ctx := context.Background()
+	var diceIDs []int64
+	t.Cleanup(func() {
+		for _, id := range diceIDs {
+			_, _ = st.DB.ExecContext(ctx, `DELETE FROM dice_media WHERE id=?`, id)
+		}
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM messages WHERE from_id=? OR to_id=?`, alice.ID, bob.ID)
+		_, _ = st.DB.ExecContext(ctx, `DELETE FROM scheduled_messages WHERE owner_id=?`, alice.ID)
+	})
+	for i, tc := range []struct {
+		name       string
+		date       int
+		sendOnline bool
+	}{
+		{name: "at_date", date: int(time.Now().Unix()) + 3600},
+		{name: "when_online", date: scheduleUntilOnline, sendOnline: true},
+	} {
+		if _, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.MessagesSendMediaRequest{
+			Peer: inputPeerOf(bob), RandomID: int64(1002 + i), ScheduleDate: tc.date,
+			Media: &tg.InputMediaDice{Emoticon: "\U0001f3af"},
+		}); err != nil {
+			t.Fatalf("%s schedule dice: %v", tc.name, err)
+		}
+		var online bool
+		var kind string
+		var mediaID int64
+		if err := st.DB.QueryRow(
+			`SELECT send_when_online, media_kind, media_id FROM scheduled_messages WHERE owner_id=? ORDER BY scheduled_id DESC LIMIT 1`,
+			alice.ID).Scan(&online, &kind, &mediaID); err != nil {
+			t.Fatalf("%s read scheduled row: %v", tc.name, err)
+		}
+		if online != tc.sendOnline || kind != database.MediaKindDice {
+			t.Fatalf("%s scheduled row: online=%v kind=%s", tc.name, online, kind)
+		}
+		diceIDs = append(diceIDs, mediaID)
+		placeholder, err := loadDiceMedia(ctx, st, mediaID)
+		if err != nil {
+			t.Fatalf("%s load placeholder: %v", tc.name, err)
+		}
+		if placeholder.Value != 0 {
+			t.Fatalf("%s scheduled dice already rolled: %+v", tc.name, placeholder)
 		}
 	}
-	_, err := callRPCAsErr(t, d, testSession(0), &tg.MessagesSendMediaRequest{
+
+	// A scheduled album containing dice is stored unrolled as well.
+	if _, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.MessagesSendMultiMediaRequest{
+		Peer: inputPeerOf(bob), ScheduleDate: int(time.Now().Unix()) + 3600,
+		MultiMedia: []tg.InputSingleMedia{
+			{RandomID: 1103, Media: &tg.InputMediaDice{Emoticon: "\U0001f3b2"}},
+			{RandomID: 1104, Media: &tg.InputMediaDice{Emoticon: "\U0001f3b0"}},
+		},
+	}); err != nil {
+		t.Fatalf("schedule dice album: %v", err)
+	}
+	rows, err := st.DB.Query(`SELECT media_id FROM scheduled_messages WHERE owner_id=? AND grouped_id<>0 ORDER BY scheduled_id`, alice.ID)
+	if err != nil {
+		t.Fatalf("read scheduled album: %v", err)
+	}
+	albumCount := 0
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		diceIDs = append(diceIDs, id)
+		albumCount++
+		if placeholder, err := loadDiceMedia(ctx, st, id); err != nil || placeholder.Value != 0 {
+			rows.Close()
+			t.Fatalf("album placeholder = %+v, %v", placeholder, err)
+		}
+	}
+	rows.Close()
+	if albumCount != 2 {
+		t.Fatalf("scheduled album rows = %d, want 2", albumCount)
+	}
+
+	// Authentication is still enforced before any scheduled dice work.
+	empty := newEmojiTestDispatcher()
+	empty.SetStore(&database.Store{})
+	_, err = callRPCAsErr(t, empty, testSession(0), &tg.MessagesSendMediaRequest{
 		Peer: &tg.InputPeerSelf{}, RandomID: 1, ScheduleDate: scheduleUntilOnline,
 		Media: &tg.InputMediaDice{Emoticon: "\U0001f3b2"},
 	})

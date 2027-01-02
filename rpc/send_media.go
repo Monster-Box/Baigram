@@ -43,9 +43,6 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if captionTooLong(req.Message) {
 			return nil, authErr(400, "MEDIA_CAPTION_TOO_LONG")
 		}
-		if err := rejectScheduledDice(req.ScheduleDate, req.Media); err != nil {
-			return nil, err
-		}
 		if req.ScheduleRepeatPeriod != 0 {
 			return nil, authErr(400, "SCHEDULE_DATE_INVALID")
 		}
@@ -97,7 +94,12 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		if err != nil {
 			return nil, err
 		}
-		media, err := d.resolveInputMedia(ctx, st, viewerID, req.Media)
+		var media *resolvedMedia
+		if scheduled {
+			media, err = d.resolveScheduledInputMedia(ctx, st, viewerID, req.Media)
+		} else {
+			media, err = d.resolveInputMedia(ctx, st, viewerID, req.Media)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -164,9 +166,6 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		for i := range req.MultiMedia {
 			albumMedias[i] = req.MultiMedia[i].Media
 		}
-		if err := rejectScheduledDice(req.ScheduleDate, albumMedias...); err != nil {
-			return nil, err
-		}
 		if err := d.checkGeoWriteRate(ctx, st, viewerID, albumMedias...); err != nil {
 			return nil, err
 		}
@@ -229,7 +228,12 @@ func registerSendMediaHandlers(d *Dispatcher) {
 		}
 		prepared := make([]*resolvedMedia, len(req.MultiMedia))
 		for i, item := range req.MultiMedia {
-			media, err := d.resolveInputMedia(ctx, st, viewerID, item.Media)
+			var media *resolvedMedia
+			if scheduled {
+				media, err = d.resolveScheduledInputMedia(ctx, st, viewerID, item.Media)
+			} else {
+				media, err = d.resolveInputMedia(ctx, st, viewerID, item.Media)
+			}
 			if err != nil {
 				return nil, err
 			}
