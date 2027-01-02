@@ -13,6 +13,7 @@ func TestStorePartsAndPhoto(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new store: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	img := image.NewRGBA(image.Rect(0, 0, 400, 300))
 	var raw bytes.Buffer
 	if err := jpeg.Encode(&raw, img, &jpeg.Options{Quality: 80}); err != nil {
@@ -76,6 +77,7 @@ func TestCacheRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("local: %v", err)
 	}
+	t.Cleanup(func() { _ = local.Close() })
 	cache := NewCache(local, 1<<20, 0)
 	if cache == nil {
 		t.Fatal("nil cache")

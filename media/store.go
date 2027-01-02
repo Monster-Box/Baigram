@@ -104,6 +104,13 @@ func New(cfg Config) (*Store, error) {
 	return &Store{partsDir: cfg.UploadDir, blobs: backend, backendName: cfg.Driver, sem: make(chan struct{}, workers)}, nil
 }
 
+func (s *Store) Close() error {
+	if closer, ok := s.blobs.(interface{ Close() error }); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
 func (s *Store) SavePart(ownerID, clientID int64, part int, data []byte) error {
 	if part < 0 || part >= maxParts {
 		return ErrParts

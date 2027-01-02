@@ -31,6 +31,7 @@ func TestSeedVenueBotAccount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("media: %v", err)
 	}
+	t.Cleanup(func() { _ = ms.Close() })
 	d := NewDispatcher(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	d.SetStore(st)
 	d.SetMedia(ms)
@@ -95,6 +96,7 @@ func TestVenueBotFullUserProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("media: %v", err)
 	}
+	t.Cleanup(func() { _ = ms.Close() })
 	d := NewDispatcher(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	d.SetStore(st)
 	d.SetMedia(ms)
@@ -178,6 +180,7 @@ func TestSeedVenueBotRefusesToOverwriteRealUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("media: %v", err)
 	}
+	t.Cleanup(func() { _ = ms.Close() })
 	d := NewDispatcher(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	d.SetStore(st)
 	d.SetMedia(ms)

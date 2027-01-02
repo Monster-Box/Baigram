@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -201,6 +202,13 @@ var (
 
 // LoadEmojiSets reads the built-in animated emoji sticker sets from dir.
 func LoadEmojiSets(dir string) error {
+	return loadEmojiSets(dir, false)
+}
+func LoadDiceSets(dir string) error {
+	return loadEmojiSets(dir, true)
+}
+
+func loadEmojiSets(dir string, merge bool) error {
 	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if err != nil {
 		return fmt.Errorf("read emoji manifest: %w", err)
@@ -290,7 +298,13 @@ func LoadEmojiSets(dir string) error {
 		next.byID[set.meta.ID] = set
 	}
 	emojiSetsMu.Lock()
-	emojiSets = next
+	if merge {
+		maps.Copy(emojiSets.byShort, next.byShort)
+		maps.Copy(emojiSets.byID, next.byID)
+		maps.Copy(emojiSets.docs, next.docs)
+	} else {
+		emojiSets = next
+	}
 	emojiSetsMu.Unlock()
 	return nil
 }
@@ -311,6 +325,9 @@ func findEmojiSet(input tg.InputStickerSetClass) *emojiSet {
 		return lookupShort("EmojiAnimations")
 	case *tg.InputStickerSetEmojiGenericAnimations:
 		return lookupShort("EmojiGenericAnimations")
+	case *tg.InputStickerSetDice:
+		return lookupShort(diceStickerShortName(v.Emoticon))
+
 	case *tg.InputStickerSetShortName:
 		return lookupShort(v.ShortName)
 	case *tg.InputStickerSetID:
@@ -413,4 +430,23 @@ func (d *Dispatcher) serveEmojiDocumentFile(loc *tg.InputDocumentFileLocation, d
 		Mtime: doc.date,
 		Bytes: chunk,
 	}, nil
+}
+
+func diceStickerShortName(emoji string) string {
+	switch strings.ReplaceAll(emoji, "\ufe0f", "") {
+	case "\U0001f3b2":
+		return "AnimatedDice2"
+	case "\U0001f3af":
+		return "AnimatedDart"
+	case "\U0001f3b3":
+		return "AnimatedBowling"
+	case "\u26bd":
+		return "AnimatedPenalty"
+	case "\U0001f3c0":
+		return "AnimatedBasketball"
+	case "\U0001f3b0":
+		return "SlotMachineAnimated"
+	default:
+		return ""
+	}
 }

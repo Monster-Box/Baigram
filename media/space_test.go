@@ -19,6 +19,7 @@ func TestSpaceGuardBlocksWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new store: %v", err)
 	}
+	t.Cleanup(func() { _ = ms.Close() })
 	ms.SetSpaceGuard(fixedSpaceGuard{allow: false})
 	if err := ms.WriteBlob(ctx, "k", bytes.NewReader([]byte("x")), 1); !errors.Is(err, ErrStorageFull) {
 		t.Fatalf("write blob: %v", err)

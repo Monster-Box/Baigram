@@ -186,3 +186,25 @@ func (s *Store) DeleteOrphanVenues(ctx context.Context, before time.Time, limit 
 	}
 	return res.RowsAffected()
 }
+
+func (s *Store) DeleteOrphanDiceMedia(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	res, err := s.DB.ExecContext(ctx,
+		`DELETE FROM dice_media
+		 WHERE created_at < ?
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='dice' AND m.media_id=dice_media.id)
+		   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='dice' AND m.reply_media_id=dice_media.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='dice' AND s.media_id=dice_media.id)
+		   AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='dice' AND s.reply_media_id=dice_media.id)
+		 LIMIT ?`, before, limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+func (s *Store) DeleteUnreferencedDiceMedia(ctx context.Context, id int64) error {
+	_, err := s.DB.ExecContext(ctx, `DELETE FROM dice_media WHERE id = ? AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_kind='dice' AND m.media_id=dice_media.id) AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.reply_media_kind='dice' AND m.reply_media_id=dice_media.id) AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.media_kind='dice' AND s.media_id=dice_media.id) AND NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.reply_media_kind='dice' AND s.reply_media_id=dice_media.id)`, id)
+	return err
+}

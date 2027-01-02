@@ -23,6 +23,8 @@ baigram.exe
 
 # emoji data
 /data/emoji/
+
+/data/dice-fetch/
 #logs
 baigram.err.log
 baigram.out.log

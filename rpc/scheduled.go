@@ -162,13 +162,18 @@ func registerScheduledHandlers(d *Dispatcher) {
 		if len(req.ID) == 0 {
 			return emptyUpdates(now), nil
 		}
+		pending, err := st.ListScheduledMessages(ctx, viewerID, peer.id, req.ID, maxScheduledPerPeer)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range pending {
+			if item.MediaKind == database.MediaKindDice {
+				return nil, authErr(400, tg.ErrScheduleDateInvalid)
+			}
+		}
 		if peer.group != nil {
 			if !basicGroupMemberCan(peer.group, peer.members, viewerID, database.BasicGroupBanViewMessages) {
 				return nil, authErr(400, "CHAT_RESTRICTED")
-			}
-			pending, err := st.ListScheduledMessages(ctx, viewerID, peer.id, req.ID, maxScheduledPerPeer)
-			if err != nil {
-				return nil, err
 			}
 			for _, item := range pending {
 				required := uint64(database.BasicGroupBanSendMessages | database.BasicGroupBanSendPlain)
@@ -400,6 +405,9 @@ type scheduledSend struct {
 }
 
 func (d *Dispatcher) scheduleOutgoing(ctx context.Context, st *database.Store, viewerID int64, peerID int64, p scheduledSend, now int) (*tg.Updates, error) {
+	if p.mediaKind == database.MediaKindDice {
+		return nil, authErr(400, tg.ErrScheduleDateInvalid)
+	}
 	msg, _, err := st.CreateScheduledMessage(ctx, database.CreateScheduledMessageRequest{
 		OwnerID:              viewerID,
 		PeerID:               peerID,
@@ -770,6 +778,9 @@ func (d *Dispatcher) displayScheduledForward(ctx context.Context, st *database.S
 }
 
 func (d *Dispatcher) recheckScheduledForward(ctx context.Context, st *database.Store, ownerID int64, item *database.ScheduledMessage) error {
+	if item.MediaKind == database.MediaKindDice {
+		return authErr(400, tg.ErrScheduleDateInvalid)
+	}
 	fwd, err := d.downgradeScheduledForward(ctx, st, ownerID, item.Forward)
 	if err != nil {
 		return err

@@ -17,6 +17,8 @@ type resolvedMedia struct {
 	contact  *database.ContactCard
 	geo      *database.GeoPoint
 	venue    *database.Venue
+	diceID   int64
+	dice     *tg.MessageMediaDice
 	flags    int
 }
 
@@ -39,6 +41,9 @@ func (m *resolvedMedia) mediaID() int64 {
 	if m.venue != nil {
 		return m.venue.ID
 	}
+	if m.dice != nil {
+		return m.diceID
+	}
 	return 0
 }
 
@@ -57,6 +62,8 @@ func (m *resolvedMedia) tl() tg.MessageMediaClass {
 		return geoMessageMedia(m.geo)
 	case m.venue != nil:
 		return venueMessageMedia(m.venue)
+	case m.dice != nil:
+		return m.dice
 	}
 	return nil
 }
@@ -68,6 +75,12 @@ func (d *Dispatcher) resolveInputMedia(ctx context.Context, st *database.Store, 
 	switch v := in.(type) {
 	case *tg.InputMediaEmpty, *tg.InputMediaWebPage:
 		return nil, nil
+	case *tg.InputMediaDice:
+		id, dice, err := createDiceMedia(ctx, st, v.Emoticon)
+		if err != nil {
+			return nil, err
+		}
+		return &resolvedMedia{kind: database.MediaKindDice, diceID: id, dice: dice}, nil
 	case *tg.InputMediaUploadedPhoto:
 		if v.File == nil {
 			return nil, authErr(400, "MEDIA_INVALID")

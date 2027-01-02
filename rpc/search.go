@@ -2,7 +2,9 @@ package rpc
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strconv"
 	"strings"
@@ -86,9 +88,13 @@ func (d *Dispatcher) allowUserRate(ctx context.Context, st *database.Store, buck
 	}
 	key := bucket + ":rl:user:" + strconv.FormatInt(viewerID, 10)
 	now := time.Now()
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return authErr(500, "INTERNAL")
+	}
 	res, err := searchRateScript.Run(ctx, st.Redis, []string{key},
 		now.UnixMilli(), searchRateWindow.Milliseconds(), max,
-		strconv.FormatInt(now.UnixNano(), 10)).Int64Slice()
+		hex.EncodeToString(nonce[:])).Int64Slice()
 	if err != nil {
 		d.log.Warn("rpc: rate limit redis", "bucket", bucket, "err", err)
 		return authErr(500, "AUTH_STORE_UNAVAILABLE")

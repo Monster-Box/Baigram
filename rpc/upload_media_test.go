@@ -30,6 +30,7 @@ func newMediaDispatcher(t *testing.T, st *database.Store) *Dispatcher {
 	if err != nil {
 		t.Fatalf("media store: %v", err)
 	}
+	t.Cleanup(func() { _ = ms.Close() })
 	d := NewDispatcher(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	d.SetStore(st)
 	d.SetMedia(ms)

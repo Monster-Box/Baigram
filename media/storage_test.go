@@ -11,6 +11,7 @@ func TestLocalReadReusesOpenFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new local: %v", err)
 	}
+	t.Cleanup(func() { _ = l.Close() })
 	data := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
 	if err := l.Write("doc:1", data); err != nil {
 		t.Fatalf("write: %v", err)
@@ -48,6 +49,7 @@ func TestLocalWriteReplacesSharedHandle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new local: %v", err)
 	}
+	t.Cleanup(func() { _ = l.Close() })
 	if err := l.Write("k", []byte("aaaa")); err != nil {
 		t.Fatalf("write: %v", err)
 	}

@@ -267,9 +267,9 @@ func TestSendMediaErrors(t *testing.T) {
 
 	if _, err := callRPCAsErr(t, d, testSession(alice.ID), &tg.MessagesSendMediaRequest{
 		Peer: inputPeerOf(bob), RandomID: 602,
-		Media: &tg.InputMediaDice{Emoticon: "🎲"},
+		Media: &tg.InputMediaDice{Emoticon: "invalid"},
 	}); err == nil {
-		t.Fatal("unsupported media must fail")
+		t.Fatal("invalid dice emoticon must fail")
 	} else {
 		requireRPCError(t, err, "MEDIA_INVALID")
 	}
@@ -423,4 +423,89 @@ func TestSendMediaRequiresAuth(t *testing.T) {
 	} else {
 		requireRPCError(t, err, "AUTH_KEY_UNREGISTERED")
 	}
+}
+
+func TestDiceSpec(t *testing.T) {
+	cases := map[string]int64{
+		"\U0001f3b2":   6,
+		"\U0001f3af":   6,
+		"\U0001f3b3":   6,
+		"\u26bd\ufe0f": 5,
+		"\U0001f3c0":   5,
+		"\U0001f3b0":   64,
+		"invalid":      0,
+	}
+	for input, want := range cases {
+		got, max := diceSpec(input)
+		if max != want || (want != 0 && got != strings.ReplaceAll(input, "\ufe0f", "")) {
+			t.Errorf("diceSpec(%q) = %q, %d; want max %d", input, got, max, want)
+		}
+	}
+}
+
+func TestSendMediaDice(t *testing.T) {
+	st := openTestStore(t)
+	d := newMediaDispatcher(t, st)
+	alice := newTestUser(t, st, "DiceA")
+	bob := newTestUser(t, st, "DiceB")
+	req := &tg.MessagesSendMediaRequest{Peer: inputPeerOf(bob), Media: &tg.InputMediaDice{Emoticon: "\u26bd\ufe0f"}, RandomID: 1001}
+	out, err := callRPCAsErr(t, d, testSession(alice.ID), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := updatesMessages(t, out)
+	if len(msgs) != 1 {
+		t.Fatalf("expected one message, got %d", len(msgs))
+	}
+	dice, ok := msgs[0].Media.(*tg.MessageMediaDice)
+	if !ok || dice.Emoticon != "\u26bd" || dice.Value < 1 || dice.Value > 5 {
+		t.Fatalf("unexpected dice media: %#v", msgs[0].Media)
+	}
+	kind, id, _, _ := messageMediaRow(t, st, alice.ID, bob.ID)
+	if kind != database.MediaKindDice || id == 0 {
+		t.Fatalf("stored media: kind=%q id=%d", kind, id)
+	}
+	saved, err := loadDiceMedia(context.Background(), st, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Emoticon != dice.Emoticon || saved.Value != dice.Value {
+		t.Fatalf("saved dice differs: got %#v, want %#v", saved, dice)
+	}
+	_, err = callRPCAsErr(t, d, testSession(alice.ID), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, retryID, _, _ := messageMediaRow(t, st, alice.ID, bob.ID)
+	if retryID != id {
+		t.Fatalf("retry changed dice media: got %d, want %d", retryID, id)
+
+	}
+}
+func TestSendScheduledDice(t *testing.T) {
+	d := newEmojiTestDispatcher()
+	// Any database access would panic: rejected requests must not create a roll.
+	d.SetStore(&database.Store{})
+	for _, schedule := range []int{1, int(time.Now().Unix()), int(time.Now().Unix()) + 3600, scheduleUntilOnline} {
+		for _, peer := range []tg.InputPeerClass{&tg.InputPeerSelf{}, &tg.InputPeerUser{UserID: 2, AccessHash: 3}, &tg.InputPeerChat{ChatID: 4}} {
+			_, err := callRPCAsErr(t, d, testSession(101), &tg.MessagesSendMediaRequest{
+				Peer: peer, RandomID: 1002, ScheduleDate: schedule,
+				Media: &tg.InputMediaDice{Emoticon: "\U0001f3af"},
+			})
+			requireRPCError(t, err, tg.ErrScheduleDateInvalid)
+			_, err = callRPCAsErr(t, d, testSession(101), &tg.MessagesSendMultiMediaRequest{
+				Peer: peer, ScheduleDate: schedule,
+				MultiMedia: []tg.InputSingleMedia{
+					{RandomID: 1003, Media: &tg.InputMediaEmpty{}},
+					{RandomID: 1004, Media: &tg.InputMediaDice{Emoticon: "\U0001f3b2"}},
+				},
+			})
+			requireRPCError(t, err, tg.ErrScheduleDateInvalid)
+		}
+	}
+	_, err := callRPCAsErr(t, d, testSession(0), &tg.MessagesSendMediaRequest{
+		Peer: &tg.InputPeerSelf{}, RandomID: 1, ScheduleDate: scheduleUntilOnline,
+		Media: &tg.InputMediaDice{Emoticon: "\U0001f3b2"},
+	})
+	requireRPCError(t, err, "AUTH_KEY_UNREGISTERED")
 }

@@ -382,6 +382,20 @@ func registerForwardHandler(d *Dispatcher) {
 			}
 		}
 
+		// Check the whole batch before scheduling any item, including replays.
+		if req.ScheduleDate != 0 {
+			for _, plan := range plans {
+				kind := plan.source.MediaKind
+				if plan.existing != nil {
+					kind = plan.existing.MediaKind
+				} else if plan.existingScheduled != nil {
+					kind = plan.existingScheduled.MediaKind
+				}
+				if kind == database.MediaKindDice {
+					return nil, authErr(400, tg.ErrScheduleDateInvalid)
+				}
+			}
+		}
 		combined := &tg.Updates{
 			Updates: []tg.UpdateClass{},
 			Users:   []tg.UserClass{},

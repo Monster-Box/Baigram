@@ -119,6 +119,11 @@ func (d *Dispatcher) dropScheduled(ctx context.Context, st *database.Store, item
 }
 
 func (d *Dispatcher) deliverScheduled(ctx context.Context, st *database.Store, item database.ScheduledMessage, now int) {
+	// Cancel legacy queued dice: their results may already have been inspected.
+	if item.MediaKind == database.MediaKindDice {
+		d.dropScheduled(ctx, st, item, now, "SCHEDULE_DATE_INVALID")
+		return
+	}
 	var user *database.User
 	var group *database.BasicGroup
 	var members []database.BasicGroupMember

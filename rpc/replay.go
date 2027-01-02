@@ -94,6 +94,13 @@ func withMediaFingerprint(fp sendFingerprint, in tg.InputMediaClass, invert, nof
 			fp.mediaID = ref.ID
 			fp.mediaIDKnown = true
 		}
+	case *tg.InputMediaDice:
+		fp.mediaKind = database.MediaKindDice
+		fp.mediaFlags = base
+		if invert {
+			fp.mediaFlags |= database.MediaFlagInvert
+		}
+		fp.mediaContent = diceFingerprint(v.Emoticon)
 	case *tg.InputMediaGeoPoint:
 		fp.mediaKind = database.MediaKindGeo
 		fp.mediaFlags = base
@@ -125,7 +132,7 @@ func sameSentMessage(m *database.Message, fp sendFingerprint) bool {
 	if !sameReplyInput(fp.viewerID, fp.convPeerID, fp.reply, m.Reply) {
 		return false
 	}
-	if fp.mediaKindKnown && m.MediaKind != fp.mediaKind {
+	if (fp.mediaKindKnown || m.MediaKind == database.MediaKindDice) && m.MediaKind != fp.mediaKind {
 		return false
 	}
 	if fp.mediaIDKnown && m.MediaID != fp.mediaID {
@@ -157,7 +164,7 @@ func sameScheduledContent(m database.ScheduledMessage, fp sendFingerprint) bool 
 	if !sameReplyInput(fp.viewerID, fp.convPeerID, fp.reply, m.Reply) {
 		return false
 	}
-	if fp.mediaKindKnown && m.MediaKind != fp.mediaKind {
+	if (fp.mediaKindKnown || m.MediaKind == database.MediaKindDice) && m.MediaKind != fp.mediaKind {
 		return false
 	}
 	if fp.mediaIDKnown && m.MediaID != fp.mediaID {
@@ -260,6 +267,18 @@ func (d *Dispatcher) sameMediaContent(ctx context.Context, st *database.Store, f
 		return true, nil
 	}
 	switch mediaKind {
+	case database.MediaKindDice:
+		dice, err := loadDiceMedia(ctx, st, mediaID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if _, max := diceSpec(dice.Emoticon); max == 0 {
+			return false, nil
+		}
+		return diceFingerprint(dice.Emoticon) == fp.mediaContent, nil
 	case database.MediaKindGeo:
 		g, err := st.GetGeoPoint(ctx, mediaID)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -581,6 +600,9 @@ func (d *Dispatcher) albumScheduledReplay(ctx context.Context, st *database.Stor
 }
 
 func (d *Dispatcher) scheduledMessageUpdates(ctx context.Context, st *database.Store, viewerID int64, msg database.ScheduledMessage, randomID int64, date int) (*tg.Updates, error) {
+	if msg.MediaKind == database.MediaKindDice {
+		return nil, authErr(400, tg.ErrScheduleDateInvalid)
+	}
 	users := make([]tg.UserClass, 0, 2)
 	if me, err := st.GetUserByID(ctx, viewerID); err == nil && me != nil {
 		users = append(users, d.userTLFor(ctx, st, me, viewerID))
